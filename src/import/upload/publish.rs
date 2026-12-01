@@ -63,6 +63,8 @@ pub enum PublishStep {
     AfterAssembledWrite,
     /// `Publishing { dest }` を書いた後（rename の前）
     AfterDestWrite,
+    /// 宛先の親を作った後・rename の前（空の親の片付けとの競合の模擬にも使う）
+    BeforeRename,
     /// 宛先へ rename した後（マニフェストは `Publishing` のまま）
     AfterRename,
     /// `Published` を書いた後
@@ -483,11 +485,27 @@ fn move_to_dest(
     let parent = dest
         .parent()
         .ok_or_else(|| UploadError::BadPath(format!("宛先に親が無い: {dest}")))?;
-    inbox.create_dir_all(&parent)?;
-    match inbox.rename_noreplace(&work, &dest) {
-        Ok(()) => {}
-        Err(FsError::Exists) => return Ok(false),
-        Err(e) => return Err(e.into()),
+    // 親（`upload/<albumartist>`）を作ってから rename するまでに、Inbox の配置が空になった親を片付けて
+    // NotFound になったら作り直してやり直す（組み立て元が無い NotFound も回数で止まる）
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        if let Err(e) = inbox.create_dir_all(&parent) {
+            if matches!(e, FsError::NotFound) && attempt < crate::fsroot::DIR_RACE_RETRIES {
+                continue;
+            }
+            return Err(e.into());
+        }
+        if fault(PublishStep::BeforeRename) {
+            return Err(fault_error());
+        }
+        let r = inbox.rename_noreplace(&work, &dest);
+        match r {
+            Ok(()) => break,
+            Err(FsError::Exists) => return Ok(false),
+            Err(FsError::NotFound) if attempt < crate::fsroot::DIR_RACE_RETRIES => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
     if fault(PublishStep::AfterRename) {
         return Err(fault_error());

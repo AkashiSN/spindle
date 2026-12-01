@@ -200,9 +200,10 @@ async fn empty_directory_is_removed_and_unknown_files_keep_it() {
     env.reject_and_discard(b, env.t0).await;
     env.reject_and_discard(c, env.t0).await;
     assert_eq!(env.gc(env.t0 + RETENTION).await, (2, 2, 0));
-    // 空になったディレクトリは消える。親（youtube/B）は残す
+    // 空になったディレクトリは消え、空になった親（youtube/B）も消える。最上位（youtube）は残す
     assert!(!exists(&env.path("youtube/B/Bのお歌")));
-    assert!(exists(&env.path("youtube/B")));
+    assert!(!exists(&env.path("youtube/B")));
+    assert!(exists(&env.path("youtube")));
     // 知らないファイルは消さないので、ディレクトリも残る
     assert!(!exists(&env.path("youtube/C/Cのお歌/01 x.wav")));
     assert!(exists(&env.path("youtube/C/Cのお歌/memo.txt")));

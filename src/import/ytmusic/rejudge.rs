@@ -583,7 +583,8 @@ fn place(
     url: &str,
 ) -> Result<(), TrackError> {
     let mut from = root.open_file(current)?;
-    let (tmp_rel, mut tmp) = root.create_tmp(Some(dest))?;
+    // 移動先の親が空になって片付けられる途中でも作り直して tmp を作る（§7.8 の空になった親の片付け）
+    let (tmp_rel, mut tmp) = root.create_tmp_in(dest)?;
     let ext = current.file_name().rsplit_once('.').map(|(_, e)| e);
     let written = (|| -> Result<(), String> {
         std::io::copy(&mut from, &mut tmp).map_err(|e| e.to_string())?;

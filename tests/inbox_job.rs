@@ -992,6 +992,29 @@ async fn second_item_appends_to_the_existing_album_and_removes_the_sidecar() {
         .lib_path(&format!("Rock/Artist/Album/{SIDECAR_NAME}"))
         .exists());
     assert!(!lib.inbox_path("youtube/Artist/Album").exists());
+    // 空になった親（youtube/Artist）も消し、最上位（youtube）は残す
+    assert!(!lib.inbox_path("youtube/Artist").exists());
+    assert!(lib.inbox_path("youtube").is_dir());
+}
+
+#[tokio::test]
+async fn placement_keeps_a_parent_that_still_has_another_item() {
+    let lib = Lib::new();
+    require_ffmpeg!(lib.add("upload/Artist/AlbumA/01.flac", 1, "One", "A", 1));
+    lib.add("upload/Artist/AlbumB/01.flac", 2, "Two", "B", 1);
+    lib.scan(1000).await;
+    let a = lib.item("upload/Artist/AlbumA").unwrap();
+    lib.approve(
+        a.id,
+        &draft_for(&[("upload/Artist/AlbumA/01.flac", 1, "One")], None, "A"),
+    );
+    lib.start(true);
+    assert_eq!(lib.run_job().await, JobState::Done);
+    let it = inbox::get(&lib.conn(), a.id).unwrap().unwrap();
+    assert_eq!(it.state, ItemState::Placed, "{:?}", it.error);
+    // 件のディレクトリは消え、まだ別の件がある親は残る
+    assert!(!lib.inbox_path("upload/Artist/AlbumA").exists());
+    assert!(lib.inbox_path("upload/Artist/AlbumB/01.flac").exists());
 }
 
 /// 追記先の album がディスク番号を使っているかで `DISCNUMBER` を合わせる（D-70 追記）。`disc_less` なら

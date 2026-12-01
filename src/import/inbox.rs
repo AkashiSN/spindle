@@ -2607,12 +2607,39 @@ fn consume_inbox(
                 }
             }
             match inbox.remove_dir(&dir) {
-                Ok(()) | Err(FsError::NotFound) => {}
+                Ok(()) | Err(FsError::NotFound) => remove_empty_parents(inbox, &dir),
                 Err(FsError::Io(e))
                     if e.raw_os_error() == Some(rustix::io::Errno::NOTEMPTY.raw_os_error()) => {}
                 Err(e) => tracing::warn!(dir = %dir, error = %e, "Inbox のディレクトリを消せない"),
             }
         }
+    }
+}
+
+/// 件のディレクトリを消した後、空になった親を遡って消す。最上位（`youtube` / `upload` / `CD` など、
+/// 取り込み元ごとの置き場）は残す。空でない親・消せない親で止まる（消すのは空のディレクトリだけで、
+/// 別の件やファイルは巻き込まない）。同じ親へ同時に書き込む処理（ダウンロード・再判定の移動・
+/// アップロードの公開）は、作ってから使うまでに消されたらその場で作り直す（`RootDir::create_tmp_in`、
+/// `DIR_RACE_RETRIES`）
+fn remove_empty_parents(inbox: &RootDir, dir: &RelPath) {
+    let mut cur = dir.parent();
+    while let Some(p) = cur {
+        if p.components().count() < 2 {
+            break;
+        }
+        match inbox.remove_dir(&p) {
+            Ok(()) | Err(FsError::NotFound) => {}
+            Err(FsError::Io(e))
+                if e.raw_os_error() == Some(rustix::io::Errno::NOTEMPTY.raw_os_error()) =>
+            {
+                break
+            }
+            Err(e) => {
+                tracing::warn!(dir = %p, error = %e, "Inbox の空になった親ディレクトリを消せない");
+                break;
+            }
+        }
+        cur = p.parent();
     }
 }
 
@@ -2766,7 +2793,7 @@ pub fn discard_item_files(
     }
     if let Some(d) = &dir {
         match inbox.remove_dir(d) {
-            Ok(()) | Err(FsError::NotFound) => {}
+            Ok(()) | Err(FsError::NotFound) => remove_empty_parents(inbox, d),
             // 知らないファイルやサブディレクトリが残っている（消さないもの）
             Err(FsError::Io(e))
                 if e.raw_os_error() == Some(rustix::io::Errno::NOTEMPTY.raw_os_error()) => {}
