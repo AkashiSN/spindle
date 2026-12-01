@@ -7,10 +7,16 @@
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-01
+
 ### Fixed
 
 - Inbox の件を配置・削除した後に、空になったアーティストのフォルダ（`youtube/<アーティスト>` や `upload/<アーティスト>`）が残っていた。
   空になった親も消す（最上位の `youtube` / `upload` / `CD` は残す）
+
+### Changed
+
+- 依存を更新した。zip 9.9、vite 8.4、oxlint 1.96 ほか patch 更新。CI の docker/setup-buildx-action を v4 に上げた
 
 ## [0.7.0] - 2026-11-25
 
@@ -162,7 +168,8 @@
 - YouTube（ytmusic）統合: 再生リストの購読と同期、タイトル解析、Inbox への取り込み（P3、P4）
 - 認証（argon2id、CSRF 検査）、DB の自動バックアップ、GHCR へのイメージ配布（P0、P4-12）
 
-[Unreleased]: https://github.com/AkashiSN/spindle/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/AkashiSN/spindle/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/AkashiSN/spindle/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/AkashiSN/spindle/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/AkashiSN/spindle/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/AkashiSN/spindle/compare/v0.5.0...v0.6.0
