@@ -2618,8 +2618,9 @@ fn consume_inbox(
 
 /// 件のディレクトリを消した後、空になった親を遡って消す。最上位（`youtube` / `upload` / `CD` など、
 /// 取り込み元ごとの置き場）は残す。空でない親・消せない親で止まる（消すのは空のディレクトリだけで、
-/// 別の件やファイルは巻き込まない）。同じ親へ同時に置こうとしたダウンローダ・アップロードの公開は
-/// NotFound で失敗し、再試行でディレクトリを作り直す
+/// 別の件やファイルは巻き込まない）。同じ親へ同時に書き込む処理（ダウンロード・再判定の移動・
+/// アップロードの公開）は、作ってから使うまでに消されたらその場で作り直す（`RootDir::create_tmp_in`、
+/// `DIR_RACE_RETRIES`）
 fn remove_empty_parents(inbox: &RootDir, dir: &RelPath) {
     let mut cur = dir.parent();
     while let Some(p) = cur {

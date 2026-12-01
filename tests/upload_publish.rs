@@ -504,12 +504,13 @@ fn excluded_files_stay_in_staging() {
     assert!(staging.join(readme.as_str()).is_file());
 }
 
-const ALL_STEPS: [PublishStep; 7] = [
+const ALL_STEPS: [PublishStep; 8] = [
     PublishStep::BeforeMove,
     PublishStep::AfterMove,
     PublishStep::AfterSidecar,
     PublishStep::AfterAssembledWrite,
     PublishStep::AfterDestWrite,
+    PublishStep::BeforeRename,
     PublishStep::AfterRename,
     PublishStep::AfterPublishedWrite,
 ];
@@ -673,4 +674,33 @@ fn published_dest_consumed_by_inbox_is_not_reused() {
         names_in(&env.inbox_path().join("upload/Artist/X？ (2)")),
         vec!["01.wav", SIDECAR_NAME]
     );
+}
+
+#[test]
+fn parent_removed_by_inbox_cleanup_before_rename_is_recreated() {
+    // 宛先の親（upload/Artist）を作った直後に、Inbox の配置が空になった親として片付けた（競合の模擬）。
+    // ジョブの再試行に頼らず、その場で作り直して置く
+    let env = Env::new();
+    env.send("X/01.wav", &env.wav("01.wav", 1, Some("X"), 1));
+    env.freeze().unwrap();
+    let removed = std::cell::Cell::new(0);
+    let parent = env.inbox_path().join("upload/Artist");
+    let r = env
+        .publish_with(&|s| {
+            if s == PublishStep::BeforeRename && removed.get() == 0 {
+                std::fs::remove_dir(&parent).unwrap();
+                removed.set(1);
+            }
+            false
+        })
+        .unwrap();
+    assert!(r.finished);
+    assert_eq!(removed.get(), 1);
+    assert_eq!(
+        stages(&env.manifest()),
+        vec![Stage::Published {
+            dest: "upload/Artist/X".into()
+        }]
+    );
+    assert!(env.inbox_path().join("upload/Artist/X").is_dir());
 }

@@ -23,6 +23,9 @@ pub use stub::{copy_attrs, fstat, RootDir};
 /// 書き込みの一時ファイル名の前置き。対象と同じディレクトリに `O_EXCL` で作る
 pub const TMP_PREFIX: &str = ".spindle-tmp-";
 
+/// ディレクトリを作ってから使うまでに、空のディレクトリの片付けに消されたときにやり直す回数
+pub const DIR_RACE_RETRIES: usize = 3;
+
 #[derive(Debug, thiserror::Error)]
 pub enum FsError {
     #[error("openat2 が使えない（Linux 5.6+ が必要）")]
@@ -293,6 +296,35 @@ mod linux {
             Err(FsError::Exists)
         }
 
+        /// `dir` を作り（`mkdir -p`）、そこに tmp を作る（[`Self::create_tmp`]）。作ってから tmp を作るまでに
+        /// 空のディレクトリを片付ける処理（Inbox の配置が空になった親を消す）に消されて NotFound になったら、
+        /// 作り直してやり直す（[`DIR_RACE_RETRIES`] 回まで）。tmp ができればディレクトリは空でないので消されない
+        pub fn create_tmp_in(&self, dir: &RelPath) -> Result<(RelPath, File), FsError> {
+            self.create_tmp_in_hooked(dir, &|_| {})
+        }
+
+        /// [`Self::create_tmp_in`] の、ディレクトリを作った直後（tmp を作る前）に `after_mkdir(試行回数)` を
+        /// 呼ぶ版。片付けとの競合を試験で再現するためのもの
+        #[doc(hidden)]
+        pub fn create_tmp_in_hooked(
+            &self,
+            dir: &RelPath,
+            after_mkdir: &dyn Fn(usize),
+        ) -> Result<(RelPath, File), FsError> {
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                let r = self.create_dir_all(dir).and_then(|()| {
+                    after_mkdir(attempt);
+                    self.create_tmp(Some(dir))
+                });
+                match r {
+                    Err(FsError::NotFound) if attempt < super::DIR_RACE_RETRIES => continue,
+                    r => return r,
+                }
+            }
+        }
+
         /// `RENAME_NOREPLACE` で rename。宛先があれば [`FsError::Exists`]（衝突の最終判定は FS に任せる）
         pub fn rename_noreplace(&self, from: &RelPath, to: &RelPath) -> Result<(), FsError> {
             let from_dir = self.open_parent(from)?;
@@ -503,6 +535,19 @@ mod stub {
         }
 
         pub fn create_tmp(&self, _dir: Option<&RelPath>) -> Result<(RelPath, File), FsError> {
+            Err(FsError::Openat2Unsupported)
+        }
+
+        pub fn create_tmp_in(&self, _dir: &RelPath) -> Result<(RelPath, File), FsError> {
+            Err(FsError::Openat2Unsupported)
+        }
+
+        #[doc(hidden)]
+        pub fn create_tmp_in_hooked(
+            &self,
+            _dir: &RelPath,
+            _after_mkdir: &dyn Fn(usize),
+        ) -> Result<(RelPath, File), FsError> {
             Err(FsError::Openat2Unsupported)
         }
 

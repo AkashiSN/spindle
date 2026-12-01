@@ -913,7 +913,8 @@ pub fn tag_changes_for(
 
 /// `src` の内容を `root` の `dir` 内 tmp へ写して `target` に `RENAME_NOREPLACE`
 fn put_file(root: &RootDir, dir: &RelPath, target: &RelPath, src: &Path) -> Result<(), FsError> {
-    let (tmp_rel, mut tmp) = root.create_tmp(Some(dir))?;
+    // 親（`youtube/<albumartist>`）が空になって片付けられる途中でも作り直して tmp を作る
+    let (tmp_rel, mut tmp) = root.create_tmp_in(dir)?;
     let written = (|| -> std::io::Result<()> {
         let mut from = File::open(src)?;
         std::io::copy(&mut from, &mut tmp)?;

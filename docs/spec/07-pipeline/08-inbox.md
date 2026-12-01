@@ -86,7 +86,9 @@ Inbox/ に配置（ポーリング検出）
   （`cd::riplog::is_companion_name`: cover 画像 / cue / toc / log と、ブックレット等の PDF・追加の画像（`jpg` / `jpeg` / `png` /
   `webp`。[§7.12](12-upload.md)、[D-116](../../decisions/D-116.md)））も件のディレクトリの直下から移し、空になった Inbox のディレクトリを消す。件のディレクトリを消せたら、空になった親も
   遡って消す（`youtube/<albumartist>` や `upload/<albumartist>`。最上位の `youtube` / `upload` / `CD` は残し、空でない親で止まる）。
-  同じ親へ同時に置こうとしたダウンロード・アップロードの公開は NotFound で失敗し、再試行でディレクトリを作り直す。コピーに使う FD を
+  同じ親へ同時に書き込む処理（YouTube のダウンロードと再判定の移動は `RootDir::create_tmp_in`、アップロードの公開は
+  宛先の親を作って rename するところ）は、作ってから使うまでに消されて NotFound になったら、その場で作り直して
+  やり直す（`DIR_RACE_RETRIES` = 3 回まで。ジョブの再試行には頼らない）。tmp や宛先ができればディレクトリは空でないので消されない。コピーに使う FD を
   fstat して承認時の行（inode / size / mtime / ctime）と照合し、コピーの後にも同じ FD を照合し、置いた
   ファイルの音声の指紋が承認時に読んだものと一致することを確かめる。どれかが外れたら `Changed`（取り込みは
   `pending` に戻して再承認）。衝突・不足は取り込みを `failed` にして理由を残し、この呼び出しで置いたファイルは

@@ -322,3 +322,37 @@ fn free_bytes_positive() {
     let (_d, root) = tree();
     assert!(root.free_bytes().unwrap() > 0);
 }
+
+#[test]
+fn create_tmp_in_recreates_a_directory_removed_by_cleanup() {
+    // ディレクトリを作った直後に、空の親の片付け（Inbox の配置）が親ごと消した。作り直して tmp を作る
+    let dir = tempfile::tempdir().unwrap();
+    let root = RootDir::open(dir.path()).unwrap();
+    let rel = RelPath::parse("youtube/A/B").unwrap();
+    let a = dir.path().join("youtube/A");
+    let (tmp, _f) = root
+        .create_tmp_in_hooked(&rel, &|attempt| {
+            if attempt == 1 {
+                fs::remove_dir(a.join("B")).unwrap();
+                fs::remove_dir(&a).unwrap();
+            }
+        })
+        .unwrap();
+    assert_eq!(tmp.parent().as_ref(), Some(&rel));
+    assert!(dir.path().join(tmp.as_str()).is_file());
+}
+
+#[test]
+fn create_tmp_in_gives_up_after_the_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = RootDir::open(dir.path()).unwrap();
+    let rel = RelPath::parse("youtube/A").unwrap();
+    let a = dir.path().join("youtube/A");
+    let calls = std::cell::Cell::new(0);
+    let r = root.create_tmp_in_hooked(&rel, &|_| {
+        calls.set(calls.get() + 1);
+        fs::remove_dir(&a).unwrap();
+    });
+    assert!(matches!(r, Err(FsError::NotFound)), "{r:?}");
+    assert_eq!(calls.get(), spindle::fsroot::DIR_RACE_RETRIES);
+}
