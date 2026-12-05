@@ -105,6 +105,8 @@ pub fn ffmpeg_args(spec: &ExportSpec) -> Vec<String> {
             );
         }
         Format::Flac => {
+            // 32bit の可逆原本もあえて 24bit に丸める（32bit FLAC は ffmpeg では実験的エンコーダが要り、
+            // 読める再生側も限られる。R3）
             if deep {
                 push(
                     &mut a,

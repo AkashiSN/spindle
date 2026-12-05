@@ -3,13 +3,14 @@
 //!
 //! 流れ:
 //! 1. 置き場（`[download].dir`）を用意し、このジョブの古い `<job_id>.zip.part` と、保持期間を過ぎた
-//!    `<id>.zip`（待ち・実行中のジョブのものを除く）を消す
+//!    `<id>.zip`（待ち・実行中のジョブのものを除く）を消す。期限切れの掃除の失敗は警告に留める
 //! 2. 行を読み直し、見込みサイズと置き場の空きを比べる。足りなければ `Fatal`
 //! 3. `<job_id>.zip.part` に `ZipWriter` で書く（全エントリ Stored・zip64）。曲ごとに原本を
 //!    root から開いて fstat を行と照合し、同じ形式ならそのまま、違えば ffmpeg で置き場の
 //!    `spindle-download-<16hex>.<ext>` に変換してから入れる。見つからない（行が消えた曲を
 //!    含む）・変わっていた・形式が分からない・変換に失敗した曲は飛ばして note に残す（ジョブは
-//!    失敗させない。全曲飛ばしても空の zip で完了する）
+//!    失敗させない。全曲飛ばしても空の zip で完了する）。ffmpeg を起動できない・書き出し先に書けないといった
+//!    環境の失敗はどの曲でも同じなので、ジョブを `Fatal` で失敗させる
 //! 4. 1 曲ごとに `progress`（取り消しもここで効く）。終わったら `.part` を `<job_id>.zip` へ rename
 //!
 //! 冪等: 途中で止まったら `.part` と中間ファイルはガードが消し、再開時は最初から作り直す。
@@ -36,9 +37,11 @@ use crate::domain::relpath::RelPath;
 use crate::domain::tags::Codec;
 use crate::fsroot::{self, FsError, RootDir};
 use crate::jobs::note::{human_bytes, NOTE_LIST_MAX};
+use crate::jobs::process::ProcessError;
 use crate::jobs::{
     BoxFuture, Handler, HandlerResult, JobContext, JobError, JobType, NewJob, Outcome, TempGuard,
 };
+use crate::media::encode::EncodeError;
 use crate::media::export::{ExportEncoder, ExportSpec};
 
 const DEDUP_PREFIX: &str = "download:";
@@ -163,11 +166,21 @@ impl DownloadStore {
     }
 
     /// `<id>.zip` のうち、mtime が `finished_before`（UNIX 秒）より古く、`live_job_ids`
-    /// （待ち・実行中）に無いものを消す。消した数とバイト数
+    /// （待ち・実行中）に無いものを消す。消した数とバイト数。
+    /// 1 件消せなくても警告を出して残りを続ける（置き場を一覧できないときだけ Err）
     pub fn remove_expired(
         &self,
         finished_before: i64,
         live_job_ids: &HashSet<i64>,
+    ) -> io::Result<(usize, u64)> {
+        self.remove_expired_with(finished_before, live_job_ids, remove_if_exists)
+    }
+
+    fn remove_expired_with(
+        &self,
+        finished_before: i64,
+        live_job_ids: &HashSet<i64>,
+        remove: impl Fn(&Path) -> io::Result<bool>,
     ) -> io::Result<(usize, u64)> {
         let (mut n, mut bytes) = (0, 0u64);
         for (name, md, path) in self.files()? {
@@ -180,14 +193,28 @@ impl DownloadStore {
             if live_job_ids.contains(&id) {
                 continue;
             }
-            let mtime = md
-                .modified()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            if mtime < finished_before && remove_if_exists(&path)? {
-                n += 1;
-                bytes += md.len();
+            let mtime = match md.modified() {
+                Ok(t) => t
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0),
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "ダウンロードの zip の時刻を読めない");
+                    continue;
+                }
+            };
+            if mtime >= finished_before {
+                continue;
+            }
+            match remove(&path) {
+                Ok(true) => {
+                    n += 1;
+                    bytes += md.len();
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "期限切れのダウンロードを消せない");
+                }
             }
         }
         Ok((n, bytes))
@@ -386,9 +413,13 @@ impl DownloadHandler {
         tokio::task::spawn_blocking(move || -> Result<(), JobError> {
             std::fs::create_dir_all(store.dir())?;
             remove_if_exists(&store.part_path(job_id))?;
-            let (n, bytes) = store.remove_expired(finished_before, &live)?;
-            if n > 0 {
-                tracing::info!(n, bytes, "期限切れのダウンロードを消した");
+            // 期限切れの掃除はついで。失敗してもこのジョブは続ける（GC でも消す）
+            match store.remove_expired(finished_before, &live) {
+                Ok((0, _)) => {}
+                Ok((n, bytes)) => tracing::info!(n, bytes, "期限切れのダウンロードを消した"),
+                Err(e) => {
+                    tracing::warn!(job_id, error = %e, "期限切れのダウンロードを掃除できない")
+                }
             }
             Ok(())
         })
@@ -510,6 +541,11 @@ impl DownloadHandler {
                     Ok(()) => {}
                     Err(e) if e.is_cancelled() => return Err(JobError::Cancelled),
                     Err(e) => {
+                        // 環境の失敗（ffmpeg を起動できない・置き場に書けない）はどの曲でも同じなので
+                        // ジョブを失敗させる（`.part` と中間ファイルはガードが消す）
+                        if let Some(msg) = environment_failure(&e) {
+                            return Err(fatal(msg));
+                        }
                         // 壊れた原本などは曲ごとに飛ばす（中間ファイルは tmp のガードが消す）
                         tracing::warn!(
                             job_id = ctx.job.id,
@@ -539,6 +575,22 @@ impl DownloadHandler {
                 .map_err(join_failed)?
             }
         }
+    }
+}
+
+/// 変換の失敗が曲ではなく環境のせいなら、ジョブを失敗させる理由。
+/// ffmpeg の異常終了・タイムアウト（壊れた原本など）は `None`（その曲だけ飛ばす）
+fn environment_failure(e: &EncodeError) -> Option<String> {
+    match e {
+        EncodeError::Process(ProcessError::Spawn { program, source }) => {
+            Some(format!("{program} を起動できない: {source}"))
+        }
+        EncodeError::Io(source) => Some(format!("書き出し先に書けない: {source}")),
+        EncodeError::TmpDir { path, source } => Some(format!(
+            "書き出し先に書けない: {}: {source}",
+            path.display()
+        )),
+        _ => None,
     }
 }
 
@@ -600,6 +652,36 @@ mod tests {
         let note = result_note(Format::Wav, None, 0, 0, &many);
         assert_eq!(note.lines().count(), NOTE_LIST_MAX + 2);
         assert!(note.ends_with("…ほか 3 曲"));
+    }
+
+    #[test]
+    fn remove_expired_continues_past_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DownloadStore::new(dir.path().to_path_buf());
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        for name in ["1.zip", "2.zip", "3.zip"] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, b"abcd").unwrap();
+            File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let cutoff = now_epoch() - 3600;
+        // 2.zip だけ消せない
+        let res = store.remove_expired_with(cutoff, &HashSet::new(), |p| {
+            if p.ends_with("2.zip") {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                remove_if_exists(p)
+            }
+        });
+        assert_eq!(res.unwrap(), (2, 8));
+        assert!(dir.path().join("2.zip").exists());
+        assert!(!dir.path().join("1.zip").exists());
+        assert!(!dir.path().join("3.zip").exists());
     }
 
     #[test]

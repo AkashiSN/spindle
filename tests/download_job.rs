@@ -405,6 +405,58 @@ mod job {
     }
 
     #[tokio::test]
+    async fn fails_when_ffmpeg_cannot_start() {
+        require_ffmpeg!();
+        let env = Env::new();
+        env.add("A/01.flac", 1);
+        env.scan().await;
+        let id = env.track_id("A/01.flac");
+        // 変換が要る曲で ffmpeg を起動できないのは曲ではなく環境の失敗なので、ジョブを失敗させる
+        env.start_with(DownloadHandler::new(
+            env.library.clone(),
+            env.store.clone(),
+            ExportEncoder::new(env.dir.path().join("no-such-ffmpeg")),
+            env.db.clone(),
+            RETENTION,
+        ));
+        let job = env.download(vec![id], Format::Mp3, None).await;
+        assert_eq!(env.wait_job(job).await, JobState::Failed);
+        let err = env.col(job, "last_error").unwrap();
+        assert!(err.contains("を起動できない"), "{err}");
+        // .zip も .part も中間ファイルも残らない
+        assert!(
+            env.download_files().is_empty(),
+            "{:?}",
+            env.download_files()
+        );
+    }
+
+    #[tokio::test]
+    async fn expiry_sweep_failure_does_not_fail_job() {
+        use std::os::unix::fs::PermissionsExt as _;
+        require_ffmpeg!();
+        if rustix::process::geteuid().is_root() {
+            eprintln!("root では権限で一覧を止められないので skip");
+            return;
+        }
+        let env = Env::new();
+        env.add("A/01.flac", 1);
+        env.scan().await;
+        let id = env.track_id("A/01.flac");
+        // 置き場を一覧できない（書き込みはできる）。期限切れの掃除は失敗するが、ジョブは続ける
+        let set_mode = |m: u32| {
+            std::fs::set_permissions(env.downloads(), std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        set_mode(0o300);
+        env.start();
+        let job = env.download(vec![id], Format::Flac, None).await;
+        let state = env.wait_job(job).await;
+        set_mode(0o700);
+        assert_eq!(state, JobState::Done, "{:?}", env.col(job, "last_error"));
+        assert_eq!(env.download_files(), vec![format!("{job}.zip")]);
+    }
+
+    #[tokio::test]
     async fn notes_deleted_rows_and_unknown_codec() {
         require_ffmpeg!();
         let env = Env::new();

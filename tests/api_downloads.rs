@@ -493,3 +493,55 @@ async fn unavailable_without_store() {
         .await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[tokio::test]
+async fn file_rejects_symlink() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let id = app.add_job("done", Some(now_epoch() - 60), None);
+    // 置き場の外のファイルを指すシンボリックリンク。たどらずに無いものとして扱う
+    let target = app.dir.path().join("secret.bin");
+    std::fs::write(&target, b"do not serve").unwrap();
+    std::os::unix::fs::symlink(&target, app.store.zip_path(id)).unwrap();
+
+    let (st, _, body) = app
+        .get(&c, &format!("/api/downloads/{id}/file"), None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"], "not_found");
+
+    let (st, _, body) = app.get(&c, "/api/downloads", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let item = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["job_id"] == id)
+        .unwrap();
+    assert_eq!(item["available"], false, "{v}");
+    assert_eq!(item["bytes"], Value::Null, "{v}");
+}
+
+#[tokio::test]
+async fn file_rejects_other_job_types() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    // 終わった scan ジョブ。同じ id の zip が置き場にあっても配らない
+    let conn = app.conn();
+    conn.execute(
+        "INSERT INTO jobs (type, payload, state, created_at, finished_at)
+         VALUES ('scan', '{}', 'done', ?1, ?1)",
+        params![now_epoch() - 60],
+    )
+    .unwrap();
+    let id = conn.last_insert_rowid();
+    std::fs::write(app.store.zip_path(id), b"zz").unwrap();
+    let (st, _, body) = app
+        .get(&c, &format!("/api/downloads/{id}/file"), None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"], "not_found");
+}

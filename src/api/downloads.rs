@@ -379,9 +379,16 @@ pub async fn file(
     let path = store.zip_path(job_id);
     let opened =
         tokio::task::spawn_blocking(move || -> std::io::Result<Option<(std::fs::File, u64)>> {
-            let file = match std::fs::File::open(&path) {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // シンボリックリンクはたどらない（一覧の zip_size と同じく通常ファイルだけを配る）
+            let file = match std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+            {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
                 Err(e) => return Err(e),
             };
             let md = file.metadata()?;
