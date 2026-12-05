@@ -2,16 +2,20 @@
 // ④ 実行。② で 1 つ選ぶと ③ ④ がその操作用になる。操作には「巻き戻せる変更 / ジョブ / 読むだけ / すぐ反映」の印。
 // リネーム / 正規化は preview（old → new と衝突理由の一覧）→ 適用、RG 解析 / RG 書き込み / FLAC 検査等は
 // 投入して件数を出す。アートワークはアップロード → プレビュー → 選択の埋め込み画像を差し替え（D-60）。
-// プレイリストへ追加・album gain（D-74）もここ。状態は hooks/useOperations
+// プレイリストへ追加・album gain（D-74）、選択の書き出し（ダウンロード。hooks/useDownloads）もここ。
+// 状態は hooks/useOperations
 
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import type { AlbumRow, Playlist } from '../api/types'
 import { useLocalStorageState } from '../hooks/useLocalStorageState'
+import type { Downloads } from '../hooks/useDownloads'
 import type { Operations, PathKind } from '../hooks/useOperations'
 import { ALBUM_GAIN_LIMIT } from '../lib/albumGain'
 import { albumTitle, artworkUrl, uploadedSummary } from '../lib/artwork'
+import { downloadBlocked } from '../lib/download'
 import { formatCount } from '../lib/format'
 import { pathPreviewSummary } from '../lib/operations'
+import { DownloadCheck, DownloadList } from './DownloadSection'
 import { PanelTargetStep, type PanelTarget } from './PanelTargetStep'
 import { Step } from './Step'
 
@@ -37,6 +41,7 @@ type OpId =
   | 'verify'
   | 'artwork'
   | 'playlist'
+  | 'download'
 
 /** 操作の性質（③ の見出しの印と ④ の見出し） */
 type OpNature = 'undo' | 'job' | 'read' | 'now'
@@ -105,6 +110,10 @@ const GROUPS: { title: string; ops: OpDef[] }[] = [
       { id: 'playlist', label: 'プレイリストへ追加', nature: 'now', desc: '手動プレイリストの末尾に足す' },
     ],
   },
+  {
+    title: '書き出し',
+    ops: [{ id: 'download', label: 'ダウンロード', nature: 'job', desc: '選択を形式を選んで zip で落とす' }],
+  },
 ]
 
 const ALL_OPS = GROUPS.flatMap((g) => g.ops)
@@ -119,6 +128,7 @@ const NATURE: Record<OpNature, { badge: string; cls: string; verb: string }> = {
 
 export function OperationsPanel({
   ops,
+  downloads,
   hasSelection,
   target,
   playlists,
@@ -127,6 +137,8 @@ export function OperationsPanel({
   onOpenLog,
 }: {
   ops: Operations
+  /** 書き出し > ダウンロード（hooks/useDownloads） */
+  downloads: Downloads
   hasSelection: boolean
   target: PanelTarget
   /** 「プレイリストへ追加」の候補（手動のみ）と追加の実行（P1-6） */
@@ -147,6 +159,13 @@ export function OperationsPanel({
   const pv = pathKind != null && ops.pathPreview?.kind === pathKind ? ops.pathPreview : null
   const pathStale = pathKind != null && ops.pathStale === pathKind
   const manual = playlists.filter((p) => p.kind === 'manual')
+  // ダウンロードの preview と一覧は ③ でダウンロードを見ている間だけ引く
+  const setDownloadShown = downloads.setShown
+  const downloadShown = op.id === 'download'
+  useEffect(() => {
+    setDownloadShown(downloadShown)
+    return () => setDownloadShown(false)
+  }, [setDownloadShown, downloadShown])
 
   const label = (id: string, text: string) => (ops.busy === id ? `${text}…` : text)
   // 実行中は切り替えない（遅れて返った結果が別の操作の段に出ないように）。切り替えたら前の操作の
@@ -155,6 +174,7 @@ export function OperationsPanel({
     if (id === picked || busy) return
     setPicked(id)
     ops.clearMessages()
+    downloads.clearMessages()
   }
 
   // ③ の中身と ④ を押せるか（押せない理由）
@@ -333,7 +353,14 @@ export function OperationsPanel({
         if (addTo !== '') onAddToPlaylist(addTo)
       }
       break
+    case 'download':
+      check = <DownloadCheck d={downloads} hasSelection={hasSelection} />
+      if (blocked == null) blocked = downloadBlocked(downloads)
+      runLabel = downloads.starting ? 'ダウンロードを準備…' : 'ダウンロードを準備'
+      run = () => void downloads.start()
+      break
   }
+  const notice = op.id === 'download' ? downloads.notice : ops.notice
 
   const checkDone = hasSelection && blocked == null
   const stale = pathStale && pv == null
@@ -387,7 +414,7 @@ export function OperationsPanel({
         </div>
       </Step>
 
-      <Step no={4} title={nature.verb} wait={!checkDone && ops.notice == null} done={ops.notice != null}>
+      <Step no={4} title={nature.verb} wait={!checkDone && notice == null} done={notice != null}>
         <div className="op-actions">
           {run == null ? (
             <span className="muted small">③ で切り替えるとすぐ反映される</span>
@@ -404,7 +431,12 @@ export function OperationsPanel({
                   aria-label="説明"
                 />
               )}
-              <button type="button" className="primary" disabled={busy || blocked != null} onClick={run}>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy || downloads.starting || blocked != null}
+                onClick={run}
+              >
                 {runLabel}
               </button>
               {blocked != null && <span className="muted small">{blocked}</span>}
@@ -451,6 +483,20 @@ export function OperationsPanel({
             </p>
           )}
           {op.id === 'verify' && ops.verifyResult && <VerifyResult result={ops.verifyResult} onOpenLog={onOpenLog} />}
+          {op.id === 'download' && (
+            <>
+              {downloads.error && <p className="error small">{downloads.error}</p>}
+              {downloads.notice && (
+                <p className="panel-banner ok small">
+                  {downloads.notice}{' '}
+                  <button type="button" className="ghost" onClick={downloads.clearMessages} title="閉じる">
+                    ×
+                  </button>
+                </p>
+              )}
+              <DownloadList d={downloads} />
+            </>
+          )}
         </div>
       </Step>
     </div>

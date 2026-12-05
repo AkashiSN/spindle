@@ -8,6 +8,7 @@
 import type { Device, Playlist, TrackDetail, TrackRow } from '../api/types'
 import type { BatchEdit } from '../hooks/useBatchEdit'
 import { useDragSize } from '../hooks/useDragSize'
+import type { Downloads } from '../hooks/useDownloads'
 import type { Operations } from '../hooks/useOperations'
 import { formatCount } from '../lib/format'
 import type { Selection } from '../lib/selection'
@@ -38,6 +39,7 @@ export function RightPanel({
   details,
   edit,
   ops,
+  downloads,
   playlists,
   onAddToPlaylist,
   albumGain,
@@ -53,6 +55,8 @@ export function RightPanel({
   details: { details: ReadonlyMap<number, TrackDetail>; loading: boolean; error: string | null }
   edit: BatchEdit
   ops: Operations
+  /** 操作タブ「書き出し > ダウンロード」（hooks/useDownloads） */
+  downloads: Downloads
   /** 「プレイリストへ追加」の候補（手動のみ）と追加の実行（P1-6） */
   playlists: Playlist[]
   onAddToPlaylist: (playlistId: number) => void
@@ -155,6 +159,7 @@ export function RightPanel({
         <div className="panel-body">
           <OperationsPanel
             ops={ops}
+            downloads={downloads}
             hasSelection={selection.kind !== 'none'}
             target={target}
             playlists={playlists}

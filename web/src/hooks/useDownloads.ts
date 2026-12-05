@@ -1,0 +1,259 @@
+// 操作タブ「書き出し > ダウンロード」の状態: 形式・ビットレート、preview、準備の投入、最近のダウンロードの一覧、
+// 自動ダウンロード。
+//
+// - preview は ③ を見ている間（setShown(true)）だけ、選択・形式・ビットレートが変わるたびに引き直す（間引く）。
+//   表示中の preview は引いたときの組に紐づけ、組が変わったら引き終わるまで「プレビュー中…」にする
+// - 投入が 409 `preview_stale`（token の期限切れ）なら preview を捨てて「プレビューし直す」を出す
+// - 自動ダウンロード（lib/download の shouldAutoDownload）: このタブで始めたジョブ（メモリだけ）が done に
+//   なったとき、タブが見えていれば `<a href download>` をクリックする。見えていなければ何もしない
+//   （戻ってきたら [ダウンロード] を押す）。SSE を取りこぼしたときは一覧を引き直したときに同じ判定をする
+// - job イベントには種別が無いので、一覧に載っている・このタブで始めた id だけを見る。進捗はその場で
+//   書き換え、終端で一覧を引き直す
+// - App から画面に関わらず onJob を受ける（ライブラリ以外を見ていても、タブが見えていれば落とす）
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ApiError, apiFetch, apiPost, parseErrorBody } from '../api/client'
+import type { DownloadFormat, DownloadItem, DownloadList, DownloadPreview, JobEvent } from '../api/types'
+import { defaultBitrate, fileUrl, FORMATS, shouldAutoDownload } from '../lib/download'
+import { operationErrorMessage } from '../lib/operations'
+import type { Selection } from '../lib/selection'
+import { toSelectionBody } from '../lib/selection'
+import { useLocalStorageState } from './useLocalStorageState'
+
+export type Downloads = {
+  format: DownloadFormat
+  /** 形式を変える。ビットレートはその形式の既定に戻す */
+  setFormat: (f: DownloadFormat) => void
+  /** FLAC / WAV は null */
+  bitrate: number | null
+  setBitrate: (kbps: number) => void
+  /** 現在の選択・形式・ビットレートに対する preview（引き直し中・古いときは null） */
+  preview: DownloadPreview | null
+  previewing: boolean
+  previewError: string | null
+  /** 投入が preview_stale で断られた（③ で「プレビューし直す」） */
+  stale: boolean
+  repreview: () => void
+  /** ③ でダウンロードを見ているか（preview と一覧の取得はこれが true の間だけ） */
+  setShown: (shown: boolean) => void
+  /** 最近のダウンロード（新しい順）。まだ取っていなければ null */
+  items: DownloadItem[] | null
+  /** 一覧を取った時刻（epoch 秒。期限の「今日 / 明日」の基準） */
+  listedAt: number
+  starting: boolean
+  error: string | null
+  notice: string | null
+  clearMessages: () => void
+  /** [ダウンロードを準備]。preview の token でジョブを入れる */
+  start: () => Promise<void>
+  cancel: (jobId: number) => Promise<void>
+  /** できた zip を落とす（[ダウンロード]） */
+  fetchFile: (jobId: number) => void
+  onJob: (e: JobEvent) => void
+  refresh: () => void
+}
+
+const PREVIEW_DELAY_MS = 250
+const TERMINAL = new Set(['done', 'failed', 'cancelled'])
+
+const isFormat = (v: unknown): v is DownloadFormat => FORMATS.includes(v as DownloadFormat)
+
+const visible = () => document.visibilityState === 'visible'
+
+export function useDownloads(selection: Selection): Downloads {
+  const [format, setFormatState] = useLocalStorageState<DownloadFormat>('download.format', 'flac', isFormat)
+  const [bitrate, setBitrateState] = useState<number | null>(() => defaultBitrate(format))
+  const [shown, setShown] = useState(false)
+  const [stored, setStored] = useState<{ key: string; preview: DownloadPreview } | null>(null)
+  const [previewError, setPreviewError] = useState<{ key: string; message: string } | null>(null)
+  const [stale, setStale] = useState(false)
+  const [nonce, setNonce] = useState(0)
+  const [items, setItems] = useState<DownloadItem[] | null>(null)
+  const [listedAt, setListedAt] = useState(0)
+  const [starting, setStarting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+
+  // SSE のコールバックは描画をまたいで呼ばれるので ref で持つ
+  const startedHere = useRef(new Set<number>())
+  const fetched = useRef(new Set<number>())
+  const known = useRef(new Set<number>())
+  const listSeq = useRef(0)
+
+  const sel = useMemo(() => toSelectionBody(selection), [selection])
+  const key = useMemo(() => JSON.stringify([sel, format, bitrate, nonce]), [sel, format, bitrate, nonce])
+  const preview = !stale && stored != null && stored.key === key ? stored.preview : null
+  const currentError = previewError != null && previewError.key === key ? previewError.message : null
+  const previewing = shown && sel != null && !stale && preview == null && currentError == null
+
+  const setFormat = useCallback(
+    (f: DownloadFormat) => {
+      setFormatState(f)
+      setBitrateState(defaultBitrate(f))
+    },
+    [setFormatState],
+  )
+  const setBitrate = useCallback((kbps: number) => setBitrateState(kbps), [])
+
+  useEffect(() => {
+    if (!shown || sel == null || stale) return
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      parseErrorBody<DownloadPreview>('/api/downloads/preview', {
+        method: 'POST',
+        body: JSON.stringify({ selection: sel, format, bitrate: bitrate ?? undefined }),
+      })
+        .then((r) => {
+          if (cancelled) return
+          if (r.ok) setStored({ key, preview: r.body })
+          else setPreviewError({ key, message: operationErrorMessage(r.status, r.body) })
+        })
+        .catch((e: unknown) => {
+          if (!cancelled) setPreviewError({ key, message: e instanceof Error ? e.message : String(e) })
+        })
+    }, PREVIEW_DELAY_MS)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [shown, sel, format, bitrate, key, stale])
+
+  const repreview = useCallback(() => {
+    setStale(false)
+    setStored(null)
+    setPreviewError(null)
+    setNonce((n) => n + 1)
+  }, [])
+
+  const fetchFile = useCallback((jobId: number) => {
+    fetched.current.add(jobId)
+    const a = document.createElement('a')
+    a.href = fileUrl(jobId)
+    a.download = ''
+    a.style.display = 'none'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  }, [])
+
+  const refresh = useCallback(() => {
+    const seq = ++listSeq.current
+    apiFetch<DownloadList>('/api/downloads')
+      .then((l) => {
+        if (seq !== listSeq.current) return
+        known.current = new Set(l.items.map((i) => i.job_id))
+        setItems(l.items)
+        setListedAt(Date.now() / 1000)
+        // SSE の取りこぼし: 一覧で done を見つけたら同じ判定で落とす
+        for (const i of l.items) {
+          const e = { id: i.job_id, state: i.state }
+          if (i.available && shouldAutoDownload(e, startedHere.current, visible(), fetched.current)) {
+            fetchFile(i.job_id)
+          }
+        }
+      })
+      .catch(() => {
+        // 一時的な失敗は次の job イベント・表示で取り直す
+      })
+  }, [fetchFile])
+
+  useEffect(() => {
+    if (shown) refresh()
+  }, [shown, refresh])
+
+  const onJob = useCallback(
+    (e: JobEvent) => {
+      if (!startedHere.current.has(e.id) && !known.current.has(e.id)) return
+      setItems((list) =>
+        list == null
+          ? list
+          : list.map((i) =>
+              i.job_id === e.id ? { ...i, state: e.state, done: e.done ?? i.done, total: e.total ?? i.total } : i,
+            ),
+      )
+      if (shouldAutoDownload(e, startedHere.current, visible(), fetched.current)) fetchFile(e.id)
+      if (TERMINAL.has(e.state)) refresh()
+    },
+    [fetchFile, refresh],
+  )
+
+  const start = useCallback(async () => {
+    if (preview == null) {
+      setError('先にプレビューしてください')
+      return
+    }
+    setStarting(true)
+    setError(null)
+    setNotice(null)
+    try {
+      const r = await parseErrorBody<{ job_id: number }>('/api/downloads', {
+        method: 'POST',
+        body: JSON.stringify({ selection_token: preview.selection_token, format, bitrate: bitrate ?? undefined }),
+      })
+      if (r.ok) {
+        startedHere.current.add(r.body.job_id)
+        setNotice(`ダウンロードの準備を始めた（ジョブ #${r.body.job_id}）。できたら自動で落とす`)
+        refresh()
+        return
+      }
+      const body = r.body as { error?: string } | null
+      if (r.status === 409 && body?.error === 'preview_stale') {
+        setStale(true)
+        setError('プレビューが古くなりました。③ でプレビューし直してください')
+        return
+      }
+      setError(operationErrorMessage(r.status, r.body))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setStarting(false)
+    }
+  }, [preview, format, bitrate, refresh])
+
+  const cancel = useCallback(
+    async (jobId: number) => {
+      try {
+        await apiPost<void>(`/api/jobs/${jobId}/cancel`, {})
+      } catch (e) {
+        setError(
+          e instanceof ApiError && e.code === 'not_cancellable'
+            ? `#${jobId}: 既に終わっている`
+            : e instanceof Error
+              ? e.message
+              : String(e),
+        )
+      }
+      refresh()
+    },
+    [refresh],
+  )
+
+  const clearMessages = useCallback(() => {
+    setError(null)
+    setNotice(null)
+  }, [])
+
+  return {
+    format,
+    setFormat,
+    bitrate,
+    setBitrate,
+    preview,
+    previewing,
+    previewError: currentError,
+    stale,
+    repreview,
+    setShown,
+    items,
+    listedAt,
+    starting,
+    error,
+    notice,
+    clearMessages,
+    start,
+    cancel,
+    fetchFile,
+    onJob,
+    refresh,
+  }
+}

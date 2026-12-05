@@ -604,3 +604,42 @@ export type UploadView = {
 export type UploadBrokenView = { dir: string; mtime_ns: number; reason: string; deletable: boolean }
 export type UploadList = { items: UploadView[]; broken: UploadBrokenView[] }
 export type UploadPatch = Partial<UploadChoices> & { removed_origins?: string[] }
+
+/** ダウンロード（操作タブ「書き出し」）の形式 */
+export type DownloadFormat = 'flac' | 'aac' | 'opus' | 'mp3' | 'wav'
+
+/** `POST /api/downloads/preview` の応答 */
+export type DownloadPreview = {
+  selection_token: string
+  /** 固めた集合の曲数（見つからない曲を含む） */
+  total: number
+  copy: number
+  transcode: number
+  /** 変換のうち、非可逆 → 別の非可逆（音質が落ちる） */
+  lossy_to_lossy: number
+  missing: number
+  estimated_bytes: number
+  max_tracks: number
+  max_bytes: number
+  over_limit: 'tracks' | 'bytes' | null
+}
+
+/** `GET /api/downloads` の 1 行 */
+export type DownloadItem = {
+  job_id: number
+  state: JobState
+  done: number | null
+  total: number | null
+  format: DownloadFormat | null
+  bitrate: number | null
+  tracks: number
+  created_at: number
+  finished_at: number | null
+  expires_at: number | null
+  bytes: number | null
+  /** 完了・期限内・zip がある */
+  available: boolean
+  error: string | null
+}
+
+export type DownloadList = { items: DownloadItem[] }

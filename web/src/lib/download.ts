@@ -1,0 +1,152 @@
+// ライブラリのダウンロード（操作タブ「書き出し」）の純粋な部分: ビットレートの許可リスト、自動ダウンロードの
+// 判定、preview の内訳・注意・止める理由、「最近のダウンロード」の 1 行。状態は hooks/useDownloads
+
+import type { DownloadFormat } from '../api/types'
+import { formatCount } from './format'
+import { formatBytes } from './settings'
+
+export const FORMATS: readonly DownloadFormat[] = ['flac', 'aac', 'opus', 'mp3', 'wav']
+
+export const FORMAT_LABEL: Record<DownloadFormat, string> = {
+  flac: 'FLAC',
+  aac: 'AAC',
+  opus: 'Opus',
+  mp3: 'MP3',
+  wav: 'WAV',
+}
+
+/** ビットレート（kbps）を選べる形式の既定と許可リスト（サーバの許可リストと同じ値） */
+export const BITRATES: Record<'aac' | 'opus' | 'mp3', { def: number; options: number[] }> = {
+  aac: { def: 256, options: [128, 192, 256, 320] },
+  opus: { def: 160, options: [96, 128, 160, 192, 256] },
+  mp3: { def: 320, options: [128, 192, 256, 320] },
+}
+
+export function hasBitrate(f: string): f is keyof typeof BITRATES {
+  return f === 'aac' || f === 'opus' || f === 'mp3'
+}
+
+/** 形式の既定のビットレート。FLAC / WAV は null（送らない） */
+export function defaultBitrate(f: DownloadFormat): number | null {
+  return hasBitrate(f) ? BITRATES[f].def : null
+}
+
+/**
+ * 終わったダウンロードをそのまま落とすか。このタブで始めたもので、タブが見えていて、まだ落としていない
+ * ときだけ（リロードや別のタブで始めたものは落とさない。見ていなければ [ダウンロード] を押してもらう）
+ */
+export function shouldAutoDownload(
+  e: { id: number; state: string },
+  startedHere: ReadonlySet<number>,
+  visible: boolean,
+  alreadyFetched: ReadonlySet<number>,
+): boolean {
+  return e.state === 'done' && startedHere.has(e.id) && visible && !alreadyFetched.has(e.id)
+}
+
+export function previewWarning(p: { lossy_to_lossy: number }): string | null {
+  return p.lossy_to_lossy > 0 ? `${formatCount(p.lossy_to_lossy)} 曲は非可逆からの再変換で音質が落ちます` : null
+}
+
+export function previewSummary(p: {
+  total: number
+  copy: number
+  transcode: number
+  missing: number
+  estimated_bytes: number
+}): string {
+  return `選択 ${formatCount(p.total)} 曲: 原本のまま ${formatCount(p.copy)} 曲 / 変換 ${formatCount(p.transcode)} 曲　見込み ${formatBytes(p.estimated_bytes)}`
+}
+
+/** preview の結果で [ダウンロードを準備] を止める理由。止めなければ null */
+export function previewBlocked(p: {
+  total: number
+  missing: number
+  max_tracks: number
+  max_bytes: number
+  over_limit: 'tracks' | 'bytes' | null
+}): string | null {
+  if (p.over_limit === 'tracks') return `曲数が上限（${formatCount(p.max_tracks)} 曲）を超えています。選択を絞ってください`
+  if (p.over_limit === 'bytes')
+    return `見込みサイズが上限（${formatBytes(p.max_bytes)}）を超えています。選択を絞るか形式を変えてください`
+  if (p.total - p.missing <= 0) return '落とせる曲がありません（すべて見つからない）'
+  return null
+}
+
+/** [ダウンロードを準備] を止める理由（選択はある前提）。止めなければ null */
+export function downloadBlocked(d: {
+  stale: boolean
+  previewing: boolean
+  previewError: string | null
+  preview: Parameters<typeof previewBlocked>[0] | null
+}): string | null {
+  if (d.stale) return 'プレビューが古くなりました。③ でプレビューし直す'
+  if (d.previewing) return 'プレビュー中…'
+  if (d.preview == null) return d.previewError != null ? '③ のプレビューに失敗した' : '③ のプレビューが済むと押せる'
+  return previewBlocked(d.preview)
+}
+
+export function itemLabel(i: { format: string; bitrate: number | null; tracks: number }): string {
+  const name = FORMAT_LABEL[i.format as DownloadFormat] ?? i.format
+  const head = i.bitrate != null && hasBitrate(i.format) ? `${name} ${i.bitrate}k` : name
+  return `${head} · ${formatCount(i.tracks)} 曲`
+}
+
+const pad2 = (n: number) => String(n).padStart(2, '0')
+
+/** 期限の表示（「今日 23:05 まで」「明日 14:02 まで」「12/8 09:00 まで」）。時刻は epoch 秒 */
+export function expiryLabel(expiresAt: number, now: number): string {
+  const d = new Date(expiresAt * 1000)
+  const today = new Date(now * 1000)
+  today.setHours(0, 0, 0, 0)
+  const tomorrow = new Date(today)
+  tomorrow.setDate(today.getDate() + 1)
+  const day = new Date(d)
+  day.setHours(0, 0, 0, 0)
+  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+  const date =
+    day.getTime() === today.getTime()
+      ? '今日'
+      : day.getTime() === tomorrow.getTime()
+        ? '明日'
+        : `${d.getMonth() + 1}/${d.getDate()}`
+  return `${date} ${hm} まで`
+}
+
+/** 「最近のダウンロード」の状態の欄 */
+export function itemStatus(
+  i: {
+    state: string
+    done: number | null
+    total: number | null
+    bytes: number | null
+    expires_at: number | null
+    available: boolean
+    error: string | null
+  },
+  now: number,
+): string {
+  switch (i.state) {
+    case 'queued':
+      return '待ち'
+    case 'running':
+      return i.done != null && i.total != null ? `準備中 ${formatCount(i.done)} / ${formatCount(i.total)}` : '準備中'
+    case 'done': {
+      if (!i.available) return '期限切れ'
+      const parts = ['準備完了']
+      if (i.bytes != null) parts.push(formatBytes(i.bytes))
+      if (i.expires_at != null) parts.push(expiryLabel(i.expires_at, now))
+      return parts.join(' · ')
+    }
+    case 'failed':
+      return i.error ? `失敗: ${i.error}` : '失敗'
+    case 'cancelled':
+      return '取り消した'
+    default:
+      return i.state
+  }
+}
+
+export function fileUrl(jobId: number): string {
+  return `/api/downloads/${jobId}/file`
+}

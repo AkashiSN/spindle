@@ -3619,3 +3619,46 @@ table.inbox-tracks tbody tr:hover td.inbox-cell-changed {
   background: var(--badge-red-bg);
   color: var(--badge-red-fg);
 }
+/* 操作タブ「書き出し > ダウンロード」（③ の形式と preview、④ の最近のダウンロード） */
+.download-check {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.download-formats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+.download-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.download-list h4 {
+  margin: 6px 0 2px;
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: normal;
+}
+.download-list ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.download-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.download-list .download-label {
+  font-weight: 600;
+}
+.download-list .download-status {
+  overflow-wrap: anywhere;
+}
