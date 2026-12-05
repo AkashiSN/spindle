@@ -493,6 +493,11 @@ code {
   background: var(--accent-bg);
   border-color: var(--accent);
 }
+/* 配下のアルバムの一部だけが選ばれている（D-117） */
+.tree-node.partial {
+  border-color: var(--accent);
+  border-style: dashed;
+}
 .tree-node.leaf {
   margin-left: 18px;
   width: calc(100% - 18px);

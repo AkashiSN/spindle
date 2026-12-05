@@ -30,7 +30,7 @@ export function AlbumGrid({
       <header className="album-grid-head">
         <h1>アルバム</h1>
         <span className="muted">{pending ? '…' : albumCountLabel(rows.length, total, filtered)}</span>
-        {filtered && <span className="muted small">（表と同じ絞り込み）</span>}
+        {filtered && <span className="muted small">（フラグ・検索で絞り込み中）</span>}
         {error ? <span className="error">{error}</span> : null}
       </header>
       {rows.length === 0 ? (
