@@ -12,7 +12,6 @@ import {
   EMPTY_ALBUM_SEL,
   nodeState,
   scopeForAll,
-  scopeForPlaylist,
   type SidebarScope,
 } from '../lib/albumSelection'
 import { FLAGS, FLAG_LABELS, type Flag } from '../lib/filter'
@@ -29,6 +28,7 @@ export function Sidebar({
   albums,
   scope,
   onScope,
+  onOpenPlaylist,
   albumSel,
   onAlbumSel,
   query,
@@ -47,6 +47,8 @@ export function Sidebar({
   /** プレイリスト・フラグ・端末に未反映。検索語 q は別に持つ */
   scope: SidebarScope
   onScope: (s: SidebarScope) => void
+  /** プレイリストを選ぶ（アルバム画面ならライブラリへ移る） */
+  onOpenPlaylist: (id: number) => void
   /** ツリーの選択（アルバムグリッドと共有） */
   albumSel: AlbumSel
   onAlbumSel: (sel: AlbumSel) => void
@@ -250,7 +252,7 @@ export function Sidebar({
       <PlaylistSection
         playlists={playlists}
         activeId={scope.playlist_id ?? null}
-        onOpen={(id) => onScope(scopeForPlaylist(scope, id))}
+        onOpen={onOpenPlaylist}
         onDeleted={onPlaylistDeleted}
         onDropTracks={onDropTracks}
         onEditRule={onEditRule}

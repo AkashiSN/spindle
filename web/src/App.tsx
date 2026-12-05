@@ -465,20 +465,25 @@ function Shell({ onLogout }: { onLogout: () => void }) {
   const handleRange = useCallback((end: number) => {
     visibleEnd.current = end
   }, [])
-  // サイドバーの scope（プレイリスト・フラグ・端末に未反映）。ツリーと同じく画面は移らない。
-  // ただしアルバム画面でプレイリストを開いたらライブラリへ（プレイリストはアルバムの集合ではない）
+  // サイドバーの scope（プレイリスト・フラグ・端末に未反映）。ツリーと同じく画面は移らない
   const changeScope = useCallback(
     (s: SidebarScope) => {
       // プレイリストに入ったら position 順、出たら既定ソートへ（lib/playlists）
       setSort((sort) => sortForScope(scope, s, sort))
       setScope(s)
-      if (s.playlist_id != null) {
-        // プレイリストとアルバムの選択は排他
-        setAlbumSel(EMPTY_ALBUM_SEL)
-        if (view === 'albums') setView('tracks')
-      }
+      // プレイリストとアルバムの選択は排他
+      if (s.playlist_id != null) setAlbumSel(EMPTY_ALBUM_SEL)
     },
-    [scope, view],
+    [scope],
+  )
+  // サイドバーでプレイリストを選んだとき。アルバム画面ならライブラリへ移る（プレイリストはアルバムの集合ではない）。
+  // 移るのはこの操作だけで、プレイリストを開いたまま押したフラグ・All Music などでは移らない
+  const openPlaylist = useCallback(
+    (id: number) => {
+      changeScope(scopeForPlaylist(scope, id))
+      if (view === 'albums') setView('tracks')
+    },
+    [scope, view, changeScope],
   )
   const changeAlbumSel = useCallback(
     (sel: AlbumSel) => {
@@ -619,6 +624,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
         albums={albums.albums}
         scope={scope}
         onScope={changeScope}
+        onOpenPlaylist={openPlaylist}
         albumSel={albumSel}
         onAlbumSel={changeAlbumSel}
         query={query}
