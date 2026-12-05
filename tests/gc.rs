@@ -4,6 +4,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -1263,6 +1264,47 @@ async fn gc_job_prunes_job_rows_and_keeps_itself() {
         1,
         "自分（終端直後の done）は消えない"
     );
+}
+
+/// 期限切れのダウンロードの zip を GC ジョブが消す（期限内と待ち・実行中のものは残す）
+#[tokio::test]
+async fn gc_removes_expired_download_zips() {
+    use spindle::jobs::handlers::download::DownloadStore;
+    let env = Env::new();
+    env.retire_fake_gc_job();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DownloadStore::new(dir.path().to_path_buf()));
+    let put = |name: &str, age_secs: u64| {
+        let f = std::fs::File::create(dir.path().join(name)).unwrap();
+        f.write_all_at(b"zip", 0).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(age_secs))
+            .unwrap();
+    };
+    put("100.zip", 7200); // 期限切れ
+    put("101.zip", 10); // 期限内
+    put("102.zip", 7200); // 期限切れだが待ちのジョブ
+    env.conn()
+        .execute(
+            "INSERT INTO jobs (id, type, payload, state, created_at) VALUES (102, 'download', '{}', 'queued', 1)",
+            [],
+        )
+        .unwrap();
+    let mut reg = Registry::new();
+    reg.register(
+        JobType::Gc,
+        Arc::new(
+            GcHandler::new(env.db.clone(), env.roots.clone(), RETENTION)
+                .with_downloads(Arc::clone(&store), 3600),
+        ),
+    );
+    let gc_id = match env.jobs.enqueue(new_gc_job()).await.unwrap() {
+        EnqueueResult::Inserted(id) | EnqueueResult::Duplicate(id) => id,
+    };
+    env.jobs.start(reg, env.shutdown.clone());
+    assert_eq!(env.wait_job(gc_id).await, JobState::Done);
+    assert!(!dir.path().join("100.zip").exists());
+    assert!(dir.path().join("101.zip").exists());
+    assert!(dir.path().join("102.zip").exists());
 }
 
 // ---------------------------------------------------------------- 終端した同期の計画（P5-6）

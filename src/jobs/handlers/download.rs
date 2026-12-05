@@ -27,8 +27,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::db::downloads::{self as dbdl, DownloadRow};
+use crate::db::now_epoch;
 use crate::db::Db;
-use crate::db::{now_epoch, DbError};
 use crate::domain::download::{
     action_for, entry_names, estimate_bytes, resolve_bitrate, Action, Format, SizeInput,
 };
@@ -380,18 +380,7 @@ impl DownloadHandler {
 
     /// 置き場を用意し、このジョブの古い `.part` と期限切れの zip を消す
     async fn prepare_dir(&self, job_id: i64) -> Result<(), JobError> {
-        let live: HashSet<i64> = self
-            .db
-            .read(|c| {
-                let mut stmt = c.prepare_cached(
-                    "SELECT id FROM jobs WHERE type = ?1 AND state IN ('queued', 'running')",
-                )?;
-                let ids = stmt
-                    .query_map([JobType::Download.as_str()], |r| r.get(0))?
-                    .collect::<rusqlite::Result<HashSet<i64>>>()?;
-                Ok::<_, DbError>(ids)
-            })
-            .await?;
+        let live: HashSet<i64> = self.db.read(dbdl::live_job_ids).await?;
         let store = Arc::clone(&self.store);
         let finished_before = now_epoch() - self.retention_secs;
         tokio::task::spawn_blocking(move || -> Result<(), JobError> {

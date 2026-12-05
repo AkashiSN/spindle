@@ -1,5 +1,7 @@
 //! ダウンロード機能の DB 読み出し（対象行と、画面に出すジョブ一覧）。
 
+use std::collections::HashSet;
+
 use rusqlite::{params, Connection};
 
 use super::jobs::{job_from_row, subject_of, Job, JobType, JOB_COLUMNS};
@@ -82,6 +84,16 @@ pub fn list_jobs(conn: &Connection, finished_since: i64) -> Result<Vec<Job>> {
         Ok(job)
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// 待ち・実行中の download ジョブの id。この zip は作成中・受け取り待ちなので期限切れの掃除から外す
+pub fn live_job_ids(conn: &Connection) -> Result<HashSet<i64>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT id FROM jobs WHERE type = ?1 AND state IN ('queued', 'running')")?;
+    let ids = stmt
+        .query_map([JobType::Download.as_str()], |r| r.get(0))?
+        .collect::<rusqlite::Result<HashSet<i64>>>()?;
+    Ok(ids)
 }
 
 #[cfg(test)]

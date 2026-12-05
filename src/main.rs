@@ -459,6 +459,21 @@ async fn main() -> anyhow::Result<()> {
             },
         )),
     );
+    // ライブラリからのダウンロード（選んだ曲を zip に）。置き場は `[download].dir`。前回の強制終了で
+    // 残った作成中の zip と変換の中間はワーカーを起こす前に消す
+    let download_store = Arc::new(DownloadStore::new(state.config.download.dir.clone()));
+    std::fs::create_dir_all(download_store.dir()).with_context(|| {
+        format!(
+            "ダウンロードの置き場を作れない: {}",
+            download_store.dir().display()
+        )
+    })?;
+    state = state.with_downloads(Arc::clone(&download_store));
+    match download_store.sweep_dir() {
+        Ok(0) => {}
+        Ok(swept) => info!(swept, "ダウンロードの置き場の残りを消した"),
+        Err(e) => warn!(error = %e, "ダウンロードの置き場を掃除できない"),
+    }
     registry.register(
         JobType::Gc,
         Arc::new(
@@ -467,7 +482,11 @@ async fn main() -> anyhow::Result<()> {
                 gc_roots,
                 i64::from(state.config.gc.retention_days) * 86_400,
             )
-            .with_jobs_retention(spindle::api::gc::jobs_retention(&state)),
+            .with_jobs_retention(spindle::api::gc::jobs_retention(&state))
+            .with_downloads(
+                Arc::clone(&download_store),
+                i64::from(state.config.download.retention_hours) * 3600,
+            ),
         ),
     );
     // 端末配信の送る元のハッシュ（P5-1、D-95）
@@ -596,21 +615,6 @@ async fn main() -> anyhow::Result<()> {
             state.config.upload.clone(),
         )),
     );
-    // ライブラリからのダウンロード（選んだ曲を zip に）。置き場は `[download].dir`。前回の強制終了で
-    // 残った作成中の zip と変換の中間はワーカーを起こす前に消す
-    let download_store = Arc::new(DownloadStore::new(state.config.download.dir.clone()));
-    std::fs::create_dir_all(download_store.dir()).with_context(|| {
-        format!(
-            "ダウンロードの置き場を作れない: {}",
-            download_store.dir().display()
-        )
-    })?;
-    state = state.with_downloads(Arc::clone(&download_store));
-    match download_store.sweep_dir() {
-        Ok(0) => {}
-        Ok(swept) => info!(swept, "ダウンロードの置き場の残りを消した"),
-        Err(e) => warn!(error = %e, "ダウンロードの置き場を掃除できない"),
-    }
     registry.register(
         JobType::Download,
         Arc::new(DownloadHandler::new(
