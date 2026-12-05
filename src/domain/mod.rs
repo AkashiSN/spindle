@@ -2,6 +2,7 @@
 
 pub mod derived;
 pub mod device;
+pub mod download;
 pub mod filter;
 pub mod identity;
 pub mod pathgen;
