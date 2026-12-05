@@ -75,6 +75,11 @@ Snapshot Tasks」で、置き場を含むデータセットが無いことを見
 ときに確かめ直す。置き場の空きはプールを他のアプリと分け合うので、空きが足りないとダウンロードのジョブが「空き容量が足りません」で
 失敗する
 
+置き場（既定 `/tmp/spindle-downloads`）に Library・Derived・Archive・Inbox・Playlists・`/data` の一部を **bind mount しない**。
+spindle は置き場の `*.part`・`spindle-download-*`・`<数字>.zip` を起動時と GC で消す。置き場がルートと重なる設定は起動時に
+拒否するが、ルートの中のサブディレクトリを compose の `volumes` で置き場へ重ねた形だけは見抜けない（[§7.13](../spec/07-pipeline/13-download.md)「置き場」）。
+置き場はマウントせず、コンテナの `/tmp` のままにしておく
+
 ### YouTube の取り込みが失敗し始めたら
 
 まずイメージを更新する（yt-dlp が古いと YouTube の抽出が壊れる。新版は Renovate が PR にし、マージ

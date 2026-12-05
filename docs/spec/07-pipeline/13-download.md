@@ -156,6 +156,12 @@ zip と中間ファイルはコンテナの `/tmp` の下（`[download].dir`。�
 - `[paths]` の 6 ルート（`library` `derived` `archive` `inbox` `playlists` `data`）のどれとも同じでなく、入れ子（置き場がルートの
   中・ルートが置き場の中）にもならないこと。字面で比べ（設定の検証）、作った後に canonicalize したパスで比べ（symlink の別名）、
   さらに置き場とルートそれぞれの祖先（自身を含む）の (dev, inode) を突き合わせる（bind mount の別名）
+
+**検査が見抜けない形が 1 つある**: ルートの中のサブディレクトリ（例: `/library/downloads`）を置き場へ bind mount すると、パスも
+祖先の (dev, inode) も別になり、検査を通る。このとき掃除と GC はそのサブディレクトリ直下（下の階層には降りない）の `*.part`・
+`spindle-download-*`・`<数字>.zip` を消し得る。Library などに置くのは音声ファイルなので名前は普通一致しないが、置き場へ
+ルートの一部を bind mount しない（管理者の約束。[運用手順](../../admin-guide/operations.md)）。同じファイルシステムなら拒否する
+（`st_dev` の一致）案は、全部を 1 つのディスクに置く環境で起動できなくなるので採らない（ユーザ判断。[D-118](../../decisions/D-118.md)）
 管理者は置き場がスナップショットの対象外であることを確かめる（[運用手順](../../admin-guide/operations.md)）。
 
 ## 受け取り
