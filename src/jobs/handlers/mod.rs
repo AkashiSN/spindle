@@ -3,6 +3,7 @@
 
 pub mod backup;
 pub mod device;
+pub mod download;
 pub mod flaccheck;
 pub mod gc;
 pub mod hirescheck;
