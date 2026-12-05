@@ -2,6 +2,10 @@
 //!
 //! 基本タグは `-map_metadata 0` で引き継ぎ、ReplayGain 系は空値指定で落とす。音量は変えない
 //! （`-af` を使わない。書き出し先では RG タグも載せない）。
+//!
+//! Opus / Ogg は タグを音声ストリーム側に持つので、グローバルとストリームの両方から
+//! 出力のグローバルへ写し、RG のキーも両方の階層で空にする（ffmpeg のキー照合は大文字小文字を区別しない）。
+//! `-map 0:a:0` は埋め込みカバーアートを落とす（仕様どおり）。
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -10,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::domain::download::Format;
 use crate::jobs::process::{ExternalCommand, PathStyle};
-use crate::media::encode::{EncodeError, STEP_TIMEOUT};
+use crate::media::encode::{EncodeError, FlacEncoder, STEP_TIMEOUT};
 
 /// AAC / MP3 の上限サンプルレート
 const MAX_RATE: u32 = 48_000;
@@ -57,12 +61,16 @@ pub fn ffmpeg_args(spec: &ExportSpec) -> Vec<String> {
         "-vn",
         "-map_metadata",
         "0",
+        "-map_metadata",
+        "0:s:a:0",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
     for k in RG_KEYS {
         a.push("-metadata".into());
+        a.push(format!("{k}="));
+        a.push("-metadata:s:a:0".into());
         a.push(format!("{k}="));
     }
     let over_48k = spec.sample_rate.is_some_and(|r| r > MAX_RATE);
@@ -108,7 +116,10 @@ pub fn ffmpeg_args(spec: &ExportSpec) -> Vec<String> {
             push(&mut a, &["-c:a", "flac", "-f", "flac"]);
         }
         Format::Wav => {
-            let codec = if deep { "pcm_s24le" } else { "pcm_s16le" };
+            let codec = match spec.bit_depth {
+                Some(b) if deep => FlacEncoder::pcm_codec(b).unwrap_or("pcm_s24le"),
+                _ => "pcm_s16le",
+            };
             push(&mut a, &["-c:a", codec, "-f", "wav"]);
         }
     }
@@ -197,6 +208,13 @@ mod tests {
         let mut s = spec(Format::Wav);
         s.bit_depth = Some(24);
         assert!(has(&ffmpeg_args(&s), &["-c:a", "pcm_s24le"]));
+    }
+
+    #[test]
+    fn args_wav_keeps_32bit() {
+        let mut s = spec(Format::Wav);
+        s.bit_depth = Some(32);
+        assert!(has(&ffmpeg_args(&s), &["-c:a", "pcm_s32le"]));
     }
 
     #[test]
