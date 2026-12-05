@@ -46,6 +46,8 @@ pub enum EncodeError {
     Output(#[from] FingerprintError),
     #[error("I/O エラー: {0}")]
     Io(#[from] std::io::Error),
+    #[error("書き出したファイルのタグを直せない: {0}")]
+    Retag(String),
 }
 
 impl EncodeError {

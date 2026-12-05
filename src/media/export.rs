@@ -1,7 +1,9 @@
 //! ダウンロード用の変換（ffmpeg 1 パス）。Library のファイルを指定の形式へ書き出す。
 //!
 //! 基本タグは `-map_metadata 0` で引き継ぎ、ReplayGain 系は空値指定で落とす。音量は変えない
-//! （`-af` を使わない。書き出し先では RG タグも載せない）。
+//! （`-af` を使わない。書き出し先では RG タグも載せない）。空値指定は既知のキーにしか効かないので、
+//! 書き出した後に lofty で読み直し、`REPLAYGAIN_*` / `R128_*`（大小文字を問わない）のキーを
+//! すべて消す（[`strip_replaygain`]。`REPLAYGAIN_TRACK_MINMAX` などの未知のキーも残さない）。
 //!
 //! Opus / Ogg は タグを音声ストリーム側に持つので、グローバルとストリームの両方から
 //! 出力のグローバルへ写し、RG のキーも両方の階層で空にする（ffmpeg のキー照合は大文字小文字を区別しない）。
@@ -158,8 +160,51 @@ impl ExportEncoder {
             .timeout(STEP_TIMEOUT)
             .run(token)
             .await?;
-        Ok(())
+        let out = out.to_path_buf();
+        let ext = spec.format.ext();
+        tokio::task::spawn_blocking(move || strip_replaygain(&out, ext))
+            .await
+            .map_err(|e| EncodeError::Retag(format!("タグの後処理が止まった: {e}")))?
     }
+}
+
+/// ReplayGain 系のキーか（`REPLAYGAIN_*` / `R128_*`。大小文字を問わない）
+pub fn is_replaygain_key(key: &str) -> bool {
+    let k = key.to_ascii_uppercase();
+    k.starts_with("REPLAYGAIN_") || k.starts_with("R128_")
+}
+
+/// 書き出したファイル `out`（拡張子 `ext`）から ReplayGain 系のキーをすべて消す。無ければ書かない。
+/// 開けない・書けないは `Io`（環境の失敗）、タグを解釈できないは `Retag`（その曲だけ飛ばす）
+pub fn strip_replaygain(out: &Path, ext: &str) -> Result<(), EncodeError> {
+    use crate::domain::tags::{read_audio_file, write_tag_changes, TagChange, TagWriteError};
+
+    let file = File::open(out)?;
+    let af = read_audio_file(file, Some(ext))
+        .map_err(|e| EncodeError::Retag(format!("読めない: {e}")))?;
+    let mut keys: Vec<&str> = af
+        .tags
+        .items()
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .filter(|k| is_replaygain_key(k))
+        .collect();
+    keys.dedup();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let changes: Vec<TagChange> = keys
+        .into_iter()
+        .map(|k| TagChange {
+            key: k.to_owned(),
+            values: None,
+        })
+        .collect();
+    let mut file = File::options().read(true).write(true).open(out)?;
+    write_tag_changes(&mut file, Some(ext), &changes, None).map_err(|e| match e {
+        TagWriteError::Io(io) => EncodeError::Io(io),
+        other => EncodeError::Retag(other.to_string()),
+    })
 }
 
 #[cfg(test)]
@@ -225,6 +270,28 @@ mod tests {
         s.source_lossless = false;
         s.bit_depth = None;
         assert!(has(&ffmpeg_args(&s), &["-c:a", "pcm_s16le"]));
+    }
+
+    #[test]
+    fn replaygain_keys_are_matched_by_prefix_case_insensitively() {
+        for k in [
+            "REPLAYGAIN_TRACK_GAIN",
+            "REPLAYGAIN_TRACK_MINMAX",
+            "replaygain_xyz",
+            "R128_TRACK_GAIN",
+            "r128_foo",
+        ] {
+            assert!(is_replaygain_key(k), "{k}");
+        }
+        for k in [
+            "TITLE",
+            "REPLAYGAIN",
+            "R128",
+            "XREPLAYGAIN_TRACK_GAIN",
+            "ITUNNORM",
+        ] {
+            assert!(!is_replaygain_key(k), "{k}");
+        }
     }
 
     #[test]
