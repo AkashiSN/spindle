@@ -1,19 +1,24 @@
 // 左サイドバー（SPEC §12.1、D-58）: ツリー（表示形式はパターン。組み込み 4 + ユーザ定義）/
-// プレイリスト / 固定フィルタ。どれを選んでも中心の表のフィルタ（scope）を差し替えるだけ。
-// ツリーのノードは配下の album id の集合（filter.album_ids）で絞る
+// プレイリスト / 固定フィルタ。どれを選んでも画面は移らない（アルバム画面ならアルバム画面のまま）。
+// ツリーは複数選択で、選択はアルバムグリッドと共有する album id の集合（D-117）
 
 import { useEffect, useMemo, useState } from 'react'
 import type { AlbumRow, Device, Playlist } from '../api/types'
 import type { Playlists } from '../hooks/usePlaylists'
 import { useLocalStorageState } from '../hooks/useLocalStorageState'
-import { FLAGS, FLAG_LABELS, filterToParam, type Filter, type Flag } from '../lib/filter'
+import {
+  type AlbumSel,
+  clickNode,
+  EMPTY_ALBUM_SEL,
+  nodeState,
+  scopeForAll,
+  type SidebarScope,
+} from '../lib/albumSelection'
+import { FLAGS, FLAG_LABELS, type Flag } from '../lib/filter'
 import { formatCount } from '../lib/format'
 import { buildTree, parsePattern, PRESETS, TREE_FIELDS, type TreeNode, type TreePreset } from '../lib/tree'
 import { PlaylistSection } from './PlaylistSection'
 import { SearchBox } from './SearchBox'
-
-/** サイドバーが決める部分。検索語 q は上部ナビが別に持つ */
-export type Scope = Omit<Filter, 'q'>
 
 const isPresetList = (v: unknown): v is TreePreset[] =>
   Array.isArray(v) &&
@@ -23,6 +28,9 @@ export function Sidebar({
   albums,
   scope,
   onScope,
+  onOpenPlaylist,
+  albumSel,
+  onAlbumSel,
   query,
   onQuery,
   playlists,
@@ -36,8 +44,14 @@ export function Sidebar({
   onToggleDevice,
 }: {
   albums: AlbumRow[]
-  scope: Scope
-  onScope: (s: Scope) => void
+  /** プレイリスト・フラグ・端末に未反映。検索語 q は別に持つ */
+  scope: SidebarScope
+  onScope: (s: SidebarScope) => void
+  /** プレイリストを選ぶ（アルバム画面ならライブラリへ移る） */
+  onOpenPlaylist: (id: number) => void
+  /** ツリーの選択（アルバムグリッドと共有） */
+  albumSel: AlbumSel
+  onAlbumSel: (sel: AlbumSel) => void
   /** 検索語（表の filter.q）。ツリーの下の検索ボックス */
   query: string
   onQuery: (q: string) => void
@@ -88,8 +102,6 @@ export function Sidebar({
     onScope(rest)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [staleScope])
-  const current = filterToParam(scope)
-  const is = (s: Scope) => filterToParam(s) === current
   const activeFlags = new Set(scope.flags ?? [])
 
   const saveView = () => {
@@ -118,7 +130,7 @@ export function Sidebar({
   const renderNodes = (nodes: TreeNode[], depth: number) => (
     <ul className={depth === 0 ? 'tree' : ''}>
       {nodes.map((n) => {
-        const nodeScope: Scope = { album_ids: n.albumIds }
+        const state = nodeState(albumSel, n.albumIds)
         const leaf = n.children.length === 0
         return (
           <li key={n.key}>
@@ -132,9 +144,10 @@ export function Sidebar({
               )}
               <button
                 type="button"
-                className={`tree-node${leaf ? ' leaf' : ''}${is(nodeScope) ? ' active' : ''}`}
+                className={`tree-node${leaf ? ' leaf' : ''}${state === 'all' ? ' active' : state === 'some' ? ' partial' : ''}`}
                 title={n.label}
-                onClick={() => onScope(nodeScope)}
+                aria-pressed={state === 'all' ? true : state === 'some' ? 'mixed' : false}
+                onClick={(e) => onAlbumSel(clickNode(albumSel, n.albumIds, e.ctrlKey || e.metaKey))}
               >
                 {n.label}
                 <span className="muted"> ({formatCount(n.count)})</span>
@@ -158,8 +171,12 @@ export function Sidebar({
         <h2>
           <button
             type="button"
-            className={`tree-node root${is({}) ? ' active' : ''}`}
-            onClick={() => onScope({})}
+            className={`tree-node root${albumSel.ids.size === 0 && scope.playlist_id == null ? ' active' : ''}`}
+            onClick={() => {
+              // アルバムの選択とプレイリストだけ外す（フラグ・端末に未反映は残す。D-117）
+              onAlbumSel(EMPTY_ALBUM_SEL)
+              onScope(scopeForAll(scope))
+            }}
           >
             All Music <span className="muted">({formatCount(total)})</span>
           </button>
@@ -235,7 +252,7 @@ export function Sidebar({
       <PlaylistSection
         playlists={playlists}
         activeId={scope.playlist_id ?? null}
-        onOpen={(id) => onScope({ playlist_id: id })}
+        onOpen={onOpenPlaylist}
         onDeleted={onPlaylistDeleted}
         onDropTracks={onDropTracks}
         onEditRule={onEditRule}

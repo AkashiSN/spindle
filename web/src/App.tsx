@@ -20,7 +20,7 @@ import { InboxView } from './components/InboxView'
 import { SettingsView } from './components/SettingsView'
 import { RightPanel, type SelectionSummary } from './components/RightPanel'
 import { SmartRuleEditor, type RuleDraft } from './components/SmartRuleEditor'
-import { Sidebar, type Scope } from './components/Sidebar'
+import { Sidebar } from './components/Sidebar'
 import { TopBar } from './components/TopBar'
 import { TrackTable } from './components/TrackTable'
 import { UploadView } from './components/UploadView'
@@ -56,6 +56,19 @@ import { OPENED_WITH_URL, useYoutube } from './hooks/useYoutube'
 import { albumsOfRows } from './lib/albumGain'
 import { PendingCounter, type PendingCount } from './lib/pendingCount'
 import { effectiveSort, scopeAfterPlaylistDelete, sortForScope } from './lib/playlists'
+import {
+  type AlbumSel,
+  clickAlbum,
+  EMPTY_ALBUM_SEL,
+  selectAllAlbums,
+  liveAlbumSel,
+  scopeForAlbums,
+  scopeForAll,
+  gridFilter,
+  scopeForPlaylist,
+  type SidebarScope,
+  tableFilter,
+} from './lib/albumSelection'
 import { hasSidebar, type View } from './lib/views'
 import {
   DEFAULT_SORT,
@@ -109,7 +122,9 @@ function Shell({ onLogout }: { onLogout: () => void }) {
     setInboxFocus(dir ?? null)
     setView('inbox')
   }, [])
-  const [scope, setScope] = useState<Scope>({})
+  const [scope, setScope] = useState<SidebarScope>({})
+  // ツリーとアルバムグリッドで共有するアルバムの選択（state だけに持ち、F5 で解除。D-117）
+  const [albumSelState, setAlbumSel] = useState<AlbumSel>(EMPTY_ALBUM_SEL)
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState<Sort>(DEFAULT_SORT)
   const [selection, setSelection] = useState<Selection>(NO_SELECTION)
@@ -134,9 +149,17 @@ function Shell({ onLogout }: { onLogout: () => void }) {
   const [ruleDraft, setRuleDraft] = useState<RuleDraft | null>(null)
   const [draftDsl, setDraftDsl] = useState('')
   const draftTimer = useRef<number | null>(null)
+  // アルバム画面のグリッドはツリーの選択とプレイリストでは絞らない（フラグ・端末に未反映・検索語だけ。D-117）
+  const gridParam = filterToParam(gridFilter(scope, query))
+  const albums = useAlbums(sseOpen, gridParam, view === 'albums')
+  // 一覧の取り直しで消えたアルバムは選択から落とす（存在しない id で表を絞らない）。一覧の初回取得前は落とさない
+  const albumSel = useMemo(
+    () => liveAlbumSel(albumSelState, albums.loaded ? albums.albums : null),
+    [albumSelState, albums.loaded, albums.albums],
+  )
   const filter: Filter = useMemo(
-    () => (ruleDraft && draftDsl ? { dsl: draftDsl, q: query || undefined } : { ...scope, q: query || undefined }),
-    [scope, query, ruleDraft, draftDsl],
+    () => (ruleDraft && draftDsl ? { dsl: draftDsl, q: query || undefined } : tableFilter(scope, albumSel, query)),
+    [scope, albumSel, query, ruleDraft, draftDsl],
   )
   const filterParam = filterToParam(filter)
   // 表・選択の操作に使うソート（position はプレイリストの中だけ。lib/playlists）
@@ -144,7 +167,6 @@ function Shell({ onLogout }: { onLogout: () => void }) {
 
   // 一覧は SSE を開いてから取る（開く前のイベントを失わない。D-36）
   const tracks = useTracks(filter, tableSort, sseOpen)
-  const albums = useAlbums(sseOpen, filterParam, view === 'albums')
   const playlists = usePlaylists(sseOpen)
   const refreshPlaylists = playlists.refresh
   const jobs = useJobSummary(sseOpen)
@@ -450,15 +472,45 @@ function Shell({ onLogout }: { onLogout: () => void }) {
   const handleRange = useCallback((end: number) => {
     visibleEnd.current = end
   }, [])
-  const handleScope = useCallback(
-    (s: Scope) => {
+  // サイドバーの scope（プレイリスト・フラグ・端末に未反映）。ツリーと同じく画面は移らない
+  const changeScope = useCallback(
+    (s: SidebarScope) => {
       // プレイリストに入ったら position 順、出たら既定ソートへ（lib/playlists）
       setSort((sort) => sortForScope(scope, s, sort))
       setScope(s)
+      // プレイリストとアルバムの選択は排他
+      if (s.playlist_id != null) setAlbumSel(EMPTY_ALBUM_SEL)
+    },
+    [scope],
+  )
+  // サイドバーでプレイリストを選んだとき。アルバム画面ならライブラリへ移る（プレイリストはアルバムの集合ではない）。
+  // 移るのはこの操作だけで、プレイリストを開いたまま押したフラグ・All Music などでは移らない
+  const openPlaylist = useCallback(
+    (id: number) => {
+      changeScope(scopeForPlaylist(scope, id))
+      if (view === 'albums') setView('tracks')
+    },
+    [scope, view, changeScope],
+  )
+  const changeAlbumSel = useCallback(
+    (sel: AlbumSel) => {
+      setAlbumSel(sel)
+      changeScope(scopeForAlbums(scope, sel))
+    },
+    [scope, changeScope],
+  )
+  // Inbox・CD の「アルバムを開く」: そのアルバムだけを選んでライブラリへ。フラグも外す（配置直後のアルバムが
+  // 残ったフラグで 0 件に見えないように。D-117）
+  const openAlbum = useCallback(
+    (id: number) => {
+      setSort((sort) => sortForScope(scope, {}, sort))
+      setScope({})
+      setAlbumSel({ ids: new Set([id]), anchor: id })
       setView('tracks')
     },
     [scope],
   )
+
 
   // ---------------------------------------------------------------- プレイリスト（P1-6）
 
@@ -578,14 +630,17 @@ function Shell({ onLogout }: { onLogout: () => void }) {
       <Sidebar
         albums={albums.albums}
         scope={scope}
-        onScope={handleScope}
+        onScope={changeScope}
+        onOpenPlaylist={openPlaylist}
+        albumSel={albumSel}
+        onAlbumSel={changeAlbumSel}
         query={query}
         onQuery={setQuery}
         playlists={playlists}
         onPlaylistDeleted={(id) => {
           // 表示中のプレイリストを消したら「すべて」へ（行キャッシュと position ソートを残さない）
-          const next = scopeAfterPlaylistDelete(scope, id)
-          if (next !== scope) handleScope(next)
+          // フラグ・端末に未反映は残す（All Music と同じ。D-117）
+          if (scopeAfterPlaylistDelete(scope, id) !== scope) changeScope(scopeForAll(scope))
         }}
         onDropTracks={(id, ids) => void addToPlaylist(id, ids)}
         onEditRule={openRuleEditor}
@@ -634,7 +689,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
             onSaved={(id) => {
               closeRuleEditor()
               setPlaylistNotice('スマートプレイリストを保存して評価した')
-              handleScope({ playlist_id: id })
+              changeScope(scopeForPlaylist(scope, id))
             }}
             onCancel={closeRuleEditor}
           />
@@ -675,15 +730,19 @@ function Shell({ onLogout }: { onLogout: () => void }) {
           <AlbumGrid
             albums={albums.filtered}
             total={albums.albums.length}
-            filtered={filterParam !== ''}
+            filtered={gridParam !== ''}
             pending={albums.filterPending}
             error={albums.filterError ?? albums.error}
-            onOpen={(a) => handleScope({ album_id: a.id })}
+            selected={albumSel.ids}
+            onClick={(id, mods, order) => changeAlbumSel(clickAlbum(albumSel, id, mods, order))}
+            onSelectAll={(order) => changeAlbumSel(selectAllAlbums(order))}
+            onClear={() => changeAlbumSel(EMPTY_ALBUM_SEL)}
+            onOpen={() => setView('tracks')}
           />
         ) : view === 'inbox' ? (
           <InboxView
             inbox={inbox}
-            onOpenAlbum={(id) => handleScope({ album_id: id })}
+            onOpenAlbum={openAlbum}
             focusDir={inboxFocus}
             onFocused={clearInboxFocus}
           />
@@ -693,7 +752,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
             drive={drive}
             rip={rip}
             onOpenInbox={() => setView('inbox')}
-            onOpenAlbum={(id) => handleScope({ album_id: id })}
+            onOpenAlbum={openAlbum}
           />
         ) : view === 'youtube' ? (
           <YoutubeView

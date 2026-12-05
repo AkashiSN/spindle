@@ -493,6 +493,11 @@ code {
   background: var(--accent-bg);
   border-color: var(--accent);
 }
+/* 配下のアルバムの一部だけが選ばれている（D-117） */
+.tree-node.partial {
+  border-color: var(--accent);
+  border-style: dashed;
+}
 .tree-node.leaf {
   margin-left: 18px;
   width: calc(100% - 18px);
@@ -1176,6 +1181,23 @@ button.primary {
 .album-card:focus-visible .album-art {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+/* 選択中（D-117）。ホバーの枠より太くし、カード全体にも色を敷く */
+.album-card.selected {
+  background: var(--accent-bg);
+  box-shadow: 0 0 0 4px var(--accent-bg);
+}
+.album-card.selected .album-art {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+.album-grid-view:focus {
+  outline: none;
+}
+.album-grid-selection {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
 }
 /* 枠は正方形。サムネイルはアスペクト比を保って 256px に収めてあるので、横長は幅いっぱいで
    上下に余白、縦長は高さいっぱいで左右に余白（切り取らない） */
