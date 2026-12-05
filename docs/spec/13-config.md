@@ -143,6 +143,18 @@ adb_transfer_timeout_secs = 3600
   その後 `[gc].retention_days` 経ってから
 - 節ごと省略してよい（すべて既定値）。チャンクの大きさ（web 32 MiB）とサーバの 1 リクエストの上限（40 MiB）は設定にしない
 
+ライブラリのダウンロード（[§7.13](07-pipeline/13-download.md)、[D-118](../decisions/D-118.md)）の設定:
+
+- `[download].max_tracks`: 1 回に選べる曲数の上限（既定 100）。見つからない曲を除いて数え、超えると preview の `over_limit` が
+  `"tracks"`、投入が 422 `over_limit`
+- `[download].max_bytes`: 1 回の zip の見込みサイズの上限（バイト。既定 50 GiB）。超えると `over_limit` が `"bytes"`。見込みの
+  出し方は §7.13
+- `[download].retention_hours`: できた zip を残す時間（既定 24）。過ぎたものは `/file` が 404 を返し、GC と次の download ジョブの
+  開始時に消える
+- `[download].dir`: zip と変換の中間ファイルの置き場（既定 `/tmp/spindle-downloads`）。起動時に作り、作れなければ起動しない。
+  定期スナップショットの対象になるデータセット（`/data` など）を指さない（消した zip がスナップショットに残る）
+- 3 つの数値はどれも 0 を起動時に拒否する。節ごと省略してよい（すべて既定値）
+
 端末への配信（[§7.11](07-pipeline/11-device-delivery.md)）の設定（P5-3b、[D-98](../decisions/D-098.md)）:
 
 - `[bin].adb`: adb クライアント。イメージに platform-tools の adb（版と sha256 を固定）を同梱し、compose の adb

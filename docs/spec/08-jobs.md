@@ -18,6 +18,7 @@
 | `ytdl` | 1 | `ytdl:<url>`（playlist の展開・購読の同期で投入する分も同じ。[D-70](../decisions/D-070.md)、[D-78](../decisions/D-078.md)） |
 | `playlist_sync` | 1 | `playlist_sync:<subscription_id>`（列挙 → 番号揃え → ytdl 投入。[§7.7](07-pipeline/07-ytmusic.md)「再生リストの購読と同期」、[D-78](../decisions/D-078.md)） |
 | `upload` | 1 | `upload:<upload_id>:unpack:<origin>`（zip の展開）/ `upload:<upload_id>:publish`（凍結した計画で Inbox へ置く）。状態の正はステージングのマニフェストで、取りこぼしは照合が投入し直す（[§7.12](07-pipeline/12-upload.md)、[D-116](../decisions/D-116.md)） |
+| `download` | 1（CPU 系の共通予算も取る） | `download:<32 桁の hex の乱数>`（同じ選択を 2 回押せば 2 つできる。`max_attempts` 1。payload は投入時に解決した曲の id の列と形式・ビットレート。選んだ曲を `[download].dir` に zip で作る。[§7.13](07-pipeline/13-download.md)、[D-118](../decisions/D-118.md)） |
 | `inbox_rejudge` | 1 | `inbox_rejudge:<item_id>`（Inbox の件の再判定。`max_attempts` 1。[§7.8](07-pipeline/08-inbox.md)、[D-114](../decisions/D-114.md)） |
 | `source_hash` | 2（CPU 系の共通予算も取る） | `source_hash:<track_id>:<source>`（source = `master` / `opus` / `aac`。送る元の SHA-256。[§7.11](07-pipeline/11-device-delivery.md)、[D-95](../decisions/D-095.md)） |
 | `device_scan` | 2（同じ端末は排他。下記） | `device_scan:<device_id>`（回復してキャッシュを置き換える。未接続なら待たずに終わる。[§7.11](07-pipeline/11-device-delivery.md)） |
@@ -26,7 +27,7 @@
 | `gc` | 1 | 固定（scan と同じ排他 `library` を取れなければ Requeue。[D-56](../decisions/D-056.md)） |
 | `backup` | 1 | 固定 |
 
-- **CPU 系の共通予算**（`rg` / `transcode` / `flaccheck` / `hirescheck` / `source_hash`。[D-73](../decisions/D-073.md)、P4-1）:
+- **CPU 系の共通予算**（`rg` / `transcode` / `flaccheck` / `hirescheck` / `source_hash` / `download`。[D-73](../decisions/D-073.md)、P4-1）:
   種別の並列度に加えて共有の予算（= CPU コア数）を取ってから走る。種別単独なら今までどおり、複数種別が
   同時に走るときだけ実行中の合計がコア数に収まる。取得順は種別 → 共通で、共通が取れなければ claim せず次の周回で試す
   （ジョブは queued のまま。種別内の順序は変えない）。予算を分け合う種別は 1 件ずつラウンドロビンで

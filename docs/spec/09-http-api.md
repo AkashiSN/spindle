@@ -353,6 +353,23 @@ DELETE /api/uploads/broken/:dir                   壊れたステージング（
 // MemberView = { staged, display, publish_name, renamed, included, library_match }
 // status = { kind: library_duplicate, paths } | { kind: inbox_exists, dir } | { kind: append_to, album, track_count }
 //          | { kind: needs_name } | { kind: new }。track_count は入れる曲の数、format は `FLAC 96k/24`（混在は `… ほか`）
+POST   /api/downloads/preview                     { selection, format: flac|aac|opus|mp3|wav, bitrate? } → { selection_token, total, copy,
+                                                  transcode, lossy_to_lossy, missing, estimated_bytes, max_tracks, max_bytes, over_limit:
+                                                  "tracks" | "bytes" | null }（ライブラリのダウンロード。§7.13、D-118。以下 downloads は置き場が
+                                                  無ければ 503 `downloads_unavailable`）。selection を固めて token を返す（D-33。スナップショットに
+                                                  `{"kind":"download"}` の印）。内訳は見つかる曲で数え、missing は `missing_since` の曲と行が
+                                                  消えた曲。bitrate は AAC / Opus / MP3 だけで許可リスト（既定 256 / 160 / 320）、外れれば 400
+POST   /api/downloads                             { selection_token, format, bitrate? } → 202 { job_id }。token は消費しない（形式を変えて
+                                                  何度でも作れる）。見つからない曲を除いて download ジョブを投入する。409 `preview_stale`（token が
+                                                  切れた・download の token でない）| 409 `no_changes`（落とせる曲が無い）| 422 `over_limit`
+                                                  （`[download].max_tracks` / `max_bytes` を超える。message 付き）
+GET    /api/downloads                             → { items: [{ job_id, state, done, total, format, bitrate, tracks, created_at, finished_at,
+                                                  expires_at（done のとき finished_at + retention_hours）, bytes（zip の大きさ。無ければ null）,
+                                                  available（完了・期限内・zip がある）, error（failed の理由）}] }。待ち・実行中と、
+                                                  `[download].retention_hours` 以内に終わった download ジョブ。新しい順
+GET    /api/downloads/:job_id/file                zip を返す（Range・HEAD 対応。`Content-Disposition: attachment; filename*=UTF-8''
+                                                  spindle-<format>-<job_id>.zip`、`X-Accel-Buffering: no`）。未完了は 409 `not_ready`、
+                                                  download 以外のジョブ・期限切れ・zip が無ければ 404。取り消し・片付けは /api/jobs の API
 POST   /api/ytmusic/download                      { urls: [string] }（1 件以上、各 1〜2048 文字）。URL ごとに ytdl ジョブを投入
 POST   /api/ytmusic/lookup                        { urls: [string] }（200 件まで）→ { items: [{ url, kind: video|playlist|other|invalid,
                                                    video_url?, located?: { location: library|inbox, path }, list_id?, subscription?: { id, albumartist, album } }] }
