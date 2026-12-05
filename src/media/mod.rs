@@ -3,6 +3,7 @@
 pub mod artwork;
 pub mod decode;
 pub mod encode;
+pub mod export;
 pub mod fingerprint;
 pub mod hires;
 pub mod mp4edit;

@@ -28,7 +28,7 @@ use crate::media::fingerprint::{self, FingerprintError};
 /// 作業ファイル名の前置き
 const TMP_PREFIX: &str = "spindle-normalize-";
 /// デコード・エンコードそれぞれの上限。24/96 の長尺でも数分で終わるが、NAS の CPU は遅い
-const STEP_TIMEOUT: Duration = Duration::from_secs(1800);
+pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(1800);
 
 #[derive(Debug, thiserror::Error)]
 pub enum EncodeError {

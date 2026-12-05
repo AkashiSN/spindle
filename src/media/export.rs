@@ -1,0 +1,223 @@
+//! ダウンロード用の変換（ffmpeg 1 パス）。Library のファイルを指定の形式へ書き出す。
+//!
+//! 基本タグは `-map_metadata 0` で引き継ぎ、ReplayGain 系は空値指定で落とす。音量は変えない
+//! （`-af` を使わない。書き出し先では RG タグも載せない）。
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use tokio_util::sync::CancellationToken;
+
+use crate::domain::download::Format;
+use crate::jobs::process::{ExternalCommand, PathStyle};
+use crate::media::encode::{EncodeError, STEP_TIMEOUT};
+
+/// AAC / MP3 の上限サンプルレート
+const MAX_RATE: u32 = 48_000;
+
+/// 落とす ReplayGain 系のキー
+const RG_KEYS: [&str; 10] = [
+    "REPLAYGAIN_TRACK_GAIN",
+    "REPLAYGAIN_TRACK_PEAK",
+    "REPLAYGAIN_TRACK_RANGE",
+    "REPLAYGAIN_ALBUM_GAIN",
+    "REPLAYGAIN_ALBUM_PEAK",
+    "REPLAYGAIN_ALBUM_RANGE",
+    "REPLAYGAIN_REFERENCE_LOUDNESS",
+    "R128_TRACK_GAIN",
+    "R128_ALBUM_GAIN",
+    "REPLAYGAIN_ALGORITHM",
+];
+
+/// 1 曲ぶんの変換指定
+#[derive(Debug, Clone)]
+pub struct ExportSpec {
+    pub format: Format,
+    /// kbps（flac / wav では None）
+    pub bitrate: Option<u32>,
+    /// 原本が可逆か
+    pub source_lossless: bool,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u32>,
+    pub bit_depth: Option<u32>,
+}
+
+/// 入力（`-i /dev/stdin`）から出力形式の指定までの引数。出力パスは含めない
+pub fn ffmpeg_args(spec: &ExportSpec) -> Vec<String> {
+    let mut a: Vec<String> = [
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        "/dev/stdin",
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-map_metadata",
+        "0",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for k in RG_KEYS {
+        a.push("-metadata".into());
+        a.push(format!("{k}="));
+    }
+    let over_48k = spec.sample_rate.is_some_and(|r| r > MAX_RATE);
+    let push = |a: &mut Vec<String>, xs: &[&str]| a.extend(xs.iter().map(|s| s.to_string()));
+    let kbps = |d: u32| format!("{}k", spec.bitrate.unwrap_or(d));
+    // 可逆原本は 24bit を保つ。非可逆原本は 16bit
+    let deep = spec.source_lossless && spec.bit_depth.is_some_and(|b| b > 16);
+    match spec.format {
+        Format::Aac => {
+            if over_48k {
+                push(&mut a, &["-ar", "48000"]);
+            }
+            push(&mut a, &["-c:a", "aac", "-b:a", &kbps(256), "-f", "mp4"]);
+        }
+        Format::Opus => {
+            push(&mut a, &["-ar", "48000"]);
+            push(
+                &mut a,
+                &["-c:a", "libopus", "-b:a", &kbps(160), "-f", "opus"],
+            );
+        }
+        Format::Mp3 => {
+            if over_48k {
+                push(&mut a, &["-ar", "48000"]);
+            }
+            if spec.channels.is_some_and(|c| c > 2) {
+                push(&mut a, &["-ac", "2"]);
+            }
+            push(
+                &mut a,
+                &["-c:a", "libmp3lame", "-b:a", &kbps(320), "-f", "mp3"],
+            );
+        }
+        Format::Flac => {
+            if deep {
+                push(
+                    &mut a,
+                    &["-sample_fmt", "s32", "-bits_per_raw_sample", "24"],
+                );
+            } else {
+                push(&mut a, &["-sample_fmt", "s16"]);
+            }
+            push(&mut a, &["-c:a", "flac", "-f", "flac"]);
+        }
+        Format::Wav => {
+            let codec = if deep { "pcm_s24le" } else { "pcm_s16le" };
+            push(&mut a, &["-c:a", codec, "-f", "wav"]);
+        }
+    }
+    a
+}
+
+/// ダウンロード用の変換器
+#[derive(Debug, Clone)]
+pub struct ExportEncoder {
+    ffmpeg: PathBuf,
+}
+
+impl ExportEncoder {
+    pub fn new(ffmpeg: impl Into<PathBuf>) -> Self {
+        Self {
+            ffmpeg: ffmpeg.into(),
+        }
+    }
+
+    /// `source`（読み取りで開いた Library のファイル）を `spec` の形式で `out` へ書く。
+    /// 失敗・キャンセル時に `out` が残るかもしれないので、呼び出し側（`TempGuard`）が片付ける
+    pub async fn encode(
+        &self,
+        source: File,
+        spec: &ExportSpec,
+        out: &Path,
+        token: &CancellationToken,
+    ) -> Result<(), EncodeError> {
+        ExternalCommand::new(&self.ffmpeg)
+            .path_style(PathStyle::DotSlash)
+            .args(ffmpeg_args(spec))
+            .path_arg(out)
+            .stdin_file(source)
+            .timeout(STEP_TIMEOUT)
+            .run(token)
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(format: Format) -> ExportSpec {
+        ExportSpec {
+            format,
+            bitrate: None,
+            source_lossless: true,
+            sample_rate: Some(44_100),
+            channels: Some(2),
+            bit_depth: Some(16),
+        }
+    }
+
+    fn has(a: &[String], pair: &[&str]) -> bool {
+        a.windows(pair.len())
+            .any(|w| w.iter().zip(pair).all(|(x, y)| x == y))
+    }
+
+    #[test]
+    fn args_mp3_downmix_and_resample() {
+        let mut s = spec(Format::Mp3);
+        s.bitrate = Some(320);
+        s.sample_rate = Some(96_000);
+        s.channels = Some(6);
+        let a = ffmpeg_args(&s);
+        assert!(has(&a, &["-ar", "48000"]));
+        assert!(has(&a, &["-ac", "2"]));
+        assert!(has(&a, &["-c:a", "libmp3lame"]));
+        assert!(has(&a, &["-b:a", "320k"]));
+    }
+
+    #[test]
+    fn args_opus_always_48k() {
+        let mut s = spec(Format::Opus);
+        s.bitrate = Some(160);
+        let a = ffmpeg_args(&s);
+        assert!(has(&a, &["-ar", "48000"]));
+        assert!(has(&a, &["-c:a", "libopus"]));
+        assert!(has(&a, &["-b:a", "160k"]));
+    }
+
+    #[test]
+    fn args_wav_keeps_24bit() {
+        let mut s = spec(Format::Wav);
+        s.bit_depth = Some(24);
+        assert!(has(&ffmpeg_args(&s), &["-c:a", "pcm_s24le"]));
+    }
+
+    #[test]
+    fn args_wav_lossy_is_16bit() {
+        let mut s = spec(Format::Wav);
+        s.source_lossless = false;
+        s.bit_depth = None;
+        assert!(has(&ffmpeg_args(&s), &["-c:a", "pcm_s16le"]));
+    }
+
+    #[test]
+    fn args_never_use_volume_filter() {
+        for f in [
+            Format::Flac,
+            Format::Aac,
+            Format::Opus,
+            Format::Mp3,
+            Format::Wav,
+        ] {
+            let a = ffmpeg_args(&spec(f));
+            assert!(!a.iter().any(|x| x == "-af" || x.contains("volume")));
+        }
+    }
+}
