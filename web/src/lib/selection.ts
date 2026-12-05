@@ -23,7 +23,7 @@ export type ClickModifiers = { shift: boolean; ctrl: boolean }
 /** 表示中の行の id 列（読み込み済みの範囲）。Shift 範囲の解決に使う */
 export type VisibleOrder = readonly number[]
 
-function rangeIds(order: VisibleOrder, a: number, b: number): number[] | null {
+export function rangeIds(order: VisibleOrder, a: number, b: number): number[] | null {
   const ia = order.indexOf(a)
   const ib = order.indexOf(b)
   if (ia < 0 || ib < 0) return null
