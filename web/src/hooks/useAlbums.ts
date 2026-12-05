@@ -10,6 +10,8 @@ import { albumsUrl } from '../lib/artwork'
  */
 export function useAlbums(enabled: boolean, filterParam = '', wantFiltered = false) {
   const [albums, setAlbums] = useState<AlbumRow[]>([])
+  // 全件を 1 度でも取れたか（初回取得前の空と、取得済みで 0 件を区別する）
+  const [loaded, setLoaded] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   // 絞り込みは要求の完了（成功 / 失敗）ごとに「どの filterParam に対する結果か」を持つ。
@@ -25,6 +27,7 @@ export function useAlbums(enabled: boolean, filterParam = '', wantFiltered = fal
     apiFetch<{ items: AlbumRow[] }>(albumsUrl(''))
       .then((r) => {
         setAlbums(r.items)
+        setLoaded(true)
         setError(null)
       })
       .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
@@ -74,5 +77,5 @@ export function useAlbums(enabled: boolean, filterParam = '', wantFiltered = fal
     },
     [],
   )
-  return { albums, filtered, filterPending, filterError, error, refresh, busy, setAlbumGain }
+  return { albums, loaded, filtered, filterPending, filterError, error, refresh, busy, setAlbumGain }
 }

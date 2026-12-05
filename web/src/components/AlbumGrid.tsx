@@ -5,6 +5,7 @@
 
 import type { KeyboardEvent, MouseEvent } from 'react'
 import type { AlbumRow } from '../api/types'
+import { gridKeyAction } from '../lib/albumSelection'
 import type { ClickModifiers } from '../lib/selection'
 import { albumCountLabel, albumTitle, artworkUrl, gridAlbums } from '../lib/artwork'
 import { formatCount } from '../lib/format'
@@ -40,17 +41,17 @@ export function AlbumGrid({
   const rows = gridAlbums(albums)
   const order = rows.map((a) => a.id)
   const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key === 'Enter') {
-      if (selected.size > 0) {
-        e.preventDefault()
-        onOpen()
-      }
-    } else if (e.key === 'Escape') {
-      onClear()
-    } else if (e.key.toLowerCase() === 'a' && (e.ctrlKey || e.metaKey)) {
-      e.preventDefault()
-      onSelectAll(order)
-    }
+    const action = gridKeyAction({
+      key: e.key,
+      ctrl: e.ctrlKey || e.metaKey,
+      fromGrid: e.target === e.currentTarget,
+      hasSelection: selected.size > 0,
+    })
+    if (action == null) return
+    e.preventDefault()
+    if (action === 'open') onOpen()
+    else if (action === 'clear') onClear()
+    else onSelectAll(order)
   }
   const onCardClick = (e: MouseEvent, id: number) => {
     // 空き領域のクリック（解除）と区別する
@@ -63,7 +64,7 @@ export function AlbumGrid({
       <header className="album-grid-head" onClick={(e) => e.stopPropagation()}>
         <h1>アルバム</h1>
         <span className="muted">{pending ? '…' : albumCountLabel(rows.length, total, filtered)}</span>
-        {filtered && <span className="muted small">（フラグ・検索で絞り込み中）</span>}
+        {filtered && <span className="muted small">（フィルタ・検索で絞り込み中）</span>}
         {selected.size > 0 && (
           <span className="album-grid-selection">
             <span>{formatCount(selected.size)} 枚選択中</span>

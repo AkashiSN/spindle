@@ -5,6 +5,8 @@ import {
   clickNode,
   EMPTY_ALBUM_SEL,
   gridFilter,
+  gridKeyAction,
+  liveAlbumSel,
   nodeState,
   pruneAlbumSel,
   scopeForAlbums,
@@ -130,5 +132,38 @@ describe('scope の遷移', () => {
   })
   it('All Music はプレイリストだけ外す', () => {
     expect(scopeForAll({ playlist_id: 4, device_pending: 2 })).toEqual({ device_pending: 2 })
+  })
+})
+
+describe('liveAlbumSel', () => {
+  it('一覧の初回取得前（null）は落とさない', () => {
+    const s = sel([1])
+    expect(liveAlbumSel(s, null)).toBe(s)
+  })
+  it('取得済みで 0 件なら全部落とす', () => {
+    expect(ids(liveAlbumSel(sel([1], 1), []))).toEqual([])
+  })
+  it('一覧にある id だけ残す', () => {
+    expect(ids(liveAlbumSel(sel([1, 2]), [{ id: 2 }]))).toEqual([2])
+  })
+})
+
+describe('gridKeyAction', () => {
+  const k = (key: string, over: Partial<{ ctrl: boolean; fromGrid: boolean; hasSelection: boolean }> = {}) =>
+    gridKeyAction({ key, ctrl: false, fromGrid: true, hasSelection: true, ...over })
+  it('グリッド自身の Enter は選択があれば開く', () => {
+    expect(k('Enter')).toBe('open')
+    expect(k('Enter', { hasSelection: false })).toBeNull()
+  })
+  it('ボタン（カード・見出し）からの Enter はボタン自身に任せる', () => {
+    expect(k('Enter', { fromGrid: false })).toBeNull()
+  })
+  it('Esc はどこからでも解除', () => {
+    expect(k('Escape', { fromGrid: false })).toBe('clear')
+  })
+  it('Ctrl/⌘+A は全選択', () => {
+    expect(k('a', { ctrl: true, fromGrid: false })).toBe('selectAll')
+    expect(k('A', { ctrl: true })).toBe('selectAll')
+    expect(k('a')).toBeNull()
   })
 })

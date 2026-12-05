@@ -60,7 +60,7 @@ import {
   clickAlbum,
   EMPTY_ALBUM_SEL,
   selectAllAlbums,
-  pruneAlbumSel,
+  liveAlbumSel,
   scopeForAlbums,
   scopeForAll,
   gridFilter,
@@ -153,11 +153,8 @@ function Shell({ onLogout }: { onLogout: () => void }) {
   const albums = useAlbums(sseOpen, gridParam, view === 'albums')
   // 一覧の取り直しで消えたアルバムは選択から落とす（存在しない id で表を絞らない）。一覧の初回取得前は落とさない
   const albumSel = useMemo(
-    () =>
-      albums.albums.length === 0
-        ? albumSelState
-        : pruneAlbumSel(albumSelState, new Set(albums.albums.map((a) => a.id))),
-    [albumSelState, albums.albums],
+    () => liveAlbumSel(albumSelState, albums.loaded ? albums.albums : null),
+    [albumSelState, albums.loaded, albums.albums],
   )
   const filter: Filter = useMemo(
     () => (ruleDraft && draftDsl ? { dsl: draftDsl, q: query || undefined } : tableFilter(scope, albumSel, query)),

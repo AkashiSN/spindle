@@ -67,6 +67,28 @@ export function pruneAlbumSel(sel: AlbumSel, existing: ReadonlySet<number>): Alb
   return { ids, anchor: sel.anchor != null && ids.has(sel.anchor) ? sel.anchor : null }
 }
 
+/**
+ * 表示に使う選択。ライブラリの一覧（`albums`）にもう無い id を落とす。一覧の初回取得前（null）は落とさない
+ * （取得済みで 0 件なら全部落とす。初回前と区別するため null を使う）
+ */
+export function liveAlbumSel(sel: AlbumSel, albums: readonly { id: number }[] | null): AlbumSel {
+  if (albums == null) return sel
+  return pruneAlbumSel(sel, new Set(albums.map((a) => a.id)))
+}
+
+export type GridKeyAction = 'open' | 'clear' | 'selectAll'
+
+/**
+ * アルバムグリッドのキー操作。Enter はグリッド自身にフォーカスがあるときだけ開く（カードや見出しのボタンからの
+ * Enter はボタン自身のクリックに任せる。拾うと「選択解除」の Enter で移動してしまう）
+ */
+export function gridKeyAction(k: { key: string; ctrl: boolean; fromGrid: boolean; hasSelection: boolean }): GridKeyAction | null {
+  if (k.key === 'Enter') return k.fromGrid && k.hasSelection ? 'open' : null
+  if (k.key === 'Escape') return 'clear'
+  if (k.ctrl && k.key.toLowerCase() === 'a') return 'selectAll'
+  return null
+}
+
 function withQuery(f: Filter, q: string): Filter {
   return q.trim() === '' ? f : { ...f, q }
 }
