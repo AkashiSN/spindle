@@ -57,7 +57,9 @@ import { PendingCounter, type PendingCount } from './lib/pendingCount'
 import { effectiveSort, scopeAfterPlaylistDelete, sortForScope } from './lib/playlists'
 import {
   type AlbumSel,
+  clickAlbum,
   EMPTY_ALBUM_SEL,
+  selectAllAlbums,
   pruneAlbumSel,
   scopeForAlbums,
   scopeForAll,
@@ -720,7 +722,11 @@ function Shell({ onLogout }: { onLogout: () => void }) {
             filtered={gridParam !== ''}
             pending={albums.filterPending}
             error={albums.filterError ?? albums.error}
-            onOpen={(a) => openAlbum(a.id)}
+            selected={albumSel.ids}
+            onClick={(id, mods, order) => changeAlbumSel(clickAlbum(albumSel, id, mods, order))}
+            onSelectAll={(order) => changeAlbumSel(selectAllAlbums(order))}
+            onClear={() => changeAlbumSel(EMPTY_ALBUM_SEL)}
+            onOpen={() => setView('tracks')}
           />
         ) : view === 'inbox' ? (
           <InboxView

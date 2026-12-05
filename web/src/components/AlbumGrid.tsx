@@ -1,8 +1,11 @@
-// アルバムのサムネイルグリッド（SPEC §12.6、P1-3）。クリックで一覧を album_id に絞る。
+// アルバムのサムネイルグリッド（SPEC §12.6、P1-3）。クリックで選び（Ctrl/⌘ で足す・外す、Shift で範囲）、
+// ダブルクリック・Enter・「ライブラリで開く」で選択を持ってライブラリへ移る。選択はツリーと共有する（D-117）。
 // 画像は /api/artwork/:hash?size=256（ハッシュアドレス。サムネイル未生成のうちは原画像が返る）。
-// 表と同じ絞り込み（ツリー・プレイリスト・検索語）が効く（P4-6）
+// ツリーの選択とプレイリストでは絞らず、フラグ・端末に未反映・検索語だけが効く（P4-6、D-117）
 
+import type { KeyboardEvent, MouseEvent } from 'react'
 import type { AlbumRow } from '../api/types'
+import type { ClickModifiers } from '../lib/selection'
 import { albumCountLabel, albumTitle, artworkUrl, gridAlbums } from '../lib/artwork'
 import { formatCount } from '../lib/format'
 
@@ -12,6 +15,10 @@ export function AlbumGrid({
   filtered,
   pending,
   error,
+  selected,
+  onClick,
+  onSelectAll,
+  onClear,
   onOpen,
 }: {
   albums: AlbumRow[]
@@ -22,15 +29,52 @@ export function AlbumGrid({
   /** 絞り込みの応答待ち */
   pending: boolean
   error: string | null
-  onOpen: (album: AlbumRow) => void
+  /** 選択中の album id（ツリーと共有） */
+  selected: ReadonlySet<number>
+  onClick: (id: number, mods: ClickModifiers, order: number[]) => void
+  onSelectAll: (order: number[]) => void
+  onClear: () => void
+  /** 選択を持ってライブラリ画面へ */
+  onOpen: () => void
 }) {
   const rows = gridAlbums(albums)
+  const order = rows.map((a) => a.id)
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key === 'Enter') {
+      if (selected.size > 0) {
+        e.preventDefault()
+        onOpen()
+      }
+    } else if (e.key === 'Escape') {
+      onClear()
+    } else if (e.key.toLowerCase() === 'a' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault()
+      onSelectAll(order)
+    }
+  }
+  const onCardClick = (e: MouseEvent, id: number) => {
+    // 空き領域のクリック（解除）と区別する
+    e.stopPropagation()
+    onClick(id, { shift: e.shiftKey, ctrl: e.ctrlKey || e.metaKey }, order)
+  }
   return (
-    <section className="album-grid-view">
-      <header className="album-grid-head">
+    // 空き領域のクリックとキー操作（Enter / Esc / Ctrl+A）はグリッド全体で受ける
+    <section className="album-grid-view" tabIndex={0} onKeyDown={onKeyDown} onClick={onClear}>
+      <header className="album-grid-head" onClick={(e) => e.stopPropagation()}>
         <h1>アルバム</h1>
         <span className="muted">{pending ? '…' : albumCountLabel(rows.length, total, filtered)}</span>
         {filtered && <span className="muted small">（フラグ・検索で絞り込み中）</span>}
+        {selected.size > 0 && (
+          <span className="album-grid-selection">
+            <span>{formatCount(selected.size)} 枚選択中</span>
+            <button type="button" onClick={onOpen}>
+              ライブラリで開く
+            </button>
+            <button type="button" onClick={onClear}>
+              選択解除 ✕
+            </button>
+          </span>
+        )}
         {error ? <span className="error">{error}</span> : null}
       </header>
       {rows.length === 0 ? (
@@ -43,9 +87,11 @@ export function AlbumGrid({
             <li key={a.id}>
               <button
                 type="button"
-                className="album-card"
+                className={`album-card${selected.has(a.id) ? ' selected' : ''}`}
+                aria-pressed={selected.has(a.id)}
                 title={`${a.albumartist ?? ''} / ${albumTitle(a)}`}
-                onClick={() => onOpen(a)}
+                onClick={(e) => onCardClick(e, a.id)}
+                onDoubleClick={onOpen}
               >
                 {a.artwork_hash ? (
                   <img
