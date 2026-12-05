@@ -2372,7 +2372,7 @@ fn device_mutex_is_per_device() {
 
 #[test]
 fn device_job_types_round_trip() {
-    assert_eq!(JobType::ALL.len(), 23);
+    assert_eq!(JobType::ALL.len(), 24);
     for (t, s) in [
         (JobType::DeviceScan, "device_scan"),
         (JobType::DeviceSync, "device_sync"),

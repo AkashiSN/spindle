@@ -58,6 +58,9 @@ pub struct Config {
     /// ブラウザからのアップロード。省略時は既定値
     #[serde(default)]
     pub upload: UploadConfig,
+    /// ライブラリのダウンロード（選んだ曲を zip にまとめる）。省略時は既定値
+    #[serde(default)]
+    pub download: DownloadConfig,
     /// 偽ハイレゾ検出（P3-5、D-71）。省略時は既定値
     #[serde(default)]
     pub hires: HiresConfig,
@@ -320,6 +323,51 @@ fn default_upload_max_zip_entries() -> u64 {
 
 fn default_upload_stale_days() -> u32 {
     30
+}
+
+/// ライブラリのダウンロード（形式を指定して zip にまとめる）の上限と置き場
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadConfig {
+    /// 1 回に選べる曲数の上限
+    #[serde(default = "default_download_max_tracks")]
+    pub max_tracks: u32,
+    /// 1 回の zip の見積もりサイズの上限（バイト）
+    #[serde(default = "default_download_max_bytes")]
+    pub max_bytes: u64,
+    /// 完成した zip を残す時間（時間）
+    #[serde(default = "default_download_retention_hours")]
+    pub retention_hours: u32,
+    /// zip と変換の中間ファイルの置き場
+    #[serde(default = "default_download_dir")]
+    pub dir: PathBuf,
+}
+
+fn default_download_max_tracks() -> u32 {
+    100
+}
+
+fn default_download_max_bytes() -> u64 {
+    50 << 30
+}
+
+fn default_download_retention_hours() -> u32 {
+    24
+}
+
+fn default_download_dir() -> PathBuf {
+    PathBuf::from("/tmp/spindle-downloads")
+}
+
+impl Default for DownloadConfig {
+    fn default() -> Self {
+        Self {
+            max_tracks: default_download_max_tracks(),
+            max_bytes: default_download_max_bytes(),
+            retention_hours: default_download_retention_hours(),
+            dir: default_download_dir(),
+        }
+    }
 }
 
 impl Default for UploadConfig {
@@ -640,6 +688,20 @@ impl Config {
                         other.display()
                     ));
                 }
+            }
+        }
+
+        // [download]: 0 は「何も選べない / すぐ消える」になるので受け付けない
+        for (key, zero) in [
+            ("download.max_tracks", self.download.max_tracks == 0),
+            ("download.max_bytes", self.download.max_bytes == 0),
+            (
+                "download.retention_hours",
+                self.download.retention_hours == 0,
+            ),
+        ] {
+            if zero {
+                return invalid(format!("{key} は 1 以上でなければならない"));
             }
         }
 

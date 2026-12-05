@@ -185,7 +185,8 @@ pub fn apply_list(conn: &mut Connection, list: &[Migration]) -> Result<Vec<u32>,
 /// - 4: jobs.type に rgwrite を足す（D-97）
 /// - 5: jobs.type に inbox_rejudge を足す（D-114）
 /// - 6: jobs.type に upload を足す（ブラウザからのアップロード）
-const FOREIGN_KEYS_OFF: &[u32] = &[2, 4, 5, 6];
+/// - 7: jobs.type に download を足す（ライブラリのダウンロード）
+const FOREIGN_KEYS_OFF: &[u32] = &[2, 4, 5, 6, 7];
 
 /// 1 版を 1 トランザクションで適用する。`check_fk` なら commit 前に `PRAGMA foreign_key_check` で
 /// 参照の整合を確かめる（違反があればロールバック）

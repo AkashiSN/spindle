@@ -49,10 +49,12 @@ pub enum JobType {
     InboxRejudge,
     /// ブラウザからのアップロード（zip の展開 / Inbox への公開。op = unpack / publish）
     Upload,
+    /// 選んだ曲を形式を指定して zip にまとめる（ライブラリのダウンロード）
+    Download,
 }
 
 impl JobType {
-    pub const ALL: [JobType; 23] = [
+    pub const ALL: [JobType; 24] = [
         JobType::Scan,
         JobType::Rip,
         JobType::Verify,
@@ -76,6 +78,7 @@ impl JobType {
         JobType::DeviceVerify,
         JobType::InboxRejudge,
         JobType::Upload,
+        JobType::Download,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -103,6 +106,7 @@ impl JobType {
             JobType::DeviceVerify => "device_verify",
             JobType::InboxRejudge => "inbox_rejudge",
             JobType::Upload => "upload",
+            JobType::Download => "download",
         }
     }
 
@@ -116,6 +120,7 @@ impl JobType {
                 | JobType::Flaccheck
                 | JobType::Hirescheck
                 | JobType::SourceHash
+                | JobType::Download
         )
     }
 
@@ -151,6 +156,8 @@ impl JobType {
             JobType::InboxRejudge => 1,
             // 展開と公開はどちらも Inbox のデータセットへの書き込み。1 本ずつ
             JobType::Upload => 1,
+            // 変換して zip に詰める。置き場の容量を食うので同時には 1 本だけ
+            JobType::Download => 1,
         }
     }
 
@@ -364,8 +371,22 @@ pub fn subject_of(
         }
         JobType::InboxRejudge => id_of("item_id").map(|id| format!("item #{id}")),
         JobType::Upload => text_of("upload_id"),
+        JobType::Download => download_subject(payload),
         JobType::Rip | JobType::Inbox | JobType::Gc | JobType::Backup => None,
     }
+}
+
+/// ダウンロードの対象（`MP3 320k · 3 曲`）。形式が読めなければ None
+fn download_subject(payload: &serde_json::Value) -> Option<String> {
+    let format: crate::domain::download::Format = payload.get("format")?.as_str()?.parse().ok()?;
+    let count = payload
+        .get("track_ids")
+        .and_then(|v| v.as_array())
+        .map_or(0, Vec::len);
+    Some(match payload.get("bitrate").and_then(|v| v.as_u64()) {
+        Some(k) => format!("{} {k}k · {count} 曲", format.label()),
+        None => format!("{} · {count} 曲", format.label()),
+    })
 }
 
 /// 投入するジョブ。`NewJob::new(..).dedup_key(..)` のように組み立てる

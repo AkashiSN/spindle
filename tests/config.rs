@@ -819,3 +819,34 @@ fn upload_config_defaults() {
     assert_eq!(cfg.upload.max_zip_entries, 10_000);
     assert!(Config::parse(&with_override("upload", "max_bytes = 5")).is_err());
 }
+
+#[test]
+fn download_config_defaults() {
+    let mut root: toml::Table = toml::from_str(EXAMPLE).unwrap();
+    root.remove("download");
+    let cfg = Config::parse(&toml::to_string(&root).unwrap()).unwrap();
+    assert_eq!(cfg.download.max_tracks, 100);
+    assert_eq!(cfg.download.max_bytes, 50 << 30);
+    assert_eq!(cfg.download.retention_hours, 24);
+    assert_eq!(
+        cfg.download.dir,
+        std::path::PathBuf::from("/tmp/spindle-downloads")
+    );
+    let cfg = Config::parse(EXAMPLE).unwrap();
+    assert_eq!(cfg.download.max_tracks, 100);
+    let cfg = Config::parse(&with_override("download", "max_tracks = 5")).unwrap();
+    assert_eq!(cfg.download.max_tracks, 5);
+    assert_eq!(cfg.download.retention_hours, 24);
+    assert!(Config::parse(&with_override("download", "bogus = 5")).is_err());
+}
+
+#[test]
+fn download_config_rejects_zero() {
+    for body in ["max_tracks = 0", "retention_hours = 0", "max_bytes = 0"] {
+        let err = Config::parse(&with_override("download", body)).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Invalid(ref m) if m.contains("download")),
+            "{body}: {err:?}"
+        );
+    }
+}
