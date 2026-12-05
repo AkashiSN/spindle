@@ -32,16 +32,21 @@ export function defaultBitrate(f: DownloadFormat): number | null {
 }
 
 /**
- * 終わったダウンロードをそのまま落とすか。このタブで始めたもので、タブが見えていて、まだ落としていない
- * ときだけ（リロードや別のタブで始めたものは落とさない。見ていなければ [ダウンロード] を押してもらう）
+ * 終わったダウンロードをそのまま落とすかを決め、決めたら `settled` に入れる（二度は決めない）。
+ * このタブで始めたもので done を初めて見たとき、タブが見えていれば落とす（true）。見えていなければ
+ * 落とさないと決める（後で見えても自動では落とさない。一覧の [ダウンロード] を押してもらう）。
+ * リロードや別のタブで始めたもの・done でないものは何も決めない。SSE を取りこぼしたものは、
+ * 一覧を引き直したときに同じ判定をする
  */
-export function shouldAutoDownload(
+export function settleAutoDownload(
   e: { id: number; state: string },
   startedHere: ReadonlySet<number>,
   visible: boolean,
-  alreadyFetched: ReadonlySet<number>,
+  settled: Set<number>,
 ): boolean {
-  return e.state === 'done' && startedHere.has(e.id) && visible && !alreadyFetched.has(e.id)
+  if (e.state !== 'done' || !startedHere.has(e.id) || settled.has(e.id)) return false
+  settled.add(e.id)
+  return visible
 }
 
 export function previewWarning(p: { lossy_to_lossy: number }): string | null {

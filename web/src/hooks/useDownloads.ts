@@ -5,9 +5,10 @@
 //   表示中の preview は引いたときの組に紐づけ、組が変わったら引き終わるまで「プレビュー中…」にする
 // - 投入が 409 `preview_stale`（token の期限切れ）なら preview を捨てて「プレビューし直す」を出す。
 //   古いのはそのときの組（選択・形式・ビットレート）だけ。組が変われば新しい preview を自動で引く
-// - 自動ダウンロード（lib/download の shouldAutoDownload）: このタブで始めたジョブ（メモリだけ）が done に
-//   なったとき、タブが見えていれば `<a href download>` をクリックする。見えていなければ何もしない
-//   （戻ってきたら [ダウンロード] を押す）。SSE を取りこぼしたときは一覧を引き直したときに同じ判定をする
+// - 自動ダウンロード（lib/download の settleAutoDownload）: このタブで始めたジョブ（メモリだけ）の done を
+//   初めて見たとき、タブが見えていれば `<a href download>` をクリックする。見えていなければ落とさないと
+//   決めて覚える（直後の一覧の引き直しや、戻ってきてからの引き直しでも落とさない。[ダウンロード] を押す）。
+//   SSE を取りこぼしたときは一覧を引き直したときに同じ判定をする
 // - job イベントには種別が無いので、一覧に載っている・このタブで始めた id だけを見る。進捗はその場で
 //   書き換え、終端で一覧を引き直す
 // - App から画面に関わらず onJob を受ける（ライブラリ以外を見ていても、タブが見えていれば落とす）
@@ -15,7 +16,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, apiFetch, apiPost, parseErrorBody } from '../api/client'
 import type { DownloadFormat, DownloadItem, DownloadList, DownloadPreview, JobEvent } from '../api/types'
-import { defaultBitrate, fileUrl, FORMATS, previewKey, shouldAutoDownload, staleApplies } from '../lib/download'
+import { defaultBitrate, fileUrl, FORMATS, previewKey, settleAutoDownload, staleApplies } from '../lib/download'
 import { operationErrorMessage } from '../lib/operations'
 import type { Selection } from '../lib/selection'
 import { toSelectionBody } from '../lib/selection'
@@ -78,7 +79,8 @@ export function useDownloads(selection: Selection): Downloads {
 
   // SSE のコールバックは描画をまたいで呼ばれるので ref で持つ
   const startedHere = useRef(new Set<number>())
-  const fetched = useRef(new Set<number>())
+  // 自動ダウンロードを決め済み（落とした・見えていなかったので落とさない・手で落とした）の id
+  const settled = useRef(new Set<number>())
   const known = useRef(new Set<number>())
   const listSeq = useRef(0)
 
@@ -130,7 +132,7 @@ export function useDownloads(selection: Selection): Downloads {
   }, [])
 
   const fetchFile = useCallback((jobId: number) => {
-    fetched.current.add(jobId)
+    settled.current.add(jobId)
     const a = document.createElement('a')
     a.href = fileUrl(jobId)
     a.download = ''
@@ -151,7 +153,7 @@ export function useDownloads(selection: Selection): Downloads {
         // SSE の取りこぼし: 一覧で done を見つけたら同じ判定で落とす
         for (const i of l.items) {
           const e = { id: i.job_id, state: i.state }
-          if (i.available && shouldAutoDownload(e, startedHere.current, visible(), fetched.current)) {
+          if (i.available && settleAutoDownload(e, startedHere.current, visible(), settled.current)) {
             fetchFile(i.job_id)
           }
         }
@@ -175,7 +177,8 @@ export function useDownloads(selection: Selection): Downloads {
               i.job_id === e.id ? { ...i, state: e.state, done: e.done ?? i.done, total: e.total ?? i.total } : i,
             ),
       )
-      if (shouldAutoDownload(e, startedHere.current, visible(), fetched.current)) fetchFile(e.id)
+      // 見えていなければここで「落とさない」と決まるので、続く refresh でも落とさない
+      if (settleAutoDownload(e, startedHere.current, visible(), settled.current)) fetchFile(e.id)
       if (TERMINAL.has(e.state)) refresh()
     },
     [fetchFile, refresh],

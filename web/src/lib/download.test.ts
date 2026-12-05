@@ -9,7 +9,7 @@ import {
   previewKey,
   previewSummary,
   previewWarning,
-  shouldAutoDownload,
+  settleAutoDownload,
   staleApplies,
 } from './download'
 
@@ -21,18 +21,38 @@ describe('BITRATES', () => {
   })
 })
 
-describe('shouldAutoDownload', () => {
-  const started = new Set([7])
-  const none = new Set<number>()
-  it('done・このタブで始めた・見えている・未取得なら落とす', () => {
-    expect(shouldAutoDownload({ id: 7, state: 'done' }, started, true, none)).toBe(true)
+describe('settleAutoDownload', () => {
+  const done = { id: 7, state: 'done' }
+  it('done・このタブで始めた・見えている・未決なら 1 度だけ落とす', () => {
+    const settled = new Set<number>()
+    expect(settleAutoDownload(done, new Set([7]), true, settled)).toBe(true)
+    expect(settled.has(7)).toBe(true)
+    // 続く一覧の引き直しでは二度落とさない
+    expect(settleAutoDownload(done, new Set([7]), true, settled)).toBe(false)
   })
-  it('どれか 1 つ欠ければ落とさない', () => {
-    expect(shouldAutoDownload({ id: 7, state: 'running' }, started, true, none)).toBe(false)
-    expect(shouldAutoDownload({ id: 7, state: 'failed' }, started, true, none)).toBe(false)
-    expect(shouldAutoDownload({ id: 8, state: 'done' }, started, true, none)).toBe(false)
-    expect(shouldAutoDownload({ id: 7, state: 'done' }, started, false, none)).toBe(false)
-    expect(shouldAutoDownload({ id: 7, state: 'done' }, started, true, new Set([7]))).toBe(false)
+  it('見えていないときに done を見たら、後で見えても自動では落とさない', () => {
+    const settled = new Set<number>()
+    expect(settleAutoDownload(done, new Set([7]), false, settled)).toBe(false)
+    expect(settled.has(7)).toBe(true)
+    // 直後の一覧の引き直し・タブが見えるようになってからの引き直し
+    expect(settleAutoDownload(done, new Set([7]), true, settled)).toBe(false)
+  })
+  it('SSE を取りこぼしても、見えているときの一覧の引き直しで 1 度だけ落とす', () => {
+    const settled = new Set<number>()
+    // 実行中の通知は見えていなくても何も決めない
+    expect(settleAutoDownload({ id: 7, state: 'running' }, new Set([7]), false, settled)).toBe(false)
+    expect(settled.size).toBe(0)
+    expect(settleAutoDownload(done, new Set([7]), true, settled)).toBe(true)
+    expect(settleAutoDownload(done, new Set([7]), true, settled)).toBe(false)
+  })
+  it('このタブで始めていない・done でないものは落とさず、決めもしない', () => {
+    const settled = new Set<number>()
+    expect(settleAutoDownload({ id: 8, state: 'done' }, new Set([7]), true, settled)).toBe(false)
+    expect(settleAutoDownload({ id: 7, state: 'failed' }, new Set([7]), true, settled)).toBe(false)
+    expect(settled.size).toBe(0)
+  })
+  it('手で落としたもの（決め済み）は自動で落とさない', () => {
+    expect(settleAutoDownload(done, new Set([7]), true, new Set([7]))).toBe(false)
   })
 })
 
