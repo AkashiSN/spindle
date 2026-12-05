@@ -3,7 +3,8 @@
 //
 // - preview は ③ を見ている間（setShown(true)）だけ、選択・形式・ビットレートが変わるたびに引き直す（間引く）。
 //   表示中の preview は引いたときの組に紐づけ、組が変わったら引き終わるまで「プレビュー中…」にする
-// - 投入が 409 `preview_stale`（token の期限切れ）なら preview を捨てて「プレビューし直す」を出す
+// - 投入が 409 `preview_stale`（token の期限切れ）なら preview を捨てて「プレビューし直す」を出す。
+//   古いのはそのときの組（選択・形式・ビットレート）だけ。組が変われば新しい preview を自動で引く
 // - 自動ダウンロード（lib/download の shouldAutoDownload）: このタブで始めたジョブ（メモリだけ）が done に
 //   なったとき、タブが見えていれば `<a href download>` をクリックする。見えていなければ何もしない
 //   （戻ってきたら [ダウンロード] を押す）。SSE を取りこぼしたときは一覧を引き直したときに同じ判定をする
@@ -14,7 +15,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, apiFetch, apiPost, parseErrorBody } from '../api/client'
 import type { DownloadFormat, DownloadItem, DownloadList, DownloadPreview, JobEvent } from '../api/types'
-import { defaultBitrate, fileUrl, FORMATS, shouldAutoDownload } from '../lib/download'
+import { defaultBitrate, fileUrl, FORMATS, previewKey, shouldAutoDownload, staleApplies } from '../lib/download'
 import { operationErrorMessage } from '../lib/operations'
 import type { Selection } from '../lib/selection'
 import { toSelectionBody } from '../lib/selection'
@@ -66,7 +67,8 @@ export function useDownloads(selection: Selection): Downloads {
   const [shown, setShown] = useState(false)
   const [stored, setStored] = useState<{ key: string; preview: DownloadPreview } | null>(null)
   const [previewError, setPreviewError] = useState<{ key: string; message: string } | null>(null)
-  const [stale, setStale] = useState(false)
+  // preview_stale で断られたときの組（previewKey）。組が変われば外れる
+  const [staleKey, setStaleKey] = useState<string | null>(null)
   const [nonce, setNonce] = useState(0)
   const [items, setItems] = useState<DownloadItem[] | null>(null)
   const [listedAt, setListedAt] = useState(0)
@@ -81,7 +83,9 @@ export function useDownloads(selection: Selection): Downloads {
   const listSeq = useRef(0)
 
   const sel = useMemo(() => toSelectionBody(selection), [selection])
-  const key = useMemo(() => JSON.stringify([sel, format, bitrate, nonce]), [sel, format, bitrate, nonce])
+  const pKey = useMemo(() => previewKey(sel, format, bitrate), [sel, format, bitrate])
+  const key = useMemo(() => JSON.stringify([pKey, nonce]), [pKey, nonce])
+  const stale = staleApplies(staleKey, pKey)
   const preview = !stale && stored != null && stored.key === key ? stored.preview : null
   const currentError = previewError != null && previewError.key === key ? previewError.message : null
   const previewing = shown && sel != null && !stale && preview == null && currentError == null
@@ -119,7 +123,7 @@ export function useDownloads(selection: Selection): Downloads {
   }, [shown, sel, format, bitrate, key, stale])
 
   const repreview = useCallback(() => {
-    setStale(false)
+    setStaleKey(null)
     setStored(null)
     setPreviewError(null)
     setNonce((n) => n + 1)
@@ -198,7 +202,7 @@ export function useDownloads(selection: Selection): Downloads {
       }
       const body = r.body as { error?: string } | null
       if (r.status === 409 && body?.error === 'preview_stale') {
-        setStale(true)
+        setStaleKey(pKey)
         setError('プレビューが古くなりました。③ でプレビューし直してください')
         return
       }
@@ -208,7 +212,7 @@ export function useDownloads(selection: Selection): Downloads {
     } finally {
       setStarting(false)
     }
-  }, [preview, format, bitrate, refresh])
+  }, [preview, format, bitrate, pKey, refresh])
 
   const cancel = useCallback(
     async (jobId: number) => {

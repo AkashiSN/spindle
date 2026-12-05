@@ -73,6 +73,19 @@ export function previewBlocked(p: {
   return null
 }
 
+/** preview を引く組（選択・形式・ビットレート）の鍵。「プレビューし直す」の回数は含めない */
+export function previewKey(selection: unknown, format: DownloadFormat, bitrate: number | null): string {
+  return JSON.stringify([selection, format, bitrate])
+}
+
+/**
+ * 投入が preview_stale で断られたことが今の組に当てはまるか。断られた組（`staleKey`）と今の組が同じときだけ。
+ * 選択・形式・ビットレートを変えたら外れ、新しい組の preview を自動で引く
+ */
+export function staleApplies(staleKey: string | null, currentKey: string): boolean {
+  return staleKey != null && staleKey === currentKey
+}
+
 /** [ダウンロードを準備] を止める理由（選択はある前提）。止めなければ null */
 export function downloadBlocked(d: {
   stale: boolean

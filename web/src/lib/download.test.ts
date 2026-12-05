@@ -6,9 +6,11 @@ import {
   itemLabel,
   itemStatus,
   previewBlocked,
+  previewKey,
   previewSummary,
   previewWarning,
   shouldAutoDownload,
+  staleApplies,
 } from './download'
 
 describe('BITRATES', () => {
@@ -133,5 +135,25 @@ describe('downloadBlocked', () => {
     expect(downloadBlocked({ ...base, preview: null })).toBe('③ のプレビューが済むと押せる')
     expect(downloadBlocked({ ...base, preview: null, previewError: 'x' })).toBe('③ のプレビューに失敗した')
     expect(downloadBlocked({ ...base, preview: { ...pv, over_limit: 'tracks' } })).toContain('曲数が上限')
+  })
+})
+
+describe('staleApplies', () => {
+  const sel = { ids: [1, 2] }
+  const k = previewKey(sel, 'mp3', 320)
+
+  it('断られた組と同じなら古いまま', () => {
+    expect(staleApplies(k, previewKey({ ids: [1, 2] }, 'mp3', 320))).toBe(true)
+  })
+
+  it('断られていなければ古くない', () => {
+    expect(staleApplies(null, k)).toBe(false)
+  })
+
+  it('選択・形式・ビットレートが変われば外れる', () => {
+    expect(staleApplies(k, previewKey({ ids: [1, 2, 3] }, 'mp3', 320))).toBe(false)
+    expect(staleApplies(k, previewKey(sel, 'aac', 256))).toBe(false)
+    expect(staleApplies(k, previewKey(sel, 'mp3', 256))).toBe(false)
+    expect(staleApplies(k, previewKey(null, 'mp3', 320))).toBe(false)
   })
 })
