@@ -9,6 +9,7 @@ use crate::edit::Editor;
 use crate::fsroot::RootDir;
 use crate::gc::GcRoots;
 use crate::import::upload::{StagedReadCache, UploadLocks};
+use crate::jobs::handlers::download::DownloadStore;
 use crate::jobs::Jobs;
 use crate::media::artwork::ArtworkStore;
 use crate::playlist::autoexport::ReevalFlag;
@@ -67,6 +68,9 @@ pub struct AppState {
     pub verify_logs: Option<Arc<RootDir>>,
     /// ブラウザからのアップロード（鍵・上限・読み取りの覚え）。`inbox` と両方無いと `/api/uploads` は 503
     pub uploads: Option<Arc<UploadsState>>,
+    /// ライブラリのダウンロードの zip の置き場（main が download ジョブと共有する 1 つ）。
+    /// 無いと `/api/downloads*` は 503
+    pub downloads: Option<Arc<DownloadStore>>,
 }
 
 /// アップロードの API が共有するもの
@@ -115,6 +119,7 @@ impl AppState {
             adb_version: None,
             verify_logs: None,
             uploads: None,
+            downloads: None,
         }
     }
 
@@ -125,6 +130,11 @@ impl AppState {
             cfg,
             cache: StagedReadCache::default(),
         }));
+        self
+    }
+
+    pub fn with_downloads(mut self, store: Arc<DownloadStore>) -> Self {
+        self.downloads = Some(store);
         self
     }
 

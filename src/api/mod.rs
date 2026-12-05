@@ -11,6 +11,7 @@ pub mod categories;
 pub mod cd;
 pub mod config;
 pub mod devices;
+pub mod downloads;
 pub mod error;
 pub mod events;
 pub mod flaccheck;
@@ -180,6 +181,9 @@ pub fn router(state: AppState) -> Router {
             post(upload::retry_unpack),
         )
         .route("/uploads/{id}/publish", post(upload::publish))
+        .route("/downloads", get(downloads::list).post(downloads::create))
+        .route("/downloads/preview", post(downloads::preview))
+        .route("/downloads/{job_id}/file", get(downloads::file))
         .route("/ytmusic/download", post(ytmusic::download))
         .route("/ytmusic/lookup", post(ytmusic::lookup))
         .route("/ytmusic/playlist", post(ytmusic::playlist))

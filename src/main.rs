@@ -605,6 +605,7 @@ async fn main() -> anyhow::Result<()> {
             download_store.dir().display()
         )
     })?;
+    state = state.with_downloads(Arc::clone(&download_store));
     match download_store.sweep_dir() {
         Ok(0) => {}
         Ok(swept) => info!(swept, "ダウンロードの置き場の残りを消した"),
