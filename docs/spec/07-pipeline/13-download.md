@@ -106,7 +106,8 @@ Library・Derived・DB のトラック行には一切触れない。作るのは
 
 処理:
 
-1. 置き場（`[download].dir`）を作り、このジョブの古い `<job_id>.zip.part` と、期限切れの zip（下の「片付け」）を消す
+1. 置き場（`[download].dir`）を作り、このジョブの古い `<job_id>.zip.part` と、期限切れの zip（下の「片付け」）を消す。
+   期限切れの掃除はついでなので、失敗しても警告に留めてジョブを続ける（このジョブの `.part` を消せなければ失敗）
 2. 行を読み直し、見込みサイズと置き場の空き（`statvfs` の `f_bavail`）を比べる。足りなければ `Fatal`「空き容量が足りません
    （必要 N / 空き M）」。変換中の中間ファイル 1 本分は見込みに入れない
 3. `<job_id>.zip.part` に zip を書く。**全エントリ Stored**（音声は圧縮が効かない）、4 GiB 超に備えて **zip64**
@@ -123,7 +124,10 @@ Library・Derived・DB のトラック行には一切触れない。作るのは
 | 見つからない | `missing_since` が立っている、行が消えた（パスが分からないので `track <id>` で残す）、開けない（無い・symlink） |
 | ファイルが変わっていた | `fstat` が行と合わない（照合は `(inode, size, mtime, ctime)`。dev は見ない。[D-62](../../decisions/D-062.md)） |
 | 形式が分からない | `tracks.codec` を解釈できない |
-| 変換に失敗した | ffmpeg が失敗した（壊れた原本など。理由はログ）。取り消しは飛ばさずジョブごと止める |
+| 変換に失敗した | ffmpeg が 0 以外で終わった・時間切れになった（壊れた原本など。理由はログ）。取り消しは飛ばさずジョブごと止める |
+
+曲ではなく環境の失敗はどの曲でも同じなので、飛ばさずにジョブを `Fatal` で失敗させる（`.part` と中間ファイルはガードが消す）:
+ffmpeg を起動できない（「<ffmpeg のパス> を起動できない: …」）、書き出し先に書けない（「書き出し先に書けない: …」）。
 
 note は 1 行目が `MP3 320k · 40 曲 · 1.2 GB`（形式・入れた曲数・zip の大きさ）、続けて `飛ばした: <rel_path>（<理由>）` を
 最大 20 行、それ以上は `…ほか N 曲`。飛ばした曲も zip の中の名前の番号を消費する（`(2)` が欠番になることがある）。
@@ -149,7 +153,8 @@ zip と中間ファイルはコンテナの `/tmp` の下（`[download].dir`。�
   「完了・期限内・zip がある」
 - `GET /api/downloads/:job_id/file` は zip を `Content-Disposition: attachment; filename*=UTF-8''spindle-<形式>-<job_id>.zip`
   （形式は `flac` / `aac` / `opus` / `mp3` / `wav`。日時の整形のためにクレートを足さない）で返す。Range・HEAD に対応（大きい zip の
-  再開のため）。download 以外のジョブ・期限切れ・zip が無ければ 404、未完了は 409 `not_ready`
+  再開のため）。download 以外のジョブ・期限切れ・zip が無ければ 404、未完了は 409 `not_ready`。zip は `O_NOFOLLOW` で開き、
+  通常ファイルのときだけ返す（`<id>.zip` が symlink なら 404。一覧の `available` も false）
 - 応答に `X-Accel-Buffering: no` を付ける（nginx が数 GB を一度ディスクに溜めない。既定の `proxy_max_temp_file_size` 1 GiB で
   詰まる。`/api/events` と同じ手）。zip はジョブで作り終えてから静的に返すので、Cloudflare の「最初の応答まで 100 秒」には
   当たらない。**外（Cloudflare Tunnel → Nginx Proxy Manager）からも落とせる**
@@ -174,9 +179,10 @@ zip と中間ファイルはコンテナの `/tmp` の下（`[download].dir`。�
 [D-95](../../decisions/D-095.md)）。保持は `[download].retention_hours`（既定 24 時間）。
 
 - **GC**（1 日 1 回）が、置き場の `<id>.zip` のうち mtime から保持時間を過ぎ、待ち・実行中の download ジョブのものでないものを消す。
-  失敗は警告に留め、GC ジョブは失敗させない。結果は gc の note に `期限切れのダウンロード N 件 · <大きさ>`。`GET /api/gc/preview`
+  1 件消せなくても警告を出して残りを続ける（置き場を一覧できないときだけ全体の失敗）。失敗は警告に留め、GC ジョブは失敗させない。結果は gc の note に `期限切れのダウンロード N 件 · <大きさ>`。`GET /api/gc/preview`
   （dry-run）には出ない
-- GC だけだと期限から最大 1 日残るので、**新しい `download` ジョブを始めるときにも**同じ関数で期限切れを消す
+- GC だけだと期限から最大 1 日残るので、**新しい `download` ジョブを始めるときにも**同じ関数で期限切れを消す（失敗してもジョブは
+  続ける）
 - 期限を過ぎたものは消えるまでの間も `/file` が 404 を返すので落とせない
 - ジョブ行は今までどおり GC が `[gc].jobs_done_days` で消す
 
