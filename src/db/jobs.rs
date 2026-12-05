@@ -279,7 +279,8 @@ pub struct Job {
     pub subject: Option<String>,
 }
 
-const JOB_COLUMNS: &str = "id, type, dedup_key, payload, state, edit_batch_id, priority, run_after,
+pub(crate) const JOB_COLUMNS: &str =
+    "id, type, dedup_key, payload, state, edit_batch_id, priority, run_after,
      progress, total, done, attempts, max_attempts, last_error, cancel_requested_at,
      created_at, started_at, finished_at, note";
 
@@ -294,7 +295,7 @@ fn parse_col<T: FromStr<Err = String>>(row: &Row<'_>, idx: usize) -> rusqlite::R
     })
 }
 
-fn job_from_row(row: &Row<'_>) -> rusqlite::Result<Job> {
+pub(crate) fn job_from_row(row: &Row<'_>) -> rusqlite::Result<Job> {
     let payload: String = row.get(3)?;
     let payload = serde_json::from_str(&payload).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))

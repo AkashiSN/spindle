@@ -10,6 +10,7 @@ pub mod artwork;
 pub mod categories;
 pub mod derived;
 pub mod devices;
+pub mod downloads;
 pub mod drive_offsets;
 pub mod flaccheck;
 pub mod gc;
