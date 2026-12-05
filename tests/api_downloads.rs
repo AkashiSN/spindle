@@ -1,0 +1,547 @@
+//! ライブラリのダウンロードの API（`/api/downloads/*`）。曲の行とジョブの行は直接入れ、
+//! ワーカーは起こさない（zip は手で置く）
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt;
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use spindle::api::{self, auth, AppState};
+use spindle::config::Config;
+use spindle::db::{now_epoch, Db};
+use spindle::domain::selection::{SelectionBody, Snapshot};
+use spindle::jobs::handlers::download::DownloadStore;
+
+const EXAMPLE: &str = include_str!("../deploy/config.example.toml");
+const LAN: &str = "192.168.1.23:50000";
+
+struct App {
+    state: AppState,
+    router: Router,
+    dir: tempfile::TempDir,
+    store: Arc<DownloadStore>,
+}
+
+impl App {
+    async fn new() -> Self {
+        Self::build(true).await
+    }
+
+    async fn build(with_store: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(&dir.path().join("spindle.db")).unwrap());
+        let config = Arc::new(Config::parse(EXAMPLE).unwrap());
+        let mode = auth::bootstrap(&db, Some("correct horse".to_owned()))
+            .await
+            .unwrap();
+        let store_dir = dir.path().join("downloads");
+        std::fs::create_dir(&store_dir).unwrap();
+        let store = Arc::new(DownloadStore::new(store_dir));
+        let mut state = AppState::new(config, db, mode);
+        if with_store {
+            state = state.with_downloads(Arc::clone(&store));
+        }
+        Self {
+            router: api::router(state.clone()),
+            state,
+            dir,
+            store,
+        }
+    }
+
+    fn conn(&self) -> Connection {
+        Connection::open(self.dir.path().join("spindle.db")).unwrap()
+    }
+
+    /// 曲の行を入れる。`codec` は flac / opus など。返り値は id
+    fn add_track(&self, n: i64, codec: &str, missing: bool) -> i64 {
+        let lossless = matches!(codec, "flac" | "wav" | "alac");
+        let rel = format!("A/{n:04}.{codec}");
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO tracks (rel_path, rel_path_key, dev, inode, size, mtime_ns, ctime_ns,
+                                 codec, lossless, sample_rate, channels, bit_depth, duration_ms,
+                                 audio_version, tag_version, seen_at, missing_since)
+             VALUES (?1, ?1, 7, ?2, 1000000, 5, 6, ?3, ?4, 44100, 2, 16, 60000, 1, 1, 0, ?5)",
+            params![
+                rel,
+                n + 100,
+                codec,
+                lossless,
+                if missing { Some(9) } else { None }
+            ],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    /// download ジョブの行を直接入れる（終端か queued だけ。running は作らない）
+    fn add_job(&self, state: &str, finished_at: Option<i64>, error: Option<&str>) -> i64 {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO jobs (type, payload, state, created_at, finished_at, last_error, total, done)
+             VALUES ('download', ?1, ?2, ?3, ?4, ?5, 3, 3)",
+            params![
+                json!({"track_ids": [1, 2, 3], "format": "mp3", "bitrate": 320}).to_string(),
+                state,
+                now_epoch() - 100,
+                finished_at,
+                error
+            ],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    async fn cookie(&self) -> String {
+        let r = req(Method::POST, "/api/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::from(r#"{"password":"correct horse"}"#))
+            .unwrap();
+        let res = self.router.clone().oneshot(r).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let set = res
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        set.split(';').next().unwrap().to_string()
+    }
+
+    async fn post(&self, c: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+        let r = req(Method::POST, uri)
+            .header(header::COOKIE, c)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = self.router.clone().oneshot(r).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn get(
+        &self,
+        c: &str,
+        uri: &str,
+        range: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut b = req(Method::GET, uri).header(header::COOKIE, c);
+        if let Some(r) = range {
+            b = b.header(header::RANGE, r);
+        }
+        let res = self
+            .router
+            .clone()
+            .oneshot(b.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, bytes.to_vec())
+    }
+}
+
+fn req(method: Method, uri: &str) -> axum::http::request::Builder {
+    let peer: SocketAddr = LAN.parse().unwrap();
+    let mut b = Request::builder().method(method).uri(uri);
+    b.extensions_mut().unwrap().insert(ConnectInfo(peer));
+    b
+}
+
+#[tokio::test]
+async fn preview_counts_and_token() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let a = app.add_track(1, "flac", false);
+    let b = app.add_track(2, "flac", false);
+    let o = app.add_track(3, "opus", false);
+    let m = app.add_track(4, "flac", true);
+    let (st, v) = app
+        .post(
+            &c,
+            "/api/downloads/preview",
+            json!({"selection": {"ids": [a, b, o, m]}, "format": "mp3"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(v["selection_token"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(v["total"], 4);
+    assert_eq!(v["copy"], 0);
+    assert_eq!(v["transcode"], 3);
+    assert_eq!(v["lossy_to_lossy"], 1);
+    assert_eq!(v["missing"], 1);
+    // 60 秒 × 320 kbps / 8 × 3 曲
+    assert_eq!(v["estimated_bytes"], 60 * 320 * 1000 / 8 * 3);
+    assert_eq!(v["max_tracks"], 100);
+    assert_eq!(v["max_bytes"], 53_687_091_200u64);
+    assert_eq!(v["over_limit"], Value::Null);
+
+    // FLAC なら FLAC 2 曲はそのまま、Opus は可逆への変換
+    let (st, v) = app
+        .post(
+            &c,
+            "/api/downloads/preview",
+            json!({"selection": {"ids": [a, b, o]}, "format": "flac"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["copy"], 2);
+    assert_eq!(v["transcode"], 1);
+    assert_eq!(v["lossy_to_lossy"], 0);
+
+    // 同じ preview の token から何度でも作れて、missing の曲は除かれる
+    let token = v["selection_token"].as_str().unwrap().to_owned();
+    let (st, _) = app
+        .post(
+            &c,
+            "/api/downloads/preview",
+            json!({"selection": {"ids": [a, m]}, "format": "aac", "bitrate": 192}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    for _ in 0..2 {
+        let (st, v) = app
+            .post(
+                &c,
+                "/api/downloads",
+                json!({"selection_token": token, "format": "opus"}),
+            )
+            .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+        let id = v["job_id"].as_i64().unwrap();
+        let payload: String = app
+            .conn()
+            .query_row("SELECT payload FROM jobs WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap();
+        let p: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(p["track_ids"], json!([a, b, o]));
+        assert_eq!(p["format"], "opus");
+        assert_eq!(p["bitrate"], 160);
+    }
+}
+
+#[tokio::test]
+async fn create_rejects_missing_only_selection() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let m = app.add_track(1, "flac", true);
+    let (_, v) = app
+        .post(
+            &c,
+            "/api/downloads/preview",
+            json!({"selection": {"ids": [m]}, "format": "flac"}),
+        )
+        .await;
+    let token = v["selection_token"].as_str().unwrap().to_owned();
+    let (st, v) = app
+        .post(
+            &c,
+            "/api/downloads",
+            json!({"selection_token": token, "format": "flac"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(v["error"], "no_changes");
+}
+
+#[tokio::test]
+async fn preview_over_limit_tracks() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let ids: Vec<i64> = (0..101).map(|n| app.add_track(n, "flac", false)).collect();
+    let (st, v) = app
+        .post(
+            &c,
+            "/api/downloads/preview",
+            json!({"selection": {"ids": ids}, "format": "flac"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["over_limit"], "tracks");
+    let token = v["selection_token"].as_str().unwrap().to_owned();
+    let (st, v) = app
+        .post(
+            &c,
+            "/api/downloads",
+            json!({"selection_token": token, "format": "flac"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(v["error"], "over_limit");
+}
+
+#[tokio::test]
+async fn create_rejects_stale_token() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let (st, v) = app
+        .post(
+            &c,
+            "/api/downloads",
+            json!({"selection_token": "nope", "format": "flac"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(v["error"], "preview_stale");
+
+    // 別の操作（一括編集など）の token は使えない
+    let a = app.add_track(1, "flac", false);
+    let rows = spindle::api::selection::resolve(&app.state, SelectionBody::Ids { ids: vec![a] })
+        .await
+        .unwrap();
+    let token = app
+        .state
+        .selection
+        .insert(Snapshot {
+            rows,
+            ops: json!({"normalize": true}),
+        })
+        .unwrap();
+    let (st, v) = app
+        .post(
+            &c,
+            "/api/downloads",
+            json!({"selection_token": token, "format": "flac"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(v["error"], "preview_stale");
+}
+
+#[tokio::test]
+async fn create_rejects_bad_bitrate() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let (st, v) = app
+        .post(
+            &c,
+            "/api/downloads",
+            json!({"selection_token": "x", "format": "flac", "bitrate": 320}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"], "bad_request");
+    let (st, _) = app
+        .post(
+            &c,
+            "/api/downloads",
+            json!({"selection_token": "x", "format": "mp3", "bitrate": 100}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = app
+        .post(
+            &c,
+            "/api/downloads/preview",
+            json!({"selection": {"ids": [1]}, "format": "opus", "bitrate": 320}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = app
+        .post(
+            &c,
+            "/api/downloads/preview",
+            json!({"selection": {"ids": [1]}, "format": "ogg"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn list_ignores_part_and_expired() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let now = now_epoch();
+    let ready = app.add_job("done", Some(now - 60), None);
+    std::fs::write(app.store.zip_path(ready), b"0123456789abcdef").unwrap();
+    // 作成中の .part しか無い（zip がまだ無い）
+    let partial = app.add_job("done", Some(now - 60), None);
+    std::fs::write(app.store.part_path(partial), b"xx").unwrap();
+    // 保持期間（24 時間）を過ぎた
+    let expired = app.add_job("done", Some(now - 25 * 3600), None);
+    std::fs::write(app.store.zip_path(expired), b"zz").unwrap();
+    let failed = app.add_job("failed", Some(now - 10), Some("空き容量が足りません"));
+    let queued = app.add_job("queued", None, None);
+
+    let (st, _, body) = app.get(&c, "/api/downloads", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let items = v["items"].as_array().unwrap();
+    let ids: Vec<i64> = items
+        .iter()
+        .map(|i| i["job_id"].as_i64().unwrap())
+        .collect();
+    assert!(!ids.contains(&expired), "{v}");
+    assert_eq!(ids.len(), 4, "{v}");
+    let item = |id: i64| items.iter().find(|i| i["job_id"] == id).unwrap();
+
+    let r = item(ready);
+    assert_eq!(r["state"], "done");
+    assert_eq!(r["available"], true);
+    assert_eq!(r["bytes"], 16);
+    assert_eq!(r["format"], "mp3");
+    assert_eq!(r["bitrate"], 320);
+    assert_eq!(r["tracks"], 3);
+    assert_eq!(r["done"], 3);
+    assert_eq!(r["total"], 3);
+    assert_eq!(r["finished_at"], now - 60);
+    assert_eq!(r["expires_at"], now - 60 + 24 * 3600);
+    assert_eq!(r["error"], Value::Null);
+
+    let p = item(partial);
+    assert_eq!(p["available"], false);
+    assert_eq!(p["bytes"], Value::Null);
+
+    let f = item(failed);
+    assert_eq!(f["state"], "failed");
+    assert_eq!(f["available"], false);
+    assert_eq!(f["error"], "空き容量が足りません");
+    assert_eq!(f["expires_at"], Value::Null);
+
+    let q = item(queued);
+    assert_eq!(q["state"], "queued");
+    assert_eq!(q["available"], false);
+    assert_eq!(q["finished_at"], Value::Null);
+}
+
+#[tokio::test]
+async fn file_not_ready_and_expired() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let now = now_epoch();
+    let queued = app.add_job("queued", None, None);
+    let (st, _, body) = app
+        .get(&c, &format!("/api/downloads/{queued}/file"), None)
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"], "not_ready");
+
+    let expired = app.add_job("done", Some(now - 25 * 3600), None);
+    std::fs::write(app.store.zip_path(expired), b"zz").unwrap();
+    let (st, _, body) = app
+        .get(&c, &format!("/api/downloads/{expired}/file"), None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"], "not_found");
+
+    // zip が消えている・ジョブが無い
+    let gone = app.add_job("done", Some(now - 60), None);
+    let (st, _, _) = app
+        .get(&c, &format!("/api/downloads/{gone}/file"), None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _, _) = app.get(&c, "/api/downloads/99999/file", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn file_supports_range() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let id = app.add_job("done", Some(now_epoch() - 60), None);
+    let data: Vec<u8> = (0..100u8).collect();
+    std::fs::write(app.store.zip_path(id), &data).unwrap();
+    let uri = format!("/api/downloads/{id}/file");
+
+    let (st, h, body) = app.get(&c, &uri, Some("bytes=0-9")).await;
+    assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body, &data[..10]);
+    assert_eq!(h[header::CONTENT_RANGE], "bytes 0-9/100");
+    assert_eq!(h[header::CONTENT_TYPE], "application/zip");
+    assert_eq!(h[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(h["x-accel-buffering"], "no");
+    assert_eq!(
+        h[header::CONTENT_DISPOSITION],
+        format!("attachment; filename*=UTF-8''spindle-mp3-{id}.zip").as_str()
+    );
+
+    let (st, h, body) = app.get(&c, &uri, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, data);
+    assert_eq!(h["x-accel-buffering"], "no");
+}
+
+#[tokio::test]
+async fn unavailable_without_store() {
+    let app = App::build(false).await;
+    let c = app.cookie().await;
+    let (st, _, _) = app.get(&c, "/api/downloads", None).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let (st, _) = app
+        .post(
+            &c,
+            "/api/downloads/preview",
+            json!({"selection": {"ids": [1]}, "format": "flac"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn file_rejects_symlink() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let id = app.add_job("done", Some(now_epoch() - 60), None);
+    // 置き場の外のファイルを指すシンボリックリンク。たどらずに無いものとして扱う
+    let target = app.dir.path().join("secret.bin");
+    std::fs::write(&target, b"do not serve").unwrap();
+    std::os::unix::fs::symlink(&target, app.store.zip_path(id)).unwrap();
+
+    let (st, _, body) = app
+        .get(&c, &format!("/api/downloads/{id}/file"), None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"], "not_found");
+
+    let (st, _, body) = app.get(&c, "/api/downloads", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let item = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["job_id"] == id)
+        .unwrap();
+    assert_eq!(item["available"], false, "{v}");
+    assert_eq!(item["bytes"], Value::Null, "{v}");
+}
+
+#[tokio::test]
+async fn file_rejects_other_job_types() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    // 終わった scan ジョブ。同じ id の zip が置き場にあっても配らない
+    let conn = app.conn();
+    conn.execute(
+        "INSERT INTO jobs (type, payload, state, created_at, finished_at)
+         VALUES ('scan', '{}', 'done', ?1, ?1)",
+        params![now_epoch() - 60],
+    )
+    .unwrap();
+    let id = conn.last_insert_rowid();
+    std::fs::write(app.store.zip_path(id), b"zz").unwrap();
+    let (st, _, body) = app
+        .get(&c, &format!("/api/downloads/{id}/file"), None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"], "not_found");
+}

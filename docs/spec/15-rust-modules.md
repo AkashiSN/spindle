@@ -16,6 +16,7 @@ src/
 │   ├── devices.rs       端末の表（§6）: マニフェストの入力の読み取りと全端末のスナップショット、計画の確定・終端、
 │   │                    キャッシュの全置換、pair コードとトークン、source_hash の投入（§7.11、D-95 / D-99）
 │   ├── stages.rs        Inbox の承認済みの件の段（配置 → RG → 系統 → 端末。§12.6）
+│   ├── downloads.rs     ダウンロードの行（fstat の照合用）と download ジョブの一覧（§7.13）
 │   ├── playlists.rs  jobs.rs  history.rs
 ├── domain/
 │   ├── identity.rs      inode / audio_md5 による同一性解決
@@ -24,6 +25,7 @@ src/
 │   ├── pathgen.rs       テンプレート展開・正規化・衝突回避
 │   ├── tags.rs          lofty ラッパ、正規化、多値処理、Derived への書き出し（Opus の VorbisComments / MP4 の ilst + フリーフォーム）
 │   ├── replaygain.rs    ebur128、フォーマット別変換
+│   ├── download.rs      ダウンロードの純粋関数（形式・ビットレートの許可リスト・コピー / 変換の判定・見込みサイズ・zip の中の名前。§7.13、D-118）
 │   ├── device.rs        端末への配信の純粋関数（選曲・送る元・パスの検査と衝突・desired / hold / remove・トークン・
 │   │                    差分・plan_token・曲ごとの状態・見積もり。§7.11、D-95）
 │   └── category.rs      統制語彙、GENRE 写像
@@ -40,6 +42,7 @@ src/
 │   ├── decode.rs        symphonia / ffmpeg フォールバック
 │   ├── hires.rs         偽ハイレゾ検出の解析（PcmSink: FFT の累積とサンプル OR → 計測値（cutoff / cliff / 実効ビット）→ 判定。§7.10、D-71）
 │   ├── encode.rs        flac（ffmpeg デコード → flac -8）/ opus（ffmpeg デコード → opusenc）/ aac（ffmpeg 1 パス。RG 焼き込み・48 kHz 上限）
+│   ├── export.rs        ダウンロードの変換（ffmpeg 1 パス。基本タグを引き継ぎ RG 系を落とす。§7.13）
 │   └── artwork.rs       同梱 / 埋め込み画像の選択、判別、ハッシュアドレスのキャッシュ（P1-3）
 ├── cd/
 │   ├── mod.rs           TrackLayout（サンプル単位のトラック列）、照会用 HTTP クライアント
@@ -89,7 +92,7 @@ src/
 │   │                        購読の dispatcher は handlers/playlist_sync.rs）
 │   └── handlers/        種別ごと（playlist_sync.rs = 購読の同期: 列挙 → 追記先 → 揃え → 投入。D-78。
 │                        device.rs = device_scan / device_sync / device_verify、source_hash.rs。§7.11。
-│                        upload.rs = zip の展開 / Inbox への公開。§7.12）
+│                        upload.rs = zip の展開 / Inbox への公開。§7.12。download.rs = 選んだ曲の zip と置き場。§7.13）
 ├── gc/
 │   ├── mod.rs           物理削除の唯一の経路。plan（判定・dry-run）と execute_*（A〜G の 7 区分。D-56 / D-90 / D-116）
 │   └── upload.rs        区分 G: アップロードのステージング（§7.12、D-116）
@@ -101,6 +104,7 @@ src/
 ├── api/
 │   ├── mod.rs  tracks.rs  albums.rs  categories.rs  selection.rs  batch.rs  rename.rs  normalize.rs
 │   │   history.rs  stream.rs  cd.rs  inbox.rs  events.rs  ytmusic.rs  subscriptions.rs  upload.rs
+│   │   downloads.rs（§7.13）
 │   ├── auth.rs          argon2id / セッション Cookie / CSRF / trusted_cidrs のミドルウェア
 │   ├── devices.rs       端末 API（UI 向け。`/api/devices*`）
 │   ├── agent.rs         エージェント API（`/api/agent/*`）と Bearer のミドルウェア（auth::guard の外。D-99）

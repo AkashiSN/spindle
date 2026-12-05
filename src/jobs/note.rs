@@ -22,9 +22,10 @@ pub fn human_bytes(n: u64) -> String {
     format!("{v:.1} {}", units[i])
 }
 
-pub fn gc_note(s: &Summary, jobs: (usize, usize), plans: usize) -> String {
+/// `downloads` は消した期限切れのダウンロードの（件数, バイト数）
+pub fn gc_note(s: &Summary, jobs: (usize, usize), plans: usize, downloads: (usize, u64)) -> String {
     let total = s.total_deleted();
-    if total == 0 && s.uploads.marked == 0 && jobs == (0, 0) && plans == 0 {
+    if total == 0 && s.uploads.marked == 0 && jobs == (0, 0) && plans == 0 && downloads.0 == 0 {
         return "消すものは無かった".to_owned();
     }
     let mut lines = vec![format!(
@@ -71,6 +72,13 @@ pub fn gc_note(s: &Summary, jobs: (usize, usize), plans: usize) -> String {
     }
     if plans > 0 {
         lines.push(format!("同期の計画 {plans}"));
+    }
+    if downloads.0 > 0 {
+        lines.push(format!(
+            "期限切れのダウンロード {} 件 · {}",
+            downloads.0,
+            human_bytes(downloads.1)
+        ));
     }
     lines.join("\n")
 }
@@ -145,7 +153,7 @@ mod tests {
             },
             ..Summary::default()
         };
-        let n = gc_note(&s, (5, 0), 0);
+        let n = gc_note(&s, (5, 0), 0, (0, 0));
         let lines: Vec<&str> = n.lines().collect();
         assert_eq!(lines[0], "4 件・2.0 KB を削除");
         assert!(lines.contains(&"欠落トラック 1"));
@@ -165,7 +173,7 @@ mod tests {
             },
             ..Summary::default()
         };
-        let n = gc_note(&s, (0, 0), 0);
+        let n = gc_note(&s, (0, 0), 0, (0, 0));
         let lines: Vec<&str> = n.lines().collect();
         assert_eq!(lines[0], "2 件・4.0 KB を削除");
         assert!(lines.contains(&"アップロード 2（4.0 KB）"), "{n}");
@@ -178,13 +186,27 @@ mod tests {
             },
             ..Summary::default()
         };
-        assert_ne!(gc_note(&only_marked, (0, 0), 0), "消すものは無かった");
+        assert_ne!(
+            gc_note(&only_marked, (0, 0), 0, (0, 0)),
+            "消すものは無かった"
+        );
+    }
+
+    #[test]
+    fn gc_note_includes_downloads() {
+        let n = gc_note(&Summary::default(), (0, 0), 0, (2, 3 * 1024 * 1024));
+        assert!(
+            n.lines()
+                .any(|l| l == "期限切れのダウンロード 2 件 · 3.0 MB"),
+            "{n}"
+        );
+        assert_ne!(n, "消すものは無かった");
     }
 
     #[test]
     fn gc_note_says_nothing_to_do() {
         assert_eq!(
-            gc_note(&Summary::default(), (0, 0), 0),
+            gc_note(&Summary::default(), (0, 0), 0, (0, 0)),
             "消すものは無かった"
         );
     }

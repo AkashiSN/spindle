@@ -34,6 +34,7 @@ import { useEvents } from './hooks/useEvents'
 import { useHistory } from './hooks/useHistory'
 import { useJobSummary } from './hooks/useJobSummary'
 import { useOperations } from './hooks/useOperations'
+import { useDownloads } from './hooks/useDownloads'
 import { usePlayer } from './hooks/usePlayer'
 import { usePlaylists } from './hooks/usePlaylists'
 import { useSettings } from './hooks/useSettings'
@@ -215,6 +216,9 @@ function Shell({ onLogout }: { onLogout: () => void }) {
     (v): v is number | null => v === null || typeof v === 'number',
   )
   const devices = useDevices(sseOpen, view === 'devices' ? deviceId : null)
+  // 書き出し（操作タブ）。自動ダウンロードはライブラリ以外を見ていても効くので、job イベントは常に渡す
+  const downloads = useDownloads(selection)
+  const refreshDownloads = downloads.refresh
   const visibleEnd = useRef(0)
 
   // filter 形の選択の「うち反映待ち」。選択集合は immutable でも中の行の pending はバッチの進行で
@@ -260,8 +264,10 @@ function Shell({ onLogout }: { onLogout: () => void }) {
     // バッジは 60 秒の周期でしか直らないので、ここでも取り直す（P4-20）
     inboxSummary.refresh()
     devices.refresh()
+    // 切れている間に終わったダウンロードを一覧に出す（このタブで始めたものなら自動で落とす）
+    refreshDownloads()
     if (view === 'records' && recordsTab === 'history') history.refresh()
-  }, [jobs, albums, refreshPlaylists, tracks, refreshPending, bumpDetails, inboxSummary, devices, view, recordsTab, history])
+  }, [jobs, albums, refreshPlaylists, tracks, refreshPending, bumpDetails, inboxSummary, devices, refreshDownloads, view, recordsTab, history])
   // SSE が切れたとき（401 で閉じられた場合を含む）にセッションを確かめる。401 なら
   // apiFetch の onUnauthorized 経由でログイン画面へ戻る。連続するエラーは 5 秒に 1 回に間引くが、
   // 最後のエラーは必ず確認する（サーバ再起動直後は接続拒否 → 再接続で 401 の順に来る。
@@ -313,6 +319,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
       jobs.refresh()
       rip.onJob(e)
       devices.onJob(e)
+      downloads.onJob(e)
       youtube.refresh()
       subs.refresh()
       // upload ジョブ（展開・公開）の進みで ② ③ ⑤ が変わる。job イベントに種別は無いので毎回（hook 側で間引く）
@@ -666,6 +673,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
         details={details}
         edit={edit}
         ops={operations}
+        downloads={downloads}
         playlists={playlists.items}
         onAddToPlaylist={(id) => void addToPlaylist(id, selection)}
         onOpenLog={(albumId) => openRecords({ tab: 'logs', albumId })}

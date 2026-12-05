@@ -698,7 +698,7 @@ pub async fn export_get(
 }
 
 /// RFC 5987 の `filename*` 用（unreserved 以外をパーセントエンコード）
-fn percent_encode(s: &str) -> String {
+pub(crate) fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {

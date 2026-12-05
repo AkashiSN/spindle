@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
+use crate::db::downloads as dbdl;
 use crate::db::{now_epoch, Db};
 use crate::gc::{self, GcError, GcRoots, JobsRetention};
+use crate::jobs::handlers::download::DownloadStore;
 use crate::jobs::{
     BoxFuture, Handler, HandlerResult, JobContext, JobError, JobType, Jobs, NewJob, Outcome,
     LIBRARY_MUTEX,
@@ -44,6 +46,8 @@ pub struct GcHandler {
     retention_secs: i64,
     /// 終端のジョブ行の掃除（P4-18）。既定は消さない
     jobs_retention: JobsRetention,
+    /// ダウンロードの置き場と保持秒数。無ければ掃除しない
+    downloads: Option<(Arc<DownloadStore>, i64)>,
 }
 
 impl GcHandler {
@@ -53,12 +57,53 @@ impl GcHandler {
             roots,
             retention_secs,
             jobs_retention: JobsRetention::default(),
+            downloads: None,
         }
     }
 
     pub fn with_jobs_retention(mut self, retention: JobsRetention) -> Self {
         self.jobs_retention = retention;
         self
+    }
+
+    /// 期限切れのダウンロードの zip を GC で消す（`retention_secs` は `[download].retention_hours` 相当）
+    pub fn with_downloads(mut self, store: Arc<DownloadStore>, retention_secs: i64) -> Self {
+        self.downloads = Some((store, retention_secs));
+        self
+    }
+
+    /// 期限切れの zip を消す。失敗は警告に留め、GC ジョブは失敗させない。消した（件数, バイト数）
+    async fn remove_expired_downloads(&self) -> (usize, u64) {
+        let Some((store, retention)) = &self.downloads else {
+            return (0, 0);
+        };
+        let live = match self.db.read(dbdl::live_job_ids).await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(error = %e, "ダウンロードのジョブを引けず、zip の掃除を見送る");
+                return (0, 0);
+            }
+        };
+        let store = Arc::clone(store);
+        let finished_before = now_epoch() - retention;
+        let res =
+            tokio::task::spawn_blocking(move || store.remove_expired(finished_before, &live)).await;
+        match res {
+            Ok(Ok((n, bytes))) => {
+                if n > 0 {
+                    tracing::info!(n, bytes, "期限切れのダウンロードを消した");
+                }
+                (n, bytes)
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "期限切れのダウンロードを消せない");
+                (0, 0)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "ダウンロードの掃除が中断した");
+                (0, 0)
+            }
+        }
     }
 
     async fn run_inner(&self, ctx: &JobContext) -> HandlerResult {
@@ -134,6 +179,8 @@ impl GcHandler {
         };
         ctx.progress(total, total).await?;
         gc::log_summary(&summary);
+        // 期限切れのダウンロードの zip（ジョブ行の掃除より前。待ち・実行中のものは残す）
+        let downloads = self.remove_expired_downloads().await;
         // 終端のジョブ行の掃除（自分は running なので残る）
         let (jobs_done, jobs_failed) = gc::prune_jobs(&self.db, &self.jobs_retention, now_epoch())
             .await
@@ -161,6 +208,7 @@ impl GcHandler {
             &summary,
             (jobs_done, jobs_failed),
             plans,
+            downloads,
         )))
     }
 }
@@ -179,6 +227,7 @@ impl Handler for GcHandler {
             roots: Arc::clone(&self.roots),
             retention_secs: self.retention_secs,
             jobs_retention: self.jobs_retention,
+            downloads: self.downloads.clone(),
         };
         Box::pin(async move { this.run_inner(&ctx).await })
     }

@@ -21,6 +21,7 @@ use spindle::import::ytmusic::downloader::DownloaderEnv;
 use spindle::import::ytmusic::MetadataProvider;
 use spindle::jobs::handlers::backup::{self, BackupHandler};
 use spindle::jobs::handlers::device as device_job;
+use spindle::jobs::handlers::download::{DownloadHandler, DownloadStore};
 use spindle::jobs::handlers::flaccheck::FlaccheckHandler;
 use spindle::jobs::handlers::gc::{self as gc_job, GcHandler};
 use spindle::jobs::handlers::hirescheck::HirescheckHandler;
@@ -43,6 +44,7 @@ use spindle::jobs::{self, EnqueueResult, JobType, Registry};
 use spindle::media::artwork::ArtworkStore;
 use spindle::media::decode::Decoder;
 use spindle::media::encode::{AacEncoder, FlacEncoder, OpusEncoder};
+use spindle::media::export::ExportEncoder;
 use spindle::playlist::autoexport::{AutoExport, ReevalFlag};
 use spindle::{config::Config, logging};
 
@@ -457,6 +459,32 @@ async fn main() -> anyhow::Result<()> {
             },
         )),
     );
+    // ライブラリからのダウンロード（選んだ曲を zip に）。置き場は `[download].dir`。前回の強制終了で
+    // 残った作成中の zip と変換の中間はワーカーを起こす前に消す
+    let download_store = Arc::new(DownloadStore::new(state.config.download.dir.clone()));
+    std::fs::create_dir_all(download_store.dir()).with_context(|| {
+        format!(
+            "ダウンロードの置き場を作れない: {}",
+            download_store.dir().display()
+        )
+    })?;
+    // 掃除（ここと GC）は置き場のファイルを物理削除するので、管理下のルートと実体で重なる置き場
+    // （symlink / bind mount の別名を含む）なら何も消す前に起動を止める
+    state
+        .config
+        .validate_download_dir()
+        .context("[download].dir の設定が不正")?;
+    state = state.with_downloads(Arc::clone(&download_store));
+    // 置き場を一覧できなければ起動を止める（作れないときと同じ扱い。1 件ずつの失敗は警告で続ける）
+    let swept = download_store.sweep_dir().with_context(|| {
+        format!(
+            "ダウンロードの置き場を一覧できない: {}",
+            download_store.dir().display()
+        )
+    })?;
+    if swept > 0 {
+        info!(swept, "ダウンロードの置き場の残りを消した");
+    }
     registry.register(
         JobType::Gc,
         Arc::new(
@@ -465,7 +493,11 @@ async fn main() -> anyhow::Result<()> {
                 gc_roots,
                 i64::from(state.config.gc.retention_days) * 86_400,
             )
-            .with_jobs_retention(spindle::api::gc::jobs_retention(&state)),
+            .with_jobs_retention(spindle::api::gc::jobs_retention(&state))
+            .with_downloads(
+                Arc::clone(&download_store),
+                i64::from(state.config.download.retention_hours) * 3600,
+            ),
         ),
     );
     // 端末配信の送る元のハッシュ（P5-1、D-95）
@@ -592,6 +624,16 @@ async fn main() -> anyhow::Result<()> {
             Arc::clone(&inbox_root),
             upload_locks.clone(),
             state.config.upload.clone(),
+        )),
+    );
+    registry.register(
+        JobType::Download,
+        Arc::new(DownloadHandler::new(
+            Arc::clone(&library_root),
+            Arc::clone(&download_store),
+            ExportEncoder::new(&state.config.bin.ffmpeg),
+            Arc::clone(&state.db),
+            i64::from(state.config.download.retention_hours) * 3600,
         )),
     );
     // YouTube のダウンロード（P3-3、D-70）。Inbox に置くところまで。無効なら登録しない（API は 404）

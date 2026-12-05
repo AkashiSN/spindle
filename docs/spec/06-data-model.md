@@ -116,7 +116,9 @@ Inbox の取り込みのファイル（[D-90](../decisions/D-090.md)）、捨て
 （区分 G。[§7.12](07-pipeline/12-upload.md)、[D-116](../decisions/D-116.md)）を回収する。
 1 日 1 回自動、`POST /api/gc` で手動、`GET /api/gc/preview` が dry-run。[D-56](../decisions/D-056.md)）。GC は保持期間を過ぎた
 終端の**ジョブ行**も消す（done / cancelled は `[gc].jobs_done_days`、failed は `jobs_failed_days`。0 で
-消さない。P4-18、[D-81](../decisions/D-081.md)）。端末の同期の計画（`device_sync_plans`）も、終端（`completed` / `abandoned`）して
+消さない。P4-18、[D-81](../decisions/D-081.md)）。ライブラリのダウンロードの zip（`[download].dir`）も、`[download].retention_hours` を
+過ぎたものを消す（Library から作り直せる一時ファイルで、論理削除の決まりの対象外。区分には数えず dry-run にも出ない。
+[§7.13](07-pipeline/13-download.md)、[D-118](../decisions/D-118.md)）。端末の同期の計画（`device_sync_plans`）も、終端（`completed` / `abandoned`）して
 `[gc].retention_days` を過ぎたものを消す。端末ごとに最後の終端 1 件と open な計画は残す（[D-102](../decisions/D-102.md)）。
 GC は `tracks` の**最大 id の行を消さない**（missing で期限を過ぎていても一覧・削除の両方から外す）。
 `tracks.id` は `AUTOINCREMENT` ではなく、SQLite は次の行に `max(rowid)+1` を振るので、最大 id の行を

@@ -61,6 +61,25 @@ nginx（Nginx Proxy Manager など）を挟むときは、その接続元も `tr
 の Advanced などで値を確かめ、足りなければ `client_max_body_size 64m;` のように上げる。上限に当たると送信が 413 で失敗し、② に
 「再送」が出る（[§7.12](../spec/07-pipeline/12-upload.md)、[D-116](../decisions/D-116.md)）
 
+ライブラリのダウンロード（操作タブ「書き出し > ダウンロード」。[操作手順](../user-guide/README.md) §7）は数 GB の zip を返す。spindle は
+`/api/downloads/:job_id/file` の応答に `X-Accel-Buffering: no` を付け、nginx が応答を一度ディスクに溜めない（既定の
+`proxy_max_temp_file_size` 1 GiB で詰まる）ようにしている。ヘッダを捨てるプロキシでは、プロキシ側で `proxy_buffering off;` にする。
+途中で切れてもブラウザが Range で続きから取れるように、プロキシは `Range` を通し、`206` をそのまま返すようにしておく（nginx は
+既定で通す）。zip はジョブで作り終えてから返すので、Cloudflare の「最初の応答まで 100 秒」には当たらない
+（[§7.13](../spec/07-pipeline/13-download.md)、[D-118](../decisions/D-118.md)）
+
+zip の置き場は `config.toml` の `[download].dir`（既定 `/tmp/spindle-downloads`。コンテナの書き込み層）。**置き場が定期スナップショットの
+対象外であることを確かめる**。対象のデータセットに置くと、消した zip がスナップショットに残り続けて容量を食う。本番の `/tmp`
+（`ssd/ix-apps`）はどの定期スナップショットのタスクにも入っていない（2026-12-05 に確認）。TrueNAS の「Data Protection > Periodic
+Snapshot Tasks」で、置き場を含むデータセットが無いことを見る。`[download].dir` を変えたときや、スナップショットのタスクを足した
+ときに確かめ直す。置き場の空きはプールを他のアプリと分け合うので、空きが足りないとダウンロードのジョブが「空き容量が足りません」で
+失敗する
+
+置き場（既定 `/tmp/spindle-downloads`）に Library・Derived・Archive・Inbox・Playlists・`/data` の一部を **bind mount しない**。
+spindle は置き場の `*.part`・`spindle-download-*`・`<数字>.zip` を起動時と GC で消す。置き場がルートと重なる設定は起動時に
+拒否するが、ルートの中のサブディレクトリを compose の `volumes` で置き場へ重ねた形だけは見抜けない（[§7.13](../spec/07-pipeline/13-download.md)「置き場」）。
+置き場はマウントせず、コンテナの `/tmp` のままにしておく
+
 ### YouTube の取り込みが失敗し始めたら
 
 まずイメージを更新する（yt-dlp が古いと YouTube の抽出が壊れる。新版は Renovate が PR にし、マージ

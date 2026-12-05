@@ -18,6 +18,7 @@ const TYPE_LABEL: Record<string, string> = {
   inbox: 'Inbox 取り込み',
   inbox_rejudge: '再判定',
   upload: 'アップロード',
+  download: 'ダウンロード',
   ytdl: 'YouTube ダウンロード',
   playlist_sync: '再生リストの同期',
   source_hash: '送る元のハッシュ',

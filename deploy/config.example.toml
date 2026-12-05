@@ -55,6 +55,12 @@ max_upload_bytes = 34359738368  # 1 アップロード全体の上限（32 GiB�
 max_zip_entries = 10000         # 1 つの zip のエントリ数の上限
 stale_days = 30                 # 公開も破棄もされず最後の操作からこの日数たったアップロードは GC が破棄扱いにする
 
+[download]
+max_tracks = 100                # 1 回に選べる曲数の上限
+max_bytes = 53687091200         # 1 回の zip の見積もりサイズの上限（50 GiB）
+retention_hours = 24            # 完成した zip を残す時間（時間）
+dir = "/tmp/spindle-downloads"  # zip と変換の中間ファイルの置き場
+
 [gc]
 retention_days = 7              # missing_since / 退避 WAV / Derived 孤児 / 却下して削除した Inbox の取り込みを物理削除するまでの日数（終端した同期の計画の回収にも使う）
 jobs_done_days = 7              # 終端のジョブ行（done / cancelled）を消すまでの日数。0 で消さない

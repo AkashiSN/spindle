@@ -336,7 +336,7 @@ impl Gate {
 #[test]
 fn job_type_roundtrip_includes_upload() {
     assert!(JobType::ALL.contains(&JobType::Upload));
-    assert_eq!(JobType::ALL.len(), 23);
+    assert_eq!(JobType::ALL.len(), 24);
     assert_eq!(JobType::Upload.as_str(), "upload");
     assert_eq!("upload".parse::<JobType>().unwrap(), JobType::Upload);
     assert_eq!(JobType::Upload.concurrency(8), 1);

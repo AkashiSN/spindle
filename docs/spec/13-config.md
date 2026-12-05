@@ -58,6 +58,12 @@ max_upload_bytes = 34359738368  # 1 アップロード全体の上限（32 GiB�
 max_zip_entries = 10000         # 1 つの zip のエントリ数の上限
 stale_days = 30                 # 公開も破棄もされず最後の操作からこの日数たったアップロードは GC が破棄扱いにする
 
+[download]
+max_tracks = 100                # 1 回に選べる曲数の上限
+max_bytes = 53687091200         # 1 回の zip の見積もりサイズの上限（50 GiB）
+retention_hours = 24            # 完成した zip を残す時間（時間）
+dir = "/tmp/spindle-downloads"  # zip と変換の中間ファイルの置き場
+
 [gc]
 retention_days = 7              # missing_since / 退避 WAV / Derived 孤児 / 却下して削除した Inbox の取り込みを物理削除するまでの日数（終端した同期の計画の回収にも使う）
 jobs_done_days = 7              # 終端のジョブ行（done / cancelled）を消すまでの日数。0 で消さない
@@ -136,6 +142,21 @@ adb_transfer_timeout_secs = 3600
 - `[upload].stale_days`: 公開も破棄もされず最後の操作からこの日数たったアップロードを GC が破棄扱いにする（既定 30）。物理削除は
   その後 `[gc].retention_days` 経ってから
 - 節ごと省略してよい（すべて既定値）。チャンクの大きさ（web 32 MiB）とサーバの 1 リクエストの上限（40 MiB）は設定にしない
+
+ライブラリのダウンロード（[§7.13](07-pipeline/13-download.md)、[D-118](../decisions/D-118.md)）の設定:
+
+- `[download].max_tracks`: 1 回に選べる曲数の上限（既定 100）。見つからない曲を除いて数え、超えると preview の `over_limit` が
+  `"tracks"`、投入が 422 `over_limit`
+- `[download].max_bytes`: 1 回の zip の見込みサイズの上限（バイト。既定 50 GiB）。超えると `over_limit` が `"bytes"`。見込みの
+  出し方は §7.13
+- `[download].retention_hours`: できた zip を残す時間（既定 24）。過ぎたものは `/file` が 404 を返し、GC と次の download ジョブの
+  開始時に消える
+- `[download].dir`: zip と変換の中間ファイルの置き場（既定 `/tmp/spindle-downloads`）。起動時に作り、作れなければ起動しない。
+  定期スナップショットの対象になるデータセット（`/data` など）を指さない（消した zip がスナップショットに残る）。
+  置き場の `*.part`・`spindle-download-*`・`<数字>.zip` は起動時の掃除と GC が物理削除するので、絶対パスで、`[paths]` の 6 ルートの
+  どれとも同じ・入れ子にならないこと（symlink・bind mount の別名を含む）。外れたら起動しない（§7.13「置き場」）。ルートの
+  サブディレクトリを置き場へ bind mount した形は検査で見抜けないので、そうしないこと
+- 3 つの数値はどれも 0 を起動時に拒否する。節ごと省略してよい（すべて既定値）
 
 端末への配信（[§7.11](07-pipeline/11-device-delivery.md)）の設定（P5-3b、[D-98](../decisions/D-098.md)）:
 
