@@ -691,6 +691,25 @@ impl Config {
             }
         }
 
+        // [download].dir: 起動時の掃除と GC が `*.part` などを物理削除するので、絶対パスで、
+        // 管理下のルートと同じ・入れ子にならないこと（symlink / bind mount は validate_download_dir）
+        let dl = &self.download.dir;
+        if !dl.is_absolute() {
+            return invalid(format!(
+                "download.dir は絶対パスでなければならない: {}",
+                dl.display()
+            ));
+        }
+        for (key, path) in &entries {
+            if dl.starts_with(path) || path.starts_with(dl) {
+                return invalid(format!(
+                    "download.dir ({}) と {key} ({}) が同じか入れ子になっている（置き場の掃除がユーザのファイルを消し得る）",
+                    dl.display(),
+                    path.display()
+                ));
+            }
+        }
+
         // [download]: 0 は「何も選べない / すぐ消える」になるので受け付けない
         for (key, zero) in [
             ("download.max_tracks", self.download.max_tracks == 0),
@@ -883,6 +902,47 @@ impl Config {
             .collect()
     }
 
+    /// `[download].dir`（作成済みであること）が管理下のルートと実体で重ならないかを確かめる。
+    /// 起動時の掃除より前に呼ぶ。字面の検査（`validate_values`）に加え、canonicalize した
+    /// パスで入れ子を、祖先を含む (dev, inode) の一致で bind mount の別名を見る
+    pub fn validate_download_dir(&self) -> Result<(), ConfigError> {
+        let dl = &self.download.dir;
+        let canonical = |key: &str, path: &Path| {
+            std::fs::canonicalize(path).map_err(|e| {
+                ConfigError::Invalid(format!("{key} を解決できない: {}: {e}", path.display()))
+            })
+        };
+        let dl_canonical = canonical("download.dir", dl)?;
+        if !std::fs::metadata(&dl_canonical).is_ok_and(|m| m.is_dir()) {
+            return Err(ConfigError::Invalid(format!(
+                "download.dir がディレクトリでない: {}",
+                dl.display()
+            )));
+        }
+        let dl_chain = ancestor_idents(&dl_canonical);
+        for (key, path) in self.paths.entries() {
+            let root_canonical = canonical(key, path)?;
+            let root_chain = ancestor_idents(&root_canonical);
+            let nested_by_path = dl_canonical.starts_with(&root_canonical)
+                || root_canonical.starts_with(&dl_canonical);
+            // bind mount: 片方の祖先（自身を含む）に、もう片方の実体がいる
+            let nested_by_ident = match (dl_chain.first(), root_chain.first()) {
+                (Some(dl_id), Some(root_id)) => {
+                    dl_chain.contains(root_id) || root_chain.contains(dl_id)
+                }
+                _ => false,
+            };
+            if nested_by_path || nested_by_ident {
+                return Err(ConfigError::Invalid(format!(
+                    "download.dir ({}) と {key} ({}) が同じか入れ子になっている（symlink または bind mount。置き場の掃除がユーザのファイルを消し得る）",
+                    dl_canonical.display(),
+                    root_canonical.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_roots_exist(&self) -> Result<(), ConfigError> {
         // 字面が違っても symlink で同じ実体・入れ子になり得るので、canonicalize したパスと
         // (dev, inode) の両方で比べる。bind mount は canonicalize では見えない（D-34 の保証範囲外）
@@ -921,6 +981,14 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// `path`（canonicalize 済み）と祖先それぞれの (dev, inode)。先頭が `path` 自身。stat できない祖先は飛ばす
+fn ancestor_idents(path: &Path) -> Vec<(u64, u64)> {
+    path.ancestors()
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| (m.dev(), m.ino()))
+        .collect()
 }
 
 /// `program` が実行できるか。`/` を含めばそのパス、含まなければ PATH を順に見る（`Command` と同じ規則）

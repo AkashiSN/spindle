@@ -152,14 +152,24 @@ impl DownloadStore {
         Ok(out)
     }
 
-    /// 起動時の掃除。作成中（`*.part`）と変換の中間（`spindle-download-*`）を消す。消した数
+    /// 起動時の掃除。作成中（`*.part`）と変換の中間（`spindle-download-*`）を消す。消した数。
+    /// 1 件消せなくても警告を出して残りを続ける（置き場を一覧できないときだけ Err。起動を止める）
     pub fn sweep_dir(&self) -> io::Result<usize> {
+        self.sweep_dir_with(remove_if_exists)
+    }
+
+    fn sweep_dir_with(&self, remove: impl Fn(&Path) -> io::Result<bool>) -> io::Result<usize> {
         let mut n = 0;
         for (name, _, path) in self.files()? {
-            if (name.ends_with(PART_SUFFIX) || name.starts_with(TMP_PREFIX))
-                && remove_if_exists(&path)?
-            {
-                n += 1;
+            if !(name.ends_with(PART_SUFFIX) || name.starts_with(TMP_PREFIX)) {
+                continue;
+            }
+            match remove(&path) {
+                Ok(true) => n += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "ダウンロードの置き場の残りを消せない");
+                }
             }
         }
         Ok(n)
@@ -682,6 +692,48 @@ mod tests {
         assert!(dir.path().join("2.zip").exists());
         assert!(!dir.path().join("1.zip").exists());
         assert!(!dir.path().join("3.zip").exists());
+    }
+
+    #[test]
+    fn sweep_dir_continues_past_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DownloadStore::new(dir.path().to_path_buf());
+        for name in [
+            "1.zip.part",
+            "2.zip.part",
+            "spindle-download-0011223344556677.mp3",
+            "3.zip",
+        ] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        // 2.zip.part だけ消せない
+        let n = store
+            .sweep_dir_with(|p| {
+                if p.ends_with("2.zip.part") {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                } else {
+                    remove_if_exists(p)
+                }
+            })
+            .unwrap();
+        assert_eq!(n, 2);
+        assert!(!dir.path().join("1.zip.part").exists());
+        assert!(dir.path().join("2.zip.part").exists());
+        assert!(!dir
+            .path()
+            .join("spindle-download-0011223344556677.mp3")
+            .exists());
+        assert!(dir.path().join("3.zip").exists(), "完成した zip は残す");
+    }
+
+    #[test]
+    fn sweep_dir_fails_when_dir_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        // ディレクトリでなくファイルを置き場に指す → 一覧できない
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        let store = DownloadStore::new(file);
+        assert!(store.sweep_dir().is_err());
     }
 
     #[test]

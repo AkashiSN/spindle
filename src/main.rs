@@ -468,11 +468,22 @@ async fn main() -> anyhow::Result<()> {
             download_store.dir().display()
         )
     })?;
+    // 掃除（ここと GC）は置き場のファイルを物理削除するので、管理下のルートと実体で重なる置き場
+    // （symlink / bind mount の別名を含む）なら何も消す前に起動を止める
+    state
+        .config
+        .validate_download_dir()
+        .context("[download].dir の設定が不正")?;
     state = state.with_downloads(Arc::clone(&download_store));
-    match download_store.sweep_dir() {
-        Ok(0) => {}
-        Ok(swept) => info!(swept, "ダウンロードの置き場の残りを消した"),
-        Err(e) => warn!(error = %e, "ダウンロードの置き場を掃除できない"),
+    // 置き場を一覧できなければ起動を止める（作れないときと同じ扱い。1 件ずつの失敗は警告で続ける）
+    let swept = download_store.sweep_dir().with_context(|| {
+        format!(
+            "ダウンロードの置き場を一覧できない: {}",
+            download_store.dir().display()
+        )
+    })?;
+    if swept > 0 {
+        info!(swept, "ダウンロードの置き場の残りを消した");
     }
     registry.register(
         JobType::Gc,

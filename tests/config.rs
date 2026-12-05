@@ -850,3 +850,104 @@ fn download_config_rejects_zero() {
         );
     }
 }
+
+#[test]
+fn download_dir_must_be_absolute_and_apart_from_roots() {
+    // 起動時の掃除と GC が置き場の `*.part` などを物理削除するので、管理下のルートと重なる置き場は
+    // 起動前に弾く（`[download].dir` の誤設定でユーザのファイルを消さない）
+    for (dir, keys) in [
+        ("spindle-downloads", &["download.dir"][..]),
+        ("/library", &["download.dir", "paths.library"][..]),
+        ("/library/dl", &["download.dir", "paths.library"][..]),
+        ("/data/downloads", &["download.dir", "paths.data"][..]),
+        ("/", &["download.dir"][..]),
+    ] {
+        let err = Config::parse(&with_override("download", &format!("dir = {dir:?}"))).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Invalid(ref m) if keys.iter().all(|k| m.contains(k))),
+            "{dir}: {err}"
+        );
+    }
+    Config::parse(&with_override(
+        "download",
+        "dir = \"/tmp/spindle-downloads\"",
+    ))
+    .unwrap();
+}
+
+/// `root` の下に 6 ルートを作り、`[download].dir = download_dir` の設定を読む
+fn load_with_download_dir(root: &std::path::Path, download_dir: &std::path::Path) -> Config {
+    for name in [
+        "library",
+        "derived",
+        "archive",
+        "inbox",
+        "playlists",
+        "data",
+    ] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let paths = format!(
+        r#"library = "{r}/library"
+derived = "{r}/derived"
+archive = "{r}/archive"
+inbox = "{r}/inbox"
+playlists = "{r}/playlists"
+data = "{r}/data""#,
+        r = root.display()
+    );
+    let mut root_table: toml::Table = toml::from_str(&replace_section("paths", &paths)).unwrap();
+    let mut dl = toml::Table::new();
+    dl.insert(
+        "dir".into(),
+        toml::Value::String(download_dir.display().to_string()),
+    );
+    root_table.insert("download".into(), toml::Value::Table(dl));
+    let cfg_path = root.join("config.toml");
+    std::fs::write(&cfg_path, toml::to_string(&root_table).unwrap()).unwrap();
+    Config::load(&cfg_path).unwrap()
+}
+
+#[test]
+fn download_dir_rejected_when_aliasing_a_root_via_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("library")).unwrap();
+    // 字面では離れているが、symlink を解決すると Library の中
+    std::os::unix::fs::symlink(root.join("library"), root.join("alias")).unwrap();
+    let dl = root.join("alias/dl");
+    std::fs::create_dir_all(&dl).unwrap();
+    let cfg = load_with_download_dir(root, &dl);
+    let err = cfg.validate_download_dir().unwrap_err();
+    assert!(
+        matches!(err, ConfigError::Invalid(ref m) if m.contains("download.dir") && m.contains("paths.library")),
+        "{err}"
+    );
+
+    // Library そのものを指す symlink
+    let cfg = load_with_download_dir(root, &root.join("alias"));
+    let err = cfg.validate_download_dir().unwrap_err();
+    assert!(
+        matches!(err, ConfigError::Invalid(ref m) if m.contains("paths.library")),
+        "{err}"
+    );
+
+    // 全ルートを含む親を symlink で指す
+    std::os::unix::fs::symlink(root, root.join("up")).unwrap();
+    let cfg = load_with_download_dir(root, &root.join("up"));
+    let err = cfg.validate_download_dir().unwrap_err();
+    assert!(
+        matches!(err, ConfigError::Invalid(ref m) if m.contains("download.dir")),
+        "{err}"
+    );
+}
+
+#[test]
+fn download_dir_apart_from_roots_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("roots");
+    let dl = dir.path().join("downloads");
+    std::fs::create_dir_all(&dl).unwrap();
+    let cfg = load_with_download_dir(&root, &dl);
+    cfg.validate_download_dir().unwrap();
+}
