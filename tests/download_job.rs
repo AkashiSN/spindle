@@ -351,6 +351,131 @@ mod job {
         assert_eq!(lines[2], "飛ばした: A/02.flac（ファイルが変わっていた）");
     }
 
+    /// ファイルの今の stat を行に写す（中身を壊しても照合は通る状態にする）
+    fn sync_stat(env: &Env, id: i64, p: &Path) {
+        use std::os::unix::fs::MetadataExt as _;
+        let md = std::fs::metadata(p).unwrap();
+        env.conn()
+            .execute(
+                "UPDATE tracks SET inode = ?2, size = ?3, mtime_ns = ?4, ctime_ns = ?5 WHERE id = ?1",
+                rusqlite::params![
+                    id,
+                    md.ino() as i64,
+                    md.size() as i64,
+                    md.mtime() * 1_000_000_000 + md.mtime_nsec(),
+                    md.ctime() * 1_000_000_000 + md.ctime_nsec(),
+                ],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn skips_track_that_fails_to_convert() {
+        require_ffmpeg!();
+        let env = Env::new();
+        env.add("A/01.flac", 1);
+        let broken = env.add("A/02.flac", 2);
+        env.add("A/03.flac", 3);
+        env.scan().await;
+        let ids = vec![
+            env.track_id("A/01.flac"),
+            env.track_id("A/02.flac"),
+            env.track_id("A/03.flac"),
+        ];
+        // 同じ inode のまま中身を壊し、行の stat を合わせる（照合は通り、ffmpeg が失敗する）
+        std::fs::write(&broken, b"not audio at all").unwrap();
+        sync_stat(&env, ids[1], &broken);
+        env.start();
+        let job = env.download(ids, Format::Mp3, None).await;
+        assert_eq!(
+            env.wait_job(job).await,
+            JobState::Done,
+            "{:?}",
+            env.col(job, "last_error")
+        );
+        let names: Vec<String> = env.entries(job).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["01.mp3", "03.mp3"]);
+        let note = env.col(job, "note").unwrap();
+        let lines: Vec<&str> = note.lines().collect();
+        assert!(lines[0].starts_with("MP3 320k · 2 曲 · "), "{note}");
+        assert_eq!(lines[1], "飛ばした: A/02.flac（変換に失敗した）");
+        assert_eq!(lines.len(), 2, "{note}");
+        // 中間ファイルは残らない
+        assert_eq!(env.download_files(), vec![format!("{job}.zip")]);
+    }
+
+    #[tokio::test]
+    async fn notes_deleted_rows_and_unknown_codec() {
+        require_ffmpeg!();
+        let env = Env::new();
+        env.add("A/01.flac", 1);
+        env.add("A/02.flac", 2);
+        env.scan().await;
+        let (a, b) = (env.track_id("A/01.flac"), env.track_id("A/02.flac"));
+        // codec の CHECK 制約を外して、読めない形式名を入れる
+        let conn = env.conn();
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON")
+            .unwrap();
+        conn.execute("UPDATE tracks SET codec = 'xyz' WHERE id = ?1", [b])
+            .unwrap();
+        drop(conn);
+        env.start();
+        let job = env.download(vec![a, 9999, b], Format::Flac, None).await;
+        assert_eq!(
+            env.wait_job(job).await,
+            JobState::Done,
+            "{:?}",
+            env.col(job, "last_error")
+        );
+        let names: Vec<String> = env.entries(job).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["01.flac"]);
+        let note = env.col(job, "note").unwrap();
+        let lines: Vec<&str> = note.lines().collect();
+        assert!(lines[0].starts_with("FLAC · 1 曲 · "), "{note}");
+        assert_eq!(lines[1], "飛ばした: track 9999（見つからない）");
+        assert_eq!(lines[2], "飛ばした: A/02.flac（形式が分からない）");
+        // 行の無い曲も総数に数える
+        let (done, total): (i64, i64) = env
+            .conn()
+            .query_row("SELECT done, total FROM jobs WHERE id = ?1", [job], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((done, total), (3, 3));
+    }
+
+    #[tokio::test]
+    async fn all_skipped_still_done_with_empty_zip() {
+        require_ffmpeg!();
+        let env = Env::new();
+        env.add("A/01.flac", 1);
+        env.scan().await;
+        let id = env.track_id("A/01.flac");
+        env.conn()
+            .execute("UPDATE tracks SET missing_since = 1 WHERE id = ?1", [id])
+            .unwrap();
+        env.start();
+        let job = env.download(vec![id, 9999], Format::Flac, None).await;
+        assert_eq!(
+            env.wait_job(job).await,
+            JobState::Done,
+            "{:?}",
+            env.col(job, "last_error")
+        );
+        assert!(env.entries(job).is_empty());
+        let note = env.col(job, "note").unwrap();
+        let lines: Vec<&str> = note.lines().collect();
+        assert!(lines[0].starts_with("FLAC · 0 曲 · "), "{note}");
+        assert!(
+            lines.contains(&"飛ばした: A/01.flac（見つからない）"),
+            "{note}"
+        );
+        assert!(
+            lines.contains(&"飛ばした: track 9999（見つからない）"),
+            "{note}"
+        );
+    }
+
     #[test]
     fn zip_entries_use_large_file() {
         let expected = zip::write::SimpleFileOptions::default()

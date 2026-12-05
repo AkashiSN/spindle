@@ -7,8 +7,9 @@
 //! 2. 行を読み直し、見込みサイズと置き場の空きを比べる。足りなければ `Fatal`
 //! 3. `<job_id>.zip.part` に `ZipWriter` で書く（全エントリ Stored・zip64）。曲ごとに原本を
 //!    root から開いて fstat を行と照合し、同じ形式ならそのまま、違えば ffmpeg で置き場の
-//!    `spindle-download-<16hex>.<ext>` に変換してから入れる。見つからない・変わっていた曲は飛ばして
-//!    note に残す（ジョブは失敗させない。全曲飛ばしても空の zip で完了する）
+//!    `spindle-download-<16hex>.<ext>` に変換してから入れる。見つからない（行が消えた曲を
+//!    含む）・変わっていた・形式が分からない・変換に失敗した曲は飛ばして note に残す（ジョブは
+//!    失敗させない。全曲飛ばしても空の zip で完了する）
 //! 4. 1 曲ごとに `progress`（取り消しもここで効く）。終わったら `.part` を `<job_id>.zip` へ rename
 //!
 //! 冪等: 途中で止まったら `.part` と中間ファイルはガードが消し、再開時は最初から作り直す。
@@ -50,6 +51,7 @@ const PART_SUFFIX: &str = ".part";
 const MISSING: &str = "見つからない";
 const CHANGED: &str = "ファイルが変わっていた";
 const UNKNOWN_CODEC: &str = "形式が分からない";
+const ENCODE_FAILED: &str = "変換に失敗した";
 
 /// ジョブの payload
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +309,14 @@ impl DownloadHandler {
 
         let ids = p.track_ids.clone();
         let rows = self.db.read(move |c| dbdl::load_rows(c, &ids)).await?;
+        // 投入後に行ごと消えた曲（load_rows は落とす）。パスが分からないので id で残す
+        let present: HashSet<i64> = rows.iter().map(|r| r.id).collect();
+        let absent: Vec<String> = p
+            .track_ids
+            .iter()
+            .filter(|id| !present.contains(id))
+            .map(|id| format!("track {id}"))
+            .collect();
         let names = {
             let rels: Vec<&str> = rows.iter().map(|r| r.rel_path.as_str()).collect();
             entry_names(&rels, p.format)
@@ -328,9 +338,17 @@ impl DownloadHandler {
         // 作成中の zip。どの抜け方（取り消し・失敗・shutdown）でもガードが消す
         let part = TempGuard::new(self.store.part_path(job_id));
         let mut zip = ZipWriter::new(File::create(part.path())?);
-        let total = items.len() as i64;
+        let total = (absent.len() + items.len()) as i64;
         let mut written = 0usize;
         let mut skipped: Vec<(&str, &'static str)> = Vec::new();
+        for label in &absent {
+            tracing::info!(job_id, track = %label, "ダウンロードの曲の行が無いので飛ばした");
+            skipped.push((label.as_str(), MISSING));
+        }
+        let base = absent.len() as i64;
+        if base > 0 {
+            ctx.progress(base, total).await?;
+        }
         for (i, item) in items.iter().enumerate() {
             let (z, skip) = self.add_one(&ctx, zip, item, p.format, bitrate).await?;
             zip = z;
@@ -341,7 +359,7 @@ impl DownloadHandler {
                     skipped.push((item.row.rel_path.as_str(), reason));
                 }
             }
-            ctx.progress(i as i64 + 1, total).await?;
+            ctx.progress(base + i as i64 + 1, total).await?;
         }
 
         let zip_path = self.store.zip_path(job_id);
@@ -503,7 +521,15 @@ impl DownloadHandler {
                     Ok(()) => {}
                     Err(e) if e.is_cancelled() => return Err(JobError::Cancelled),
                     Err(e) => {
-                        return Err(failed(format!("変換に失敗: {}: {e}", row.rel_path)));
+                        // 壊れた原本などは曲ごとに飛ばす（中間ファイルは tmp のガードが消す）
+                        tracing::warn!(
+                            job_id = ctx.job.id,
+                            track_id = row.id,
+                            rel_path = %row.rel_path,
+                            error = %e,
+                            "ダウンロードの変換に失敗したので飛ばす"
+                        );
+                        return Ok((zip, Some(ENCODE_FAILED)));
                     }
                 }
                 self.hook("encoded", ctx.job.id).await;
