@@ -152,7 +152,9 @@ adb_transfer_timeout_secs = 3600
 - `[download].retention_hours`: できた zip を残す時間（既定 24）。過ぎたものは `/file` が 404 を返し、GC と次の download ジョブの
   開始時に消える
 - `[download].dir`: zip と変換の中間ファイルの置き場（既定 `/tmp/spindle-downloads`）。起動時に作り、作れなければ起動しない。
-  定期スナップショットの対象になるデータセット（`/data` など）を指さない（消した zip がスナップショットに残る）
+  定期スナップショットの対象になるデータセット（`/data` など）を指さない（消した zip がスナップショットに残る）。
+  置き場の `*.part`・`spindle-download-*`・`<数字>.zip` は起動時の掃除と GC が物理削除するので、絶対パスで、`[paths]` の 6 ルートの
+  どれとも同じ・入れ子にならないこと（symlink・bind mount の別名を含む）。外れたら起動しない（§7.13「置き場」）
 - 3 つの数値はどれも 0 を起動時に拒否する。節ごと省略してよい（すべて既定値）
 
 端末への配信（[§7.11](07-pipeline/11-device-delivery.md)）の設定（P5-3b、[D-98](../decisions/D-098.md)）:
