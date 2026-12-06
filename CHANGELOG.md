@@ -7,14 +7,22 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-06
+
 ### Added
 
 - ライブラリで選んだ曲を、形式（FLAC / AAC / Opus / MP3 / WAV）を選んで zip でダウンロードする操作（操作タブ「書き出し」）。
   原本と同じ形式はそのまま入れ、変換はジョブで行い、できたらタブを見ていれば自動で落とす。非可逆から別の非可逆への変換は
-  件数つきで注意を出す。設定に `[download]` を足した。ジョブ種別 `download` のためのマイグレーションがある（D-118）。
-  「最近のダウンロード」の行は組の名前（「アルバム — アーティスト」「先頭 ほか N アルバム」）と作った時刻で見分けられ、zip の
+  件数つきで注意を出す。設定に `[download]` を足した。ジョブ種別 `download` のためのマイグレーションがある（D-118）
+- 「最近のダウンロード」の行は組の名前（「アルバム — アーティスト」「先頭 ほか N アルバム」）と作った時刻で見分けられ、zip の
   名前にも組の名前が付く。終わった行は [削除] で zip ごと消せ、サーバが最後まで送り出したものは「受け取り済み」と出る
-  「カバー画像を入れる」（既定オン）を選ぶと、変換した曲に長辺 768px に縮めたカバー画像を 1 枚埋める（WAV を除く）
+- ダウンロードで「カバー画像を入れる」（既定オン）を選ぶと、変換した曲に長辺 768px に縮めたカバー画像を 1 枚埋める（WAV を除く）
+
+### Changed
+
+- 同梱の yt-dlp を 2026.12.06 に上げた
+
+## [0.8.0] - 2026-12-05
 
 ### Changed
 
@@ -182,7 +190,9 @@
 - YouTube（ytmusic）統合: 再生リストの購読と同期、タイトル解析、Inbox への取り込み（P3、P4）
 - 認証（argon2id、CSRF 検査）、DB の自動バックアップ、GHCR へのイメージ配布（P0、P4-12）
 
-[Unreleased]: https://github.com/AkashiSN/spindle/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/AkashiSN/spindle/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/AkashiSN/spindle/compare/v0.8.0...v0.9.0
+[0.8.0]: https://github.com/AkashiSN/spindle/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/AkashiSN/spindle/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/AkashiSN/spindle/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/AkashiSN/spindle/compare/v0.6.0...v0.6.1
