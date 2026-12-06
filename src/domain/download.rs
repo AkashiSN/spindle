@@ -178,9 +178,25 @@ pub fn estimate_bytes(row: &SizeInput, target: Format, bitrate: Option<u32>) -> 
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
+/// zip の中のファイル名の上限（バイト）。一般的なファイルシステムの名前 1 つの上限
+pub const MAX_ENTRY_NAME_BYTES: usize = 255;
+
+/// `s` を UTF-8 の文字の境目で `max` バイト以内に切る
+fn truncate_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// zip の中のファイル名を作る。`rel_path` のファイル名部分を平らに並べ、拡張子を
 /// 形式のものに替える。`path_key` が衝突したら拡張子の前に ` (2)`、` (3)`… を付ける。
-/// 入力順を保つ。
+/// 拡張子と番号を足しても `MAX_ENTRY_NAME_BYTES` に収まるよう、名前の本体を切る（展開先で
+/// 作れない名前にしない）。入力順を保つ。
 pub fn entry_names(rel_paths: &[&str], target: Format) -> Vec<String> {
     let mut used: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(rel_paths.len());
@@ -192,11 +208,13 @@ pub fn entry_names(rel_paths: &[&str], target: Format) -> Vec<String> {
         };
         let mut n = 1u32;
         let name = loop {
-            let cand = if n == 1 {
-                format!("{stem}.{}", target.ext())
+            let suffix = if n == 1 {
+                format!(".{}", target.ext())
             } else {
-                format!("{stem} ({n}).{}", target.ext())
+                format!(" ({n}).{}", target.ext())
             };
+            let body = truncate_bytes(stem, MAX_ENTRY_NAME_BYTES.saturating_sub(suffix.len()));
+            let cand = format!("{body}{suffix}");
             if used.insert(path_key(&cand)) {
                 break cand;
             }
@@ -398,6 +416,24 @@ mod tests {
             n,
             vec!["01 - Intro.mp3", "01 - intro (2).mp3", "01 - Intro (3).mp3"]
         );
+    }
+
+    #[test]
+    fn entry_names_fit_255_bytes() {
+        // 日本語 85 文字（255 バイト）の名前を、短い拡張子から長い拡張子へ替える
+        let stem = "あ".repeat(85);
+        let a = format!("A/{stem}.m4a");
+        let b = format!("B/{stem}.opus");
+        let n = entry_names(&[&a, &b], Format::Flac);
+        for name in &n {
+            assert!(name.len() <= MAX_ENTRY_NAME_BYTES, "{} バイト", name.len());
+            assert!(std::str::from_utf8(name.as_bytes()).is_ok());
+        }
+        assert!(n[0].ends_with(".flac"));
+        assert!(n[1].ends_with(" (2).flac"), "{}", n[1]);
+        assert_ne!(path_key(&n[0]), path_key(&n[1]));
+        // 短い名前はそのまま
+        assert_eq!(entry_names(&["A/x.flac"], Format::Mp3), vec!["x.mp3"]);
     }
 
     #[test]

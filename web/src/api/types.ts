@@ -646,4 +646,8 @@ export type DownloadItem = {
   error: string | null
 }
 
-export type DownloadList = { items: DownloadItem[] }
+export type DownloadList = {
+  /** サーバの今（epoch 秒） */
+  now: number
+  items: DownloadItem[]
+}

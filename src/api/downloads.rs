@@ -36,7 +36,9 @@ use crate::domain::download::{
 };
 use crate::domain::selection::SelectionBody;
 use crate::domain::tags::Codec;
-use crate::jobs::handlers::download::{new_download_job, DownloadPayload, DownloadStore};
+use crate::jobs::handlers::download::{
+    new_download_job, DownloadPayload, DownloadStore, ZipVersion,
+};
 
 use super::error::{error_response, error_response_with_message, ApiError};
 use super::playlists::percent_encode;
@@ -299,6 +301,8 @@ pub struct ListItem {
 
 #[derive(Debug, Serialize)]
 pub struct ListResponse {
+    /// サーバの今（epoch 秒）。画面が完了時刻を自分の時計に直すのに使う
+    pub now: i64,
     pub items: Vec<ListItem>,
 }
 
@@ -368,7 +372,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Response, ApiError> {
     })
     .await
     .map_err(|e| ApiError::Internal(format!("一覧のタスクが異常終了: {e}")))?;
-    Ok(Json(ListResponse { items }).into_response())
+    Ok(Json(ListResponse { now, items }).into_response())
 }
 
 /// `DELETE /api/downloads/{job_id}`: 終わった（完了・失敗・取り消し）ダウンロードを消す。ジョブ行と
@@ -441,7 +445,7 @@ pub async fn file(
     // 置き場のパスはジョブ id だけから作る（利用者の文字列を混ぜない）
     let path = store.zip_path(job_id);
     let opened = tokio::task::spawn_blocking(
-        move || -> std::io::Result<Option<(std::fs::File, u64, u64)>> {
+        move || -> std::io::Result<Option<(std::fs::File, u64, ZipVersion)>> {
             use std::os::unix::fs::OpenOptionsExt as _;
             // シンボリックリンクはたどらない（一覧の zip_size と同じく通常ファイルだけを配る）
             let file = match std::fs::File::options()
@@ -455,27 +459,35 @@ pub async fn file(
                 Err(e) => return Err(e),
             };
             let md = file.metadata()?;
-            use std::os::unix::fs::MetadataExt as _;
-            Ok(md.is_file().then_some((file, md.len(), md.ino())))
+            Ok(md.is_file().then(|| (file, md.len(), ZipVersion::of(&md))))
         },
     )
     .await
     .map_err(|e| ApiError::Internal(format!("open タスクが異常終了: {e}")))?
     .map_err(|e| ApiError::Internal(format!("zip を開けない: {e}")))?;
-    let Some((file, size, inode)) = opened else {
+    let Some((file, size, version)) = opened else {
         return Ok(error_response(StatusCode::NOT_FOUND, "not_found"));
     };
 
-    let range = match parse_range(
-        headers.get(header::RANGE).and_then(|v| v.to_str().ok()),
-        size,
-    ) {
+    // ETag は zip の実体ごとに変わるように inode と ctime（ナノ秒）を入れる（jobs.id は再利用され、inode も
+    // 使い回されうるので、id・完了時刻・サイズ・inode だけでは別の zip と一致しうる）
+    let ZipVersion {
+        ino,
+        ctime,
+        ctime_nsec,
+    } = version;
+    let etag_str = format!("\"download-{job_id}-{size}-{ino}-{ctime}.{ctime_nsec:09}\"");
+    let etag = HeaderValue::from_str(&etag_str).map_err(|e| ApiError::Internal(e.to_string()))?;
+    // If-Range が今の ETag と一致しない（または日付）なら Range を無視して全体を返す。中断した取得を
+    // 別の zip の続きで再開させない（RFC 9110 §13.1.5。Last-Modified は出さないので日付は常に不一致）
+    let range_header = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|_| if_range_matches(headers.get(header::IF_RANGE), &etag_str));
+    let range = match parse_range(range_header, size) {
         Ok(r) => r,
         Err(Unsatisfiable) => return range_not_satisfiable(size),
     };
-    let finished = job.finished_at.unwrap_or(0);
-    let etag = HeaderValue::from_str(&format!("\"download-{job_id}-{finished}-{size}\""))
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
     let head = method == Method::HEAD;
     // 最後のバイトまで含む応答か（途中から再開した Range でもよい）
     let reaches_end = !head && size > 0 && range.is_none_or(|(_, end)| end + 1 == size);
@@ -493,7 +505,7 @@ pub async fn file(
                     tokio::spawn(async move {
                         let res = db
                             .write(move |_| {
-                                if let Err(e) = store.mark_received_if_same(job_id, inode) {
+                                if let Err(e) = store.mark_received_if_same(job_id, version) {
                                     tracing::warn!(job_id, error = %e, "受け取り済みの印を置けない");
                                 }
                                 Ok(())
@@ -526,6 +538,14 @@ pub async fn file(
     // nginx（Nginx Proxy Manager）に数 GB を一度ディスクへ溜めさせない
     h.insert("x-accel-buffering", HeaderValue::from_static("no"));
     Ok(res)
+}
+
+/// `If-Range` が無いか、強い ETag として `etag` と一致すれば true（Range を使ってよい）
+fn if_range_matches(if_range: Option<&HeaderValue>, etag: &str) -> bool {
+    match if_range {
+        None => true,
+        Some(v) => v.to_str().is_ok_and(|v| v.trim() == etag),
+    }
 }
 
 /// 本文の最後のバイトまでを送り出したら（エラーも切断も無く `expected` バイトを渡したら）一度だけ

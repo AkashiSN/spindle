@@ -66,7 +66,7 @@ mod job {
     use std::io::Read as _;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, SystemTime};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use rusqlite::Connection;
     use tokio_util::sync::CancellationToken;
@@ -77,7 +77,8 @@ mod job {
     use spindle::fsroot::RootDir;
     use spindle::import::scanner::{ScanKind, Scanner};
     use spindle::jobs::handlers::download::{
-        entry_options, new_download_job, DownloadHandler, DownloadPayload, DownloadStore, TestHook,
+        dos_datetime, entry_options, new_download_job, DownloadHandler, DownloadPayload,
+        DownloadStore, TestHook,
     };
     use spindle::jobs::{EnqueueResult, JobState, JobType, Jobs, NewJob, Registry};
     use spindle::media::export::ExportEncoder;
@@ -536,20 +537,110 @@ mod job {
 
     #[test]
     fn zip_entries_use_large_file() {
-        let expected = zip::write::SimpleFileOptions::default()
+        // 拡張タイムスタンプを持たない日時（u32 に収まらない負の値）で比べる
+        let expected = zip::write::FullFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored)
             .large_file(true);
-        assert_eq!(entry_options(), expected);
+        assert_eq!(entry_options(-1), expected);
         assert_ne!(
-            entry_options(),
-            expected.large_file(false),
+            entry_options(-1),
+            expected.clone().large_file(false),
             "large_file を比較できている"
         );
         assert_ne!(
-            entry_options(),
+            entry_options(-1),
             expected.compression_method(zip::CompressionMethod::Deflated),
             "圧縮方式を比較できている"
         );
+    }
+
+    #[test]
+    fn dos_datetime_applies_offset() {
+        // 1700000000 = 2023-11-14 22:13:20 UTC
+        let dt = dos_datetime(1_700_000_000, 9 * 3600).unwrap();
+        assert_eq!(
+            (
+                dt.year(),
+                dt.month(),
+                dt.day(),
+                dt.hour(),
+                dt.minute(),
+                dt.second()
+            ),
+            (2023, 11, 15, 7, 13, 20)
+        );
+        let dt = dos_datetime(1_700_000_000, 0).unwrap();
+        assert_eq!((dt.day(), dt.hour()), (14, 22));
+        // 1980 年より前は表せない
+        assert!(dos_datetime(0, 0).is_none());
+    }
+
+    /// zip のエントリの更新日時（拡張タイムスタンプの UNIX 秒と DOS 時刻）
+    fn entry_times(env: &Env, job: i64) -> Vec<(Option<u32>, Option<zip::DateTime>)> {
+        let f = std::fs::File::open(env.store.zip_path(job)).unwrap();
+        let mut z = zip::ZipArchive::new(f).unwrap();
+        (0..z.len())
+            .map(|i| {
+                let e = z.by_index(i).unwrap();
+                let ut = e.extra_data_fields().find_map(|x| match x {
+                    zip::extra_fields::ExtraField::ExtendedTimestamp(t) => t.mod_time(),
+                    _ => None,
+                });
+                (ut, e.last_modified())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn zip_entries_carry_source_mtime() {
+        require_ffmpeg!();
+        let env = Env::new();
+        let a = env.add("A/01 one.flac", 1);
+        let b = env.add("B/02 two.opus", 2);
+        let ta: u32 = 1_700_000_000;
+        let tb: u32 = 1_600_000_000;
+        set_mtime(&a, UNIX_EPOCH + Duration::from_secs(ta.into()));
+        set_mtime(&b, UNIX_EPOCH + Duration::from_secs(tb.into()));
+        env.scan().await;
+        env.start();
+        let ids = vec![env.track_id("A/01 one.flac"), env.track_id("B/02 two.opus")];
+        // FLAC: 1 曲目はそのまま、2 曲目は変換。どちらも原本の日時
+        let job = env.download(ids, Format::Flac, None).await;
+        assert_eq!(env.wait_job(job).await, JobState::Done);
+        let times = entry_times(&env, job);
+        assert_eq!(times.len(), 2);
+        for ((ut, dos), t) in times.into_iter().zip([ta, tb]) {
+            assert_eq!(ut, Some(t));
+            let dos = dos.unwrap();
+            assert_ne!(dos.year(), 1980, "既定の日時のまま");
+            // DOS 時刻はローカル時刻。時差は ±14 時間以内
+            let utc = i64::from(t);
+            let near = (-14..=14).any(|h| {
+                dos_datetime(utc, h * 3600).is_some_and(|d| {
+                    (d.year(), d.month(), d.day(), d.hour(), d.minute())
+                        == (dos.year(), dos.month(), dos.day(), dos.hour(), dos.minute())
+                })
+            });
+            assert!(near, "{dos:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn start_removes_stale_files_of_reused_id() {
+        require_ffmpeg!();
+        let env = Env::new();
+        env.add("A/01 one.flac", 1);
+        env.scan().await;
+        let ids = vec![env.track_id("A/01 one.flac")];
+        // ワーカーを動かす前に投入し、前に同じ id だったジョブの残りを置く
+        let job = env.download(ids, Format::Flac, None).await;
+        std::fs::create_dir_all(env.downloads()).unwrap();
+        std::fs::write(env.store.zip_path(job), b"old").unwrap();
+        env.store.mark_received(job).unwrap();
+        env.start();
+        assert_eq!(env.wait_job(job).await, JobState::Done);
+        assert!(!env.store.is_received(job), "古い印を引き継がない");
+        assert_eq!(env.entries(job).len(), 1);
     }
 
     #[tokio::test]

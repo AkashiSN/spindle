@@ -156,6 +156,31 @@ impl App {
     }
 }
 
+impl App {
+    /// 任意のヘッダを付けた GET
+    async fn get_with(
+        &self,
+        c: &str,
+        uri: &str,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut b = req(Method::GET, uri).header(header::COOKIE, c);
+        for (k, v) in extra {
+            b = b.header(*k, *v);
+        }
+        let res = self
+            .router
+            .clone()
+            .oneshot(b.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, bytes.to_vec())
+    }
+}
+
 fn req(method: Method, uri: &str) -> axum::http::request::Builder {
     let peer: SocketAddr = LAN.parse().unwrap();
     let mut b = Request::builder().method(method).uri(uri);
@@ -831,4 +856,49 @@ async fn delete_rejects_live_and_other_types() {
     assert_eq!(n, 1, "別種別のジョブは消さない");
     let (st, _) = app.delete(&c, "/api/downloads/99999").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+/// If-Range が今の ETag と一致するときだけ Range を使う。zip が別の実体に替わったら（id の再利用など）
+/// 古い ETag での再開は全体を返す
+#[tokio::test]
+async fn file_honors_if_range() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let id = app.add_job("done", Some(now_epoch() - 60), None);
+    let path = app.store.zip_path(id);
+    std::fs::write(&path, b"0123456789").unwrap();
+    let uri = format!("/api/downloads/{id}/file");
+    let (st, h, _) = app.get(&c, &uri, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let etag = h[header::ETAG].to_str().unwrap().to_owned();
+
+    let (st, _, body) = app
+        .get_with(&c, &uri, &[("range", "bytes=5-"), ("if-range", &etag)])
+        .await;
+    assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body, b"56789");
+
+    for other in ["\"download-other\"", "Sun, 06 Dec 2026 00:00:00 GMT"] {
+        let (st, _, body) = app
+            .get_with(&c, &uri, &[("range", "bytes=5-"), ("if-range", other)])
+            .await;
+        assert_eq!(st, StatusCode::OK, "{other}");
+        assert_eq!(body, b"0123456789");
+    }
+    let weak = format!("W/{etag}");
+    let (st, _, _) = app
+        .get_with(&c, &uri, &[("range", "bytes=5-"), ("if-range", &weak)])
+        .await;
+    assert_eq!(st, StatusCode::OK, "弱い ETag は一致とみなさない");
+
+    // 同じ大きさの別の zip に替わる（inode が変わる）と ETag も変わり、古い ETag の再開は全体を返す
+    let tmp = path.with_extension("new");
+    std::fs::write(&tmp, b"abcdefghij").unwrap();
+    std::fs::rename(&tmp, &path).unwrap();
+    let (st, h, body) = app
+        .get_with(&c, &uri, &[("range", "bytes=5-"), ("if-range", &etag)])
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, b"abcdefghij");
+    assert_ne!(h[header::ETAG].to_str().unwrap(), etag);
 }

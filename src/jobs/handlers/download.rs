@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use zip::write::SimpleFileOptions;
+use zip::write::FullFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::db::downloads::{self as dbdl, DownloadRow};
@@ -96,11 +96,81 @@ fn random_hex(n: usize) -> String {
     raw.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// zip のエントリの指定。音声は圧縮が効かないので Stored、4 GiB 超に備えて zip64
-pub fn entry_options() -> SimpleFileOptions {
-    SimpleFileOptions::default()
+/// zip のエントリの指定。音声は圧縮が効かないので Stored、4 GiB 超に備えて zip64。
+///
+/// 更新日時は原本の mtime（`mtime_secs`、UNIX 秒。変換したものも原本の日時）。zip の本来の日時（DOS
+/// 時刻）は時差を持たないので、このプロセスのローカル時刻（`TZ`）で書き、UTC の拡張タイムスタンプ
+/// （0x5455）も添える（多くの展開ツールはこちらを優先する）。DOS 時刻で表せない日時（1980 年より前など）は
+/// DOS 時刻だけ既定（1980-01-01）のままにする
+pub fn entry_options(mtime_secs: i64) -> FullFileOptions<'static, 'static> {
+    let mut opts = FullFileOptions::default()
         .compression_method(CompressionMethod::Stored)
-        .large_file(true)
+        .large_file(true);
+    if let Some(dt) = local_offset(mtime_secs).and_then(|off| dos_datetime(mtime_secs, off)) {
+        opts = opts.last_modified_time(dt);
+    }
+    if let Ok(t) = u32::try_from(mtime_secs) {
+        // flags = 1（更新日時だけ）+ u32 LE
+        let mut data = vec![0x01];
+        data.extend_from_slice(&t.to_le_bytes());
+        if let Err(e) = opts.add_extra_field(EXTENDED_TIMESTAMP, data, false) {
+            tracing::warn!(error = %e, "zip に拡張タイムスタンプを書けない");
+        }
+    }
+    opts
+}
+
+/// zip の拡張タイムスタンプ（Info-ZIP の "UT"）の見出し id
+const EXTENDED_TIMESTAMP: u16 = 0x5455;
+
+/// UNIX 秒 `secs` を、UTC からの時差 `offset_secs` の地方時の DOS 時刻にする。表せなければ None
+pub fn dos_datetime(secs: i64, offset_secs: i64) -> Option<zip::DateTime> {
+    let local = secs.checked_add(offset_secs)?;
+    let (y, m, d) = super::backup::civil_from_days(local.div_euclid(86_400));
+    let sod = local.rem_euclid(86_400);
+    let small = |v: i64| u8::try_from(v).ok();
+    zip::DateTime::from_date_and_time(
+        u16::try_from(y).ok()?,
+        small(m)?,
+        small(d)?,
+        small(sod / 3600)?,
+        small(sod % 3600 / 60)?,
+        small(sod % 60)?,
+    )
+    .ok()
+}
+
+/// その時点のこのプロセスのローカル時刻の UTC からの時差（秒）。`TZ` が無ければ /etc/localtime
+fn local_offset(secs: i64) -> Option<i64> {
+    let t = libc::time_t::try_from(secs).ok()?;
+    // SAFETY: tm は C の構造体でゼロ初期化が有効な値。localtime_r は渡した t と tm だけを読み書きし、
+    // 失敗すると NULL を返す（そのときは tm を使わない）
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::localtime_r(&t, &mut tm) };
+    if r.is_null() {
+        return None;
+    }
+    Some(tm.tm_gmtoff)
+}
+
+/// zip の実体の見分け（inode と ctime）。`jobs.id` は再利用され、消した zip の inode もファイルシステムが
+/// 使い回しうるので、inode だけでは別の zip と一致しうる。zip は rename で置くので作り直せば ctime（ナノ秒）が変わる
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZipVersion {
+    pub ino: u64,
+    pub ctime: i64,
+    pub ctime_nsec: i64,
+}
+
+impl ZipVersion {
+    pub fn of(md: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            ino: md.ino(),
+            ctime: md.ctime(),
+            ctime_nsec: md.ctime_nsec(),
+        }
+    }
 }
 
 /// zip の置き場（`[download].dir`）。完成 `<job_id>.zip`、作成中 `<job_id>.zip.part`、
@@ -144,12 +214,11 @@ impl DownloadStore {
             .map(drop)
     }
 
-    /// `<job_id>.zip` が inode `inode` の通常ファイルのままなら受け取り済みの印を置く。送っている間に
+    /// `<job_id>.zip` が `version` の通常ファイルのままなら受け取り済みの印を置く。送っている間に
     /// zip が消された・別のものに変わったときは置かない（Ok）
-    pub fn mark_received_if_same(&self, job_id: i64, inode: u64) -> io::Result<()> {
-        use std::os::unix::fs::MetadataExt as _;
+    pub fn mark_received_if_same(&self, job_id: i64, version: ZipVersion) -> io::Result<()> {
         match std::fs::symlink_metadata(self.zip_path(job_id)) {
-            Ok(m) if m.is_file() && m.ino() == inode => self.mark_received(job_id),
+            Ok(m) if m.is_file() && ZipVersion::of(&m) == version => self.mark_received(job_id),
             Ok(_) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
@@ -490,10 +559,18 @@ impl DownloadHandler {
         let zip_path = self.store.zip_path(job_id);
         let size = tokio::task::spawn_blocking(move || -> Result<u64, JobError> {
             let file = zip.finish().map_err(zip_failed)?;
+            // 完了を記録した後に電源が落ちても欠けた zip が残らないよう、中身と rename を永続化してから終える
+            file.sync_all()?;
             let size = file.metadata()?.len();
             drop(file);
             std::fs::rename(part.path(), &zip_path)?;
             let _ = part.keep();
+            // ディレクトリの fsync は読めない置き場（書き込みだけ許す権限）では開けないので、失敗しても警告に留める
+            if let Some(dir) = zip_path.parent() {
+                if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+                    tracing::warn!(dir = %dir.display(), error = %e, "ダウンロードの置き場を fsync できない");
+                }
+            }
             Ok(size)
         })
         .await
@@ -503,14 +580,17 @@ impl DownloadHandler {
         )))
     }
 
-    /// 置き場を用意し、このジョブの古い `.part` と期限切れの zip を消す
+    /// 置き場を用意し、このジョブの id の古いファイル（zip・`.part`・受け取り済みの印）と期限切れの zip を消す
     async fn prepare_dir(&self, job_id: i64) -> Result<(), JobError> {
         let live: HashSet<i64> = self.db.read(dbdl::live_job_ids).await?;
         let store = Arc::clone(&self.store);
         let finished_before = now_epoch() - self.retention_secs;
         tokio::task::spawn_blocking(move || -> Result<(), JobError> {
             std::fs::create_dir_all(store.dir())?;
-            remove_if_exists(&store.part_path(job_id))?;
+            // この id の古いファイルを全部消す。jobs.id は再利用されるので、前に同じ id だった
+            // ジョブの zip・受け取り済みの印が（GC が消し損ねて）残っていると、新しいジョブが
+            // 「受け取り済み」を引き継ぐ。このジョブが動いている間は同じ id の別のジョブは無い
+            store.remove_job_files(job_id)?;
             // 期限切れの掃除はついで。失敗してもこのジョブは続ける（GC でも消す）
             match store.remove_expired(finished_before, &live) {
                 Ok((0, _)) => {}
@@ -606,10 +686,13 @@ impl DownloadHandler {
         };
         let row = item.row.clone();
         let name = item.name.clone();
+        // 原本の mtime（開いた FD と行が一致することは still_matches で確かめる）
+        let mtime_secs = row.mtime_ns.div_euclid(1_000_000_000);
         match action_for(codec, format) {
             Action::Copy => tokio::task::spawn_blocking(move || -> Result<Step, JobError> {
                 let (mut zip, mut src) = (zip, file);
-                zip.start_file(name, entry_options()).map_err(zip_failed)?;
+                zip.start_file(name, entry_options(mtime_secs))
+                    .map_err(zip_failed)?;
                 io::copy(&mut src, &mut zip)?;
                 // 読んでいる間に書き換わっていたら入れたものを取り消して飛ばす
                 if !still_matches(&row, &src)? {
@@ -664,7 +747,8 @@ impl DownloadHandler {
                 tokio::task::spawn_blocking(move || -> Result<Step, JobError> {
                     let mut zip = zip;
                     let mut out = File::open(tmp.path())?;
-                    zip.start_file(name, entry_options()).map_err(zip_failed)?;
+                    zip.start_file(name, entry_options(mtime_secs))
+                        .map_err(zip_failed)?;
                     io::copy(&mut out, &mut zip)?;
                     drop(tmp);
                     Ok((zip, None))
@@ -850,22 +934,33 @@ mod tests {
 
     #[test]
     fn mark_received_if_same_checks_inode() {
-        use std::os::unix::fs::MetadataExt as _;
         let dir = tempfile::tempdir().unwrap();
         let store = DownloadStore::new(dir.path().to_path_buf());
+        let version =
+            |s: &DownloadStore| ZipVersion::of(&std::fs::metadata(s.zip_path(1)).unwrap());
         std::fs::write(store.zip_path(1), b"a").unwrap();
-        let ino = std::fs::metadata(store.zip_path(1)).unwrap().ino();
+        let old = version(&store);
         // 消えた・作り直された zip には置かない
         std::fs::remove_file(store.zip_path(1)).unwrap();
-        store.mark_received_if_same(1, ino).unwrap();
+        store.mark_received_if_same(1, old).unwrap();
         assert!(!store.is_received(1));
         std::fs::write(store.zip_path(1), b"b").unwrap();
-        let other = std::fs::metadata(store.zip_path(1)).unwrap().ino();
-        store
-            .mark_received_if_same(1, other.wrapping_add(1))
-            .unwrap();
-        assert!(!store.is_received(1));
-        store.mark_received_if_same(1, other).unwrap();
+        let cur = version(&store);
+        for other in [
+            ZipVersion {
+                ino: cur.ino.wrapping_add(1),
+                ..cur
+            },
+            // inode が使い回されても ctime が違えば別の zip
+            ZipVersion {
+                ctime_nsec: cur.ctime_nsec ^ 1,
+                ..cur
+            },
+        ] {
+            store.mark_received_if_same(1, other).unwrap();
+            assert!(!store.is_received(1));
+        }
+        store.mark_received_if_same(1, cur).unwrap();
         assert!(store.is_received(1));
     }
 

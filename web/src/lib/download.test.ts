@@ -14,6 +14,8 @@ import {
   previewWarning,
   settleAutoDownload,
   staleApplies,
+  hiddenSince,
+  finishedAtMono,
 } from './download'
 
 describe('BITRATES', () => {
@@ -21,6 +23,27 @@ describe('BITRATES', () => {
     expect(BITRATES.aac).toEqual({ def: 256, options: [128, 192, 256, 320] })
     expect(BITRATES.opus).toEqual({ def: 160, options: [96, 128, 160, 192, 256] })
     expect(BITRATES.mp3).toEqual({ def: 320, options: [128, 192, 256, 320] })
+  })
+})
+
+describe('hiddenSince / finishedAtMono', () => {
+  it('完了の少し前から今までに見えていない区間があれば見ていなかったとみなす', () => {
+    const spans = [{ from: 100_000, to: 200_000 }]
+    expect(hiddenSince(spans, 150_000, 2000)).toBe(true)
+    expect(hiddenSince(spans, 201_000, 2000)).toBe(true) // 誤差の許し
+    expect(hiddenSince(spans, 210_000, 2000)).toBe(false) // 戻った後に終わった
+    expect(hiddenSince(spans, 90_000, 2000)).toBe(true) // 終わった後に見えなくなった
+    expect(hiddenSince([{ from: 100_000, to: null }], 1e12, 2000)).toBe(true) // 今も見えていない
+    expect(hiddenSince([], 150_000, 2000)).toBe(false)
+  })
+  it('サーバの完了時刻を、一覧を受けた時点からの経過で単調時計に直す（壁時計のずれに左右されない）', () => {
+    // サーバの今 1100 に一覧を受けたのが performance.now() = 500_000。完了は 1000（100 秒前）
+    expect(finishedAtMono(1000, 1100, 500_000)).toBe(400_000)
+  })
+  it('投入の応答が遅れても、見ていない間の完了を見ていなかったとみなす', () => {
+    // 見えていなかった区間 [395 秒, 405 秒]。完了はサーバ時刻 1000、戻ってから一覧を受けたのが 410 秒・サーバ時刻 1010
+    const spans = [{ from: 395_000, to: 405_000 }]
+    expect(hiddenSince(spans, finishedAtMono(1000, 1010, 410_000), 2000)).toBe(true)
   })
 })
 

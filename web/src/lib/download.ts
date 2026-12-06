@@ -40,13 +40,38 @@ export function defaultBitrate(f: DownloadFormat): number | null {
  */
 export function settleAutoDownload(
   e: { id: number; state: string },
-  startedHere: ReadonlySet<number>,
+  startedHere: { has(id: number): boolean },
   visible: boolean,
   settled: Set<number>,
 ): boolean {
   if (e.state !== 'done' || !startedHere.has(e.id) || settled.has(e.id)) return false
   settled.add(e.id)
   return visible
+}
+
+/** タブが見えていなかった区間（`performance.now()` のミリ秒。壁時計の補正に左右されない。`to` が null なら今も見えていない） */
+export type HiddenSpan = { from: number; to: number | null }
+
+/** 完了の判定の誤差の許し（ミリ秒）。サーバの時刻は秒単位。これに一覧の取得の往復時間を足す */
+export const HIDDEN_SLACK_MS = 2000
+
+/**
+ * 時刻 `t`（`performance.now()` のミリ秒）の `slackMs` 前から今までに、タブが見えていなかったことがあるか。
+ * 終わった後に一度でも見えていなかったなら、終わったのを見ていたとは言えない（見ていたなら SSE の done で
+ * その場で決まっている）。端末のスリープで `performance.now()` が止まる環境では `t` が実際より前にずれるが、
+ * 判定は落とさない側に倒れる
+ */
+export function hiddenSince(spans: readonly HiddenSpan[], t: number, slackMs: number): boolean {
+  return spans.some((s) => (s.to ?? Infinity) >= t - slackMs)
+}
+
+/**
+ * サーバの完了時刻（epoch 秒）を `performance.now()` のミリ秒に直す。一覧の応答を受けた時点
+ * （`receivedAt`、`performance.now()`）をサーバの今（`serverNow`）とみなし、そこから完了までの経過を引く。
+ * 時計のずれや壁時計の補正は入らず、誤差は一覧の取得の往復時間と秒の丸めだけ
+ */
+export function finishedAtMono(finishedAt: number, serverNow: number, receivedAt: number): number {
+  return receivedAt - (serverNow - finishedAt) * 1000
 }
 
 export function previewWarning(p: { lossy_to_lossy: number }): string | null {
