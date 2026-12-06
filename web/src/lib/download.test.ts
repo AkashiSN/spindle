@@ -219,13 +219,12 @@ describe('staleApplies', () => {
 
 describe('receivedPending', () => {
   const it0 = { available: true, received: false }
-  it('取得を始めて受け取り済みでなく、期限内なら待つ', () => {
-    expect(receivedPending(it0, 1000, 5000, 10_000)).toBe(true)
+  it('見張っている行で受け取り済みでなければ待つ', () => {
+    expect(receivedPending(it0, true)).toBe(true)
   })
-  it('始めていない・受け取り済み・取れない・期限を過ぎたら待たない', () => {
-    expect(receivedPending(it0, undefined, 5000, 10_000)).toBe(false)
-    expect(receivedPending({ available: true, received: true }, 1000, 5000, 10_000)).toBe(false)
-    expect(receivedPending({ available: false, received: false }, 1000, 5000, 10_000)).toBe(false)
-    expect(receivedPending(it0, 1000, 11_000, 10_000)).toBe(false)
+  it('見張っていない・受け取り済み・取れないなら待たない', () => {
+    expect(receivedPending(it0, false)).toBe(false)
+    expect(receivedPending({ available: true, received: true }, true)).toBe(false)
+    expect(receivedPending({ available: false, received: false }, true)).toBe(false)
   })
 })

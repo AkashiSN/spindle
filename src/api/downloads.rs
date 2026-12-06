@@ -480,15 +480,25 @@ pub async fn file(
     // 最後のバイトまで含む応答か（途中から再開した Range でもよい）
     let reaches_end = !head && size > 0 && range.is_none_or(|(_, end)| end + 1 == size);
     let res = ranged_body(file, size, range, etag, "application/zip", head)?;
+    let db = Arc::clone(&state.db);
     let mut res = if reaches_end {
         res.map(|body| {
             Body::from_stream(NotifyOnEnd::new(
                 body.into_data_stream(),
                 Box::new(move || {
-                    // 小さなファイルを 1 つ作るだけ。失敗しても配信には響かせない
-                    tokio::task::spawn_blocking(move || {
-                        // 送っている間に消された（同じ id の別の zip に変わった）なら置かない
-                        if let Err(e) = store.mark_received_if_same(job_id, inode) {
+                    // 確かめて置くまでを書き込みのコネクションを握ったまま行う。削除（同じく握ったまま行と
+                    // ファイルを消す）と同じ id の新しいジョブの投入の間に割り込まないので、送っている間に
+                    // 消された zip の印を同じ id の別のジョブに付けない。失敗しても配信には響かせない
+                    tokio::spawn(async move {
+                        let res = db
+                            .write(move |_| {
+                                if let Err(e) = store.mark_received_if_same(job_id, inode) {
+                                    tracing::warn!(job_id, error = %e, "受け取り済みの印を置けない");
+                                }
+                                Ok(())
+                            })
+                            .await;
+                        if let Err(e) = res {
                             tracing::warn!(job_id, error = %e, "受け取り済みの印を置けない");
                         }
                     });

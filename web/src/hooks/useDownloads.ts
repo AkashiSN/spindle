@@ -96,8 +96,9 @@ export function useDownloads(selection: Selection): Downloads {
   // 自動ダウンロードを決め済み（落とした・見えていなかったので落とさない・手で落とした）の id
   const settled = useRef(new Set<number>())
   const known = useRef(new Set<number>())
-  // このタブで取得を始めた id と時刻（ms）。「受け取り済み」に変わるまで一覧を引き直す
-  const fetched = useRef(new Map<number, number>())
+  // このタブで取得を始めてから RECEIVED_POLL_MAX_MS 経っていない id。「受け取り済み」に変わるまで一覧を引き直す
+  const [watching, setWatching] = useState<ReadonlySet<number>>(() => new Set())
+  const watchTimers = useRef(new Map<number, number>())
   const listSeq = useRef(0)
 
   const sel = useMemo(() => toSelectionBody(selection), [selection])
@@ -149,7 +150,21 @@ export function useDownloads(selection: Selection): Downloads {
 
   const fetchFile = useCallback((jobId: number) => {
     settled.current.add(jobId)
-    fetched.current.set(jobId, Date.now())
+    setWatching((w) => new Set(w).add(jobId))
+    // 期限は独立したタイマーで外す（一覧の取得が失敗し続けてもポーリングが止まる）
+    const old = watchTimers.current.get(jobId)
+    if (old != null) window.clearTimeout(old)
+    watchTimers.current.set(
+      jobId,
+      window.setTimeout(() => {
+        watchTimers.current.delete(jobId)
+        setWatching((w) => {
+          const next = new Set(w)
+          next.delete(jobId)
+          return next
+        })
+      }, RECEIVED_POLL_MAX_MS),
+    )
     const a = document.createElement('a')
     a.href = fileUrl(jobId)
     a.download = ''
@@ -186,15 +201,20 @@ export function useDownloads(selection: Selection): Downloads {
 
   // 受け取り済みの印はサーバが送り終えたときに置くだけでイベントが無いので、このタブで取得を始めたものが
   // 「受け取り済み」になるまで、見ている間だけ間を置いて一覧を引き直す（取得から RECEIVED_POLL_MAX_MS まで）
-  const waitingReceived =
-    shown &&
-    items != null &&
-    items.some((i) => receivedPending(i, fetched.current.get(i.job_id), Date.now(), RECEIVED_POLL_MAX_MS))
+  const waitingReceived = shown && items != null && items.some((i) => receivedPending(i, watching.has(i.job_id)))
   useEffect(() => {
     if (!waitingReceived) return
     const timer = window.setInterval(refresh, RECEIVED_POLL_MS)
     return () => window.clearInterval(timer)
   }, [waitingReceived, refresh])
+
+  useEffect(() => {
+    const timers = watchTimers.current
+    return () => {
+      for (const t of timers.values()) window.clearTimeout(t)
+      timers.clear()
+    }
+  }, [])
 
   const onJob = useCallback(
     (e: JobEvent) => {
@@ -270,7 +290,11 @@ export function useDownloads(selection: Selection): Downloads {
         await apiFetch<void>(`/api/downloads/${jobId}`, { method: 'DELETE' })
         // 消した行はすぐ外す（一覧の引き直しを待たない）。id は再利用されうるので覚えていたことも忘れる
         for (const s of [startedHere.current, settled.current, known.current]) s.delete(jobId)
-        fetched.current.delete(jobId)
+        setWatching((w) => {
+          const next = new Set(w)
+          next.delete(jobId)
+          return next
+        })
         setItems((list) => (list == null ? list : list.filter((i) => i.job_id !== jobId)))
       } catch (e) {
         setError(
