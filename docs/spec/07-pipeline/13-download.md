@@ -9,7 +9,7 @@ PC のブラウザで、ライブラリ画面で選んだ曲を**動画編集の
 ③ 確かめる   形式・ビットレート → POST /api/downloads/preview（集合を固めて内訳・注意・見込みサイズ）
 ④ 実行       POST /api/downloads → download ジョブが [download].dir に <job_id>.zip を作る
 受け取り     タブが見えていれば自動で GET /api/downloads/:job_id/file。見えていなければ「最近のダウンロード」の [ダウンロード]
-片付け       retention_hours を過ぎた zip を GC と次の download ジョブが消す
+片付け       retention_hours を過ぎた zip を GC と次の download ジョブが消す。利用者は [削除]（DELETE /api/downloads/:job_id）でも消せる
 ```
 
 モジュールは `src/domain/download.rs`（形式・扱いの判定・見込みサイズ・zip の中の名前。純粋）、`src/media/export.rs`（ffmpeg の
@@ -103,8 +103,19 @@ Library・Derived・DB のトラック行には一切触れない。作るのは
 - 並列 1、CPU 系の共通予算を取る（変換が CPU を使う。[§8](../08-jobs.md)）。`max_attempts` 1（失敗の多くはディスクや原本の問題で、
   再試行しても変わらない。利用者がもう一度押せばよい）。dedup キーは `download:<32hex の乱数>`（同じ選択を 2 回押せば 2 つできる。
   意図した重複を止めない）
-- payload `{ track_ids: [...], format, bitrate? }`（`bitrate` は AAC / Opus / MP3 のときだけ。指定が無ければ既定値で埋めてある）。
-  ジョブ画面の対象は `MP3 320k · 40 曲` の形
+- payload `{ track_ids: [...], format, bitrate?, label? }`（`bitrate` は AAC / Opus / MP3 のときだけ。指定が無ければ既定値で
+  埋めてある。`label` は下の「組の名前」）。ジョブ画面の対象は `<組の名前> · MP3 320k · 40 曲` の形（`label` の無いジョブは
+  `MP3 320k · 40 曲`）
+
+### 組の名前
+
+「最近のダウンロード」で組を見分けるため、投入のときに見つかる曲（選択の順）から名前を決めて payload の `label` に持つ
+（`domain::download::download_label`）。決めた後にタグを直しても名前は変わらない（投入したときの選択の名前）。
+
+- アルバム（`album_id`）が 1 つだけ: `アルバム — アルバムアーティスト`（アーティストが空ならアルバムだけ、アルバム名が空なら
+  `名前のないアルバム`）
+- それ以外: 先頭の曲のアルバム名（アルバムに属さなければ曲名。曲名が空ならファイル名から拡張子を除いたもの）に、残りを
+  `ほか N アルバム` / `ほか N 曲` / `ほか N アルバムと M 曲` で添える。アルバムに属さない曲は 1 曲ずつ数える
 - `jobs.type` の CHECK に `download` を足すマイグレーション `0007_download_job.sql`（`jobs` を作り直す。`0006_upload_job.sql` と同じ形）
 
 処理:
@@ -149,7 +160,7 @@ zip と中間ファイルはコンテナの `/tmp` の下（`[download].dir`。�
 スナップショットに残るのを避ける）。空きは `ssd` プールを他のアプリと分け合う。再デプロイでコンテナが作り直されると消えるが、
 一時ファイルなので困らない（消えたものは一覧で「期限切れ」になる）。置き場は起動時に作り、作れなければ起動しない。
 
-起動時の掃除と GC は置き場のファイル（`*.part`・`spindle-download-*`・`<数字>.zip`）を物理削除するので、置き場の設定を誤って
+起動時の掃除と GC は置き場のファイル（`*.part`・`spindle-download-*`・`<数字>.zip`・`<数字>.received`）を物理削除するので、置き場の設定を誤って
 ユーザのファイルを消さないよう、何も消す前に置き場を検査し、外れたら起動しない（[§13](../13-config.md)）:
 
 - 絶対パスであること
@@ -159,7 +170,7 @@ zip と中間ファイルはコンテナの `/tmp` の下（`[download].dir`。�
 
 **検査が見抜けない形が 1 つある**: ルートの中のサブディレクトリ（例: `/library/downloads`）を置き場へ bind mount すると、パスも
 祖先の (dev, inode) も別になり、検査を通る。このとき掃除と GC はそのサブディレクトリ直下（下の階層には降りない）の `*.part`・
-`spindle-download-*`・`<数字>.zip` を消し得る。Library などに置くのは音声ファイルなので名前は普通一致しないが、置き場へ
+`spindle-download-*`・`<数字>.zip`・`<数字>.received` を消し得る。Library などに置くのは音声ファイルなので名前は普通一致しないが、置き場へ
 ルートの一部を bind mount しない（管理者の約束。[運用手順](../../admin-guide/operations.md)）。同じファイルシステムなら拒否する
 （`st_dev` の一致）案は、全部を 1 つのディスクに置く環境で起動できなくなるので採らない（ユーザ判断。[D-118](../../decisions/D-118.md)）
 管理者は置き場がスナップショットの対象外であることを確かめる（[運用手順](../../admin-guide/operations.md)）。
@@ -167,9 +178,12 @@ zip と中間ファイルはコンテナの `/tmp` の下（`[download].dir`。�
 ## 受け取り
 
 - `GET /api/downloads` は待ち・実行中と、`retention_hours` 以内に終わった download ジョブを新しい順に返す。`available` は
-  「完了・期限内・zip がある」
-- `GET /api/downloads/:job_id/file` は zip を `Content-Disposition: attachment; filename*=UTF-8''spindle-<形式>-<job_id>.zip`
-  （形式は `flac` / `aac` / `opus` / `mp3` / `wav`。日時の整形のためにクレートを足さない）で返す。Range・HEAD に対応（大きい zip の
+  「完了・期限内・zip がある」、`label` は組の名前、`received` は下の受け取り済みの印があるか（`available` のときだけ true）
+- `GET /api/downloads/:job_id/file` は zip を
+  `Content-Disposition: attachment; filename*=UTF-8''<組の名前> (<形式> <ビットレート>k).zip`
+  （例 `アルバム — アーティスト (MP3 320k).zip`。FLAC / WAV はビットレートなし。`domain::download::zip_file_name`）で返す。
+  組の名前の `/ \ : * ? " < > |` と制御文字は `_` にし、80 文字で切り、末尾の空白とドットは落とす。`label` の無いジョブと、
+  切った結果が空のときは `spindle-<形式>-<job_id>.zip`（形式は `flac` / `aac` / `opus` / `mp3` / `wav`）。Range・HEAD に対応（大きい zip の
   再開のため）。download 以外のジョブ・期限切れ・zip が無ければ 404、未完了は 409 `not_ready`。zip は `O_NOFOLLOW` で開き、
   通常ファイルのときだけ返す（`<id>.zip` が symlink なら 404。一覧の `available` も false）
 - 応答に `X-Accel-Buffering: no` を付ける（nginx が数 GB を一度ディスクに溜めない。既定の `proxy_max_temp_file_size` 1 GiB で
@@ -177,7 +191,29 @@ zip と中間ファイルはコンテナの `/tmp` の下（`[download].dir`。�
   当たらない。**外（Cloudflare Tunnel → Nginx Proxy Manager）からも落とせる**
 - 認証は他の `/api/*` と同じセッション Cookie。GET に CSRF 検査は無いので `<a href download>` で落とせる。trusted CIDR の素通しには
   入れない
-- 取り消し・片付けは既存のジョブの API（`/api/jobs/:id/cancel`、`DELETE /api/jobs/:id`）を使う
+- 取り消しは既存のジョブの API（`/api/jobs/:id/cancel`）を使う
+
+### 受け取り済み
+
+ブラウザが zip を最後まで保存できたかは、ページからもサーバからも分からない（`<a href download>` で始めた後はページから見えず、
+外からの経路は Cloudflare と NPM を通る）。サーバに分かるのは「最後のバイトまで送り出した」ところまでなので、それを**目安**として
+出す。
+
+- `/file` の応答が最後のバイトを含み（Range なし、または終わりがファイルの末尾の Range。途中から再開したものでもよい）、本文を
+  エラーも切断も無く最後まで読み出したら、置き場に空のファイル `<job_id>.received` を置く。HEAD・途中までの Range・途中で
+  切れた応答では置かない。置けなくても警告に留め、配信には響かせない
+- 一覧の行は「受け取り済み」と出る。zip は消さず、期限まで何度でも落とせる（受け取ったら自動で消す案は採らない。送り出せても
+  手元の保存が失敗していたら作り直しになる。D-118 追記）
+
+### 削除
+
+`DELETE /api/downloads/:job_id` は、終わった（完了・失敗・取り消し）ダウンロードのジョブ行を消し、置き場のこのジョブのファイル
+（`<id>.zip`・`<id>.zip.part`・`<id>.received`）を消す。204。
+
+- 行を先に消す（終端のときだけ消える `DELETE`。`DELETE /api/jobs/:id` と同じ）。待ち・実行中は 409 `not_terminal`（画面は先に
+  [取り消し]）、download 以外のジョブ・無いものは 404。行を消した後なら、走り出したジョブのファイルを消すことは無い
+- ファイルを消せなかったときも 204（行は消えている）。残ったファイルは期限切れの掃除が消す
+- ジョブ画面の履歴からも消える。確かめのダイアログは出さない（消えるのは作り直せる一時ファイル）
 
 ### 自動ダウンロード
 
@@ -201,6 +237,8 @@ zip と中間ファイルはコンテナの `/tmp` の下（`[download].dir`。�
   （dry-run）には出ない
 - GC だけだと期限から最大 1 日残るので、**新しい `download` ジョブを始めるときにも**同じ関数で期限切れを消す（失敗してもジョブは
   続ける）
+- どちらの掃除も、zip の無くなった受け取り済みの印 `<id>.received`（待ち・実行中のジョブのものを除く）を消す（数には入れない）。
+  起動時の掃除は印を消さない（zip と同じく期限まで残す）
 - 期限を過ぎたものは消えるまでの間も `/file` が 404 を返すので落とせない
 - ジョブ行は今までどおり GC が `[gc].jobs_done_days` で消す
 
