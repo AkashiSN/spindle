@@ -6,7 +6,7 @@
 // - 投入が 409 `preview_stale`（token の期限切れ）なら preview を捨てて「プレビューし直す」を出す。
 //   古いのはそのときの組（選択・形式・ビットレート）だけ。組が変われば新しい preview を自動で引く
 // - 自動ダウンロード（lib/download の settleAutoDownload）: このタブで始めたジョブ（メモリだけ）の done を
-//   初めて見たとき、タブが見えていて、しかも終わった時刻（サーバの完了時刻をこのタブの時計に直したもの）の
+//   初めて見たとき、タブが見えていて、しかも終わった時刻（サーバの完了時刻を単調時計に直したもの）の
 //   前後にタブが見えていなかったことが無ければ `<a href download>` をクリックする。見えていなければ落とさないと
 //   決めて覚える（直後の一覧の引き直しや、戻ってきてからの引き直しでも落とさない。[ダウンロード] を押す）。
 //   SSE を取りこぼしたときは一覧を引き直したときに同じ判定をする
@@ -20,10 +20,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, apiFetch, apiPost, parseErrorBody } from '../api/client'
 import type { DownloadFormat, DownloadItem, DownloadList, DownloadPreview, JobEvent } from '../api/types'
 import {
-  clientFinishedAt,
   defaultBitrate,
   fileUrl,
-  hiddenAround,
+  finishedAtMono,
+  HIDDEN_SLACK_MS,
+  hiddenSince,
   type HiddenSpan,
   FORMATS,
   previewKey,
@@ -95,8 +96,8 @@ export function useDownloads(selection: Selection): Downloads {
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
-  // SSE のコールバックは描画をまたいで呼ばれるので ref で持つ。値は投入の応答を受けた時刻（このタブの時計の epoch 秒）
-  const startedHere = useRef(new Map<number, number>())
+  // SSE のコールバックは描画をまたいで呼ばれるので ref で持つ
+  const startedHere = useRef(new Set<number>())
   // タブが見えていなかった区間（このタブで始めたものが見ていない間に終わったかの判定に使う）
   const hiddenSpans = useRef<HiddenSpan[]>([])
   // 自動ダウンロードを決め済み（落とした・見えていなかったので落とさない・手で落とした）の id
@@ -182,20 +183,22 @@ export function useDownloads(selection: Selection): Downloads {
 
   const refresh = useCallback(() => {
     const seq = ++listSeq.current
+    const sentAt = performance.now()
     apiFetch<DownloadList>('/api/downloads')
       .then((l) => {
         if (seq !== listSeq.current) return
+        const receivedAt = performance.now()
+        const slack = HIDDEN_SLACK_MS + (receivedAt - sentAt)
         known.current = new Set(l.items.map((i) => i.job_id))
         setItems(l.items)
         setListedAt(Date.now() / 1000)
         // 自動ダウンロードはここで決める（SSE の done は終端の引き直しを経てここへ来る）。完了時刻を
-        // このタブの時計に直し、その前後にタブが見えていなかったら落とさない。裏のタブでは SSE が止まる・
+        // 単調時計に直し、その前後にタブが見えていなかったら落とさない。裏のタブでは SSE が止まる・
         // 遅れるので、done を見た時点で見えていても、終わったのは見ていない間のことがある
         for (const i of l.items) {
           const e = { id: i.job_id, state: i.state }
-          const startedAt = startedHere.current.get(i.job_id)
-          const finished = startedAt == null ? null : clientFinishedAt(i, startedAt)
-          const watched = visible() && (finished == null || !hiddenAround(hiddenSpans.current, finished))
+          const finished = i.finished_at == null ? null : finishedAtMono(i.finished_at, l.now, receivedAt)
+          const watched = visible() && (finished == null || !hiddenSince(hiddenSpans.current, finished, slack))
           if (i.available && settleAutoDownload(e, startedHere.current, watched, settled.current)) {
             fetchFile(i.job_id)
           }
@@ -221,7 +224,7 @@ export function useDownloads(selection: Selection): Downloads {
 
   useEffect(() => {
     const onVisibility = () => {
-      const now = Date.now() / 1000
+      const now = performance.now()
       const spans = hiddenSpans.current
       const last = spans.at(-1)
       if (!visible()) {
@@ -230,7 +233,7 @@ export function useDownloads(selection: Selection): Downloads {
         last.to = now
       }
       // 古い区間は捨てる（ダウンロードの保持時間より前のものは使わない）
-      while (spans.length > 0 && (spans[0].to ?? Infinity) < now - 7 * 24 * 3600) spans.shift()
+      while (spans.length > 0 && (spans[0].to ?? Infinity) < now - 7 * 24 * 3600 * 1000) spans.shift()
     }
     // 見えない状態で開かれたときも区間を始める
     onVisibility()
@@ -278,7 +281,7 @@ export function useDownloads(selection: Selection): Downloads {
         body: JSON.stringify({ selection_token: preview.selection_token, format, bitrate: bitrate ?? undefined }),
       })
       if (r.ok) {
-        startedHere.current.set(r.body.job_id, Date.now() / 1000)
+        startedHere.current.add(r.body.job_id)
         setNotice(`ダウンロードの準備を始めた（ジョブ #${r.body.job_id}）。できたら自動で落とす`)
         refresh()
         return

@@ -153,6 +153,26 @@ fn local_offset(secs: i64) -> Option<i64> {
     Some(tm.tm_gmtoff)
 }
 
+/// zip の実体の見分け（inode と ctime）。`jobs.id` は再利用され、消した zip の inode もファイルシステムが
+/// 使い回しうるので、inode だけでは別の zip と一致しうる。zip は rename で置くので作り直せば ctime（ナノ秒）が変わる
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZipVersion {
+    pub ino: u64,
+    pub ctime: i64,
+    pub ctime_nsec: i64,
+}
+
+impl ZipVersion {
+    pub fn of(md: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            ino: md.ino(),
+            ctime: md.ctime(),
+            ctime_nsec: md.ctime_nsec(),
+        }
+    }
+}
+
 /// zip の置き場（`[download].dir`）。完成 `<job_id>.zip`、作成中 `<job_id>.zip.part`、
 /// 変換の中間 `spindle-download-<16hex>.<ext>`
 #[derive(Debug, Clone)]
@@ -194,12 +214,11 @@ impl DownloadStore {
             .map(drop)
     }
 
-    /// `<job_id>.zip` が inode `inode` の通常ファイルのままなら受け取り済みの印を置く。送っている間に
+    /// `<job_id>.zip` が `version` の通常ファイルのままなら受け取り済みの印を置く。送っている間に
     /// zip が消された・別のものに変わったときは置かない（Ok）
-    pub fn mark_received_if_same(&self, job_id: i64, inode: u64) -> io::Result<()> {
-        use std::os::unix::fs::MetadataExt as _;
+    pub fn mark_received_if_same(&self, job_id: i64, version: ZipVersion) -> io::Result<()> {
         match std::fs::symlink_metadata(self.zip_path(job_id)) {
-            Ok(m) if m.is_file() && m.ino() == inode => self.mark_received(job_id),
+            Ok(m) if m.is_file() && ZipVersion::of(&m) == version => self.mark_received(job_id),
             Ok(_) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
@@ -915,22 +934,33 @@ mod tests {
 
     #[test]
     fn mark_received_if_same_checks_inode() {
-        use std::os::unix::fs::MetadataExt as _;
         let dir = tempfile::tempdir().unwrap();
         let store = DownloadStore::new(dir.path().to_path_buf());
+        let version =
+            |s: &DownloadStore| ZipVersion::of(&std::fs::metadata(s.zip_path(1)).unwrap());
         std::fs::write(store.zip_path(1), b"a").unwrap();
-        let ino = std::fs::metadata(store.zip_path(1)).unwrap().ino();
+        let old = version(&store);
         // 消えた・作り直された zip には置かない
         std::fs::remove_file(store.zip_path(1)).unwrap();
-        store.mark_received_if_same(1, ino).unwrap();
+        store.mark_received_if_same(1, old).unwrap();
         assert!(!store.is_received(1));
         std::fs::write(store.zip_path(1), b"b").unwrap();
-        let other = std::fs::metadata(store.zip_path(1)).unwrap().ino();
-        store
-            .mark_received_if_same(1, other.wrapping_add(1))
-            .unwrap();
-        assert!(!store.is_received(1));
-        store.mark_received_if_same(1, other).unwrap();
+        let cur = version(&store);
+        for other in [
+            ZipVersion {
+                ino: cur.ino.wrapping_add(1),
+                ..cur
+            },
+            // inode が使い回されても ctime が違えば別の zip
+            ZipVersion {
+                ctime_nsec: cur.ctime_nsec ^ 1,
+                ..cur
+            },
+        ] {
+            store.mark_received_if_same(1, other).unwrap();
+            assert!(!store.is_received(1));
+        }
+        store.mark_received_if_same(1, cur).unwrap();
         assert!(store.is_received(1));
     }
 

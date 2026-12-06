@@ -363,7 +363,7 @@ POST   /api/downloads                             { selection_token, format, bit
                                                   何度でも作れる）。見つからない曲を除いて download ジョブを投入する。409 `preview_stale`（token が
                                                   切れた・download の token でない）| 409 `no_changes`（落とせる曲が無い）| 422 `over_limit`
                                                   （`[download].max_tracks` / `max_bytes` を超える。message 付き）
-GET    /api/downloads                             → { items: [{ job_id, state, done, total, format, bitrate, label（組の名前。古いジョブは
+GET    /api/downloads                             → { now（サーバの今。epoch 秒）, items: [{ job_id, state, done, total, format, bitrate, label（組の名前。古いジョブは
                                                   null）, tracks, created_at, finished_at, expires_at（done のとき finished_at + retention_hours）,
                                                   bytes（zip の大きさ。無ければ null）, available（完了・期限内・zip がある）, received（最後の
                                                   バイトまで送り出したことがある。目安）, error（failed の理由）}] }。待ち・実行中と、
