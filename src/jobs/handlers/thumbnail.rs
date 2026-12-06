@@ -107,6 +107,39 @@ pub async fn make_thumb(
     placed
 }
 
+/// 埋め込み用のカバー画像（アートワーク `artwork_id` の長辺 `size` の `format`）のバイト列。
+/// キャッシュ（`thumbs/<hex>/<size>.<ext>`）に無ければ原画像から作る（tmp + rename なので thumbnail ジョブと
+/// 同時に走っても壊れない）。行か原画像が無ければ None（画像なし。スキャンが原画像を復旧すれば次から入る）。
+/// Derived とダウンロードが共有する
+#[allow(clippy::too_many_arguments)]
+pub async fn cover_bytes(
+    db: &crate::db::Db,
+    store: &ArtworkStore,
+    ffmpeg: &Path,
+    artwork_id: i64,
+    size: u32,
+    format: ThumbFormat,
+    job_id: i64,
+    token: &tokio_util::sync::CancellationToken,
+) -> Result<Option<Vec<u8>>, JobError> {
+    let Some(art) = db.read(move |c| dbart::get(c, artwork_id)).await? else {
+        return Ok(None);
+    };
+    let thumb = store.thumb_path_of(&art.sha256, size, format);
+    if !thumb.is_file() {
+        let orig = store.original_path(&art.sha256, &art.mime);
+        if !orig.is_file() {
+            tracing::warn!(
+                artwork_id,
+                "原画像がキャッシュに無いので画像なしで作る（復旧後に書き直す）"
+            );
+            return Ok(None);
+        }
+        make_thumb(ffmpeg, &orig, &thumb, size, format, job_id, token).await?;
+    }
+    Ok(Some(tokio::fs::read(&thumb).await?))
+}
+
 impl Handler for ThumbnailHandler {
     fn run(&self, ctx: JobContext) -> BoxFuture<'static, HandlerResult> {
         let store = Arc::clone(&self.store);

@@ -10,6 +10,7 @@ import {
   receivedPending,
   previewBlocked,
   previewKey,
+  embedsCover,
   previewSummary,
   previewWarning,
   settleAutoDownload,
@@ -222,21 +223,29 @@ describe('downloadBlocked', () => {
 
 describe('staleApplies', () => {
   const sel = { ids: [1, 2] }
-  const k = previewKey(sel, 'mp3', 320)
+  const k = previewKey(sel, 'mp3', 320, true)
 
   it('断られた組と同じなら古いまま', () => {
-    expect(staleApplies(k, previewKey({ ids: [1, 2] }, 'mp3', 320))).toBe(true)
+    expect(staleApplies(k, previewKey({ ids: [1, 2] }, 'mp3', 320, true))).toBe(true)
   })
 
   it('断られていなければ古くない', () => {
     expect(staleApplies(null, k)).toBe(false)
   })
 
-  it('選択・形式・ビットレートが変われば外れる', () => {
-    expect(staleApplies(k, previewKey({ ids: [1, 2, 3] }, 'mp3', 320))).toBe(false)
-    expect(staleApplies(k, previewKey(sel, 'aac', 256))).toBe(false)
-    expect(staleApplies(k, previewKey(sel, 'mp3', 256))).toBe(false)
-    expect(staleApplies(k, previewKey(null, 'mp3', 320))).toBe(false)
+  it('選択・形式・ビットレート・カバー画像が変われば外れる', () => {
+    expect(staleApplies(k, previewKey({ ids: [1, 2, 3] }, 'mp3', 320, true))).toBe(false)
+    expect(staleApplies(k, previewKey(sel, 'aac', 256, true))).toBe(false)
+    expect(staleApplies(k, previewKey(sel, 'mp3', 256, true))).toBe(false)
+    expect(staleApplies(k, previewKey(null, 'mp3', 320, true))).toBe(false)
+    expect(staleApplies(k, previewKey(sel, 'mp3', 320, false))).toBe(false)
+  })
+})
+
+describe('embedsCover', () => {
+  it('WAV だけ埋めない', () => {
+    expect(embedsCover('wav')).toBe(false)
+    for (const f of ['flac', 'aac', 'opus', 'mp3'] as const) expect(embedsCover(f)).toBe(true)
   })
 })
 

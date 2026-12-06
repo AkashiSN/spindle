@@ -21,7 +21,6 @@ API は `src/api/downloads.rs`（[§9](../09-http-api.md)）、画面は `compon
 
 - 音量の調整（ReplayGain の焼き込み）。編集ソフトで合わせる前提で、音量は原本のまま
 - zip の中のフォルダ構造（平らに並べる）
-- 変換後のファイルへのアートワークの埋め込み（原本のまま入れる曲は原本どおり入っている）
 - Derived（`opus` / `aac` 系統）の流用。常に Library の原本から作る
 - 1 曲だけのときに zip にしない返し方（1 曲でも zip）
 
@@ -65,10 +64,18 @@ Library・Derived・DB のトラック行には一切触れない。作るのは
 - **タグ**: 基本タグは `-map_metadata 0` で原本から引き継ぐ（Opus / Ogg はタグが音声ストリーム側にあるので、ストリーム側からも
   写す）。ReplayGain 系（`REPLAYGAIN_*` / `R128_*`。大小文字を問わない）はすべて落とす（基準が形式で違い、取り違えると音量が
   狂う）。既知のキーは ffmpeg に空値を指定して落とし、書き出した後に lofty で読み直して、残った前置きの一致するキー
-  （`REPLAYGAIN_TRACK_MINMAX` などの未知のキー・小文字のキー）を消す（`media::export::strip_replaygain`）。読み直せない出力は
+  （`REPLAYGAIN_TRACK_MINMAX` などの未知のキー・小文字のキー）を消す（`media::export::finish_tags`）。読み直せない出力は
   「変換に失敗した」としてその曲を飛ばす。
-  `-map 0:a:0` なので埋め込み画像は落ちる。WAV のタグは付けば良い程度
-- 原本のまま入れる曲は、タグ・ReplayGain・埋め込み画像を含めて原本どおり
+  `-map 0:a:0` なので原本の埋め込み画像は落ちる。WAV のタグは付けば良い程度
+- **カバー画像**（選択肢。画面の「カバー画像を入れる」、既定はオンで前回の選択を覚える。payload の `cover`）: オンなら変換した曲に
+  1 枚だけ埋める。画像はトラック自身の画像、無ければアルバムの画像（`coalesce(tracks.artwork_id, albums.artwork_id)`。Derived と
+  同じ選び方）を、長辺 768 の JPEG（小さい画像は拡大しない）に縮めたもの。Derived（`aac` 系統）と同じキャッシュ
+  `thumbs/<hex>/768.jpg` を使い、無ければ原画像から作る（`thumbnail::cover_bytes`）。JPEG にするのは MP3 / M4A / FLAC / Opus の
+  どれでも読める機器が多いため。ReplayGain のキーを消す同じ後処理（lofty）で書く。WAV には埋めない（読めるプレーヤーがほとんど
+  無い）。オフ、または画像が無い・原画像がキャッシュに無い・縮小に失敗したときは画像なしで入れる（曲は飛ばさない）。
+  1 ジョブの中では同じ画像を 1 度だけ読む
+- 原本のまま入れる曲は、タグ・ReplayGain・埋め込み画像を含めて原本どおり（カバー画像の選択に関わらず。オフでも原本に埋め込まれた
+  画像は残り、オンでも縮めない）
 - コンテナの ffmpeg（Debian 版）に `libopus` / `libmp3lame` / `aac` / `flac` / `pcm_s24le` が入っている。追加の依存は無い
 
 ## preview と投入
@@ -76,7 +83,7 @@ Library・Derived・DB のトラック行には一切触れない。作るのは
 選択は他の一括操作と同じ `SelectionBody`（`{ids}` か `{filter, exclude_ids}`）。`POST /api/downloads/preview` が選択を解決して
 スナップショットに固め（[D-33](../../decisions/D-033.md) の `selection_token`。TTL 15 分）、その集合の内訳を返す。
 
-- **token は集合だけを固め、内訳は形式ごとに計算し直す**。形式・ビットレートを変えたら preview を引き直す（画面は自動で引き直す）
+- **token は集合だけを固め、内訳は形式ごとに計算し直す**。形式・ビットレート・カバー画像を変えたら preview を引き直す（画面は自動で引き直す）
 - token のスナップショットには `ops = {"kind":"download"}` を入れる。投入で種類の違う token（一括編集・リネームなどの preview の
   token）を渡すと 409 `preview_stale`（他の操作の token を取り違えて使わない）
 - 内訳: `total`（固めた曲数）、`copy` / `transcode` / `lossy_to_lossy`（変換のうち非可逆 → 別の非可逆）、`missing`
@@ -96,15 +103,16 @@ Library・Derived・DB のトラック行には一切触れない。作るのは
 
 見込みサイズ（`estimate_bytes`）は上限と空き容量の判定にだけ使う。同じ形式は `size`、WAV は
 `duration × サンプルレート × ch × バイト深度`（非可逆原本は 16bit で数える）、FLAC はその 6 割、AAC / Opus / MP3 は
-`duration × ビットレート`。サンプルレート・ch・ビット深度が行に無ければ 44.1 kHz・2ch・16bit で数える。
+`duration × ビットレート`。サンプルレート・ch・ビット深度が行に無ければ 44.1 kHz・2ch・16bit で数える。カバー画像を入れるなら、
+埋める曲（変換する曲で WAV 以外）1 曲につき 200 KiB を足す（`cover_allowance`）。
 
 ## ジョブ `download`
 
 - 並列 1、CPU 系の共通予算を取る（変換が CPU を使う。[§8](../08-jobs.md)）。`max_attempts` 1（失敗の多くはディスクや原本の問題で、
   再試行しても変わらない。利用者がもう一度押せばよい）。dedup キーは `download:<32hex の乱数>`（同じ選択を 2 回押せば 2 つできる。
   意図した重複を止めない）
-- payload `{ track_ids: [...], format, bitrate?, label? }`（`bitrate` は AAC / Opus / MP3 のときだけ。指定が無ければ既定値で
-  埋めてある。`label` は下の「組の名前」）。ジョブ画面の対象は `<組の名前> · MP3 320k · 40 曲` の形（`label` の無いジョブは
+- payload `{ track_ids: [...], format, bitrate?, label?, cover }`（`bitrate` は AAC / Opus / MP3 のときだけ。指定が無ければ既定値で
+  埋めてある。`label` は下の「組の名前」。`cover` は変換した曲にカバー画像を埋めるか。この項より前のジョブは無しで、埋めない）。ジョブ画面の対象は `<組の名前> · MP3 320k · 40 曲` の形（`label` の無いジョブは
   `MP3 320k · 40 曲`）
 
 ### 組の名前

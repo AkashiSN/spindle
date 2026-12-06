@@ -47,6 +47,11 @@ impl Format {
         }
     }
 
+    /// 変換したファイルにカバー画像を埋められる形式か（WAV は読めるプレーヤーがほとんど無いので埋めない）
+    pub fn embeds_cover(self) -> bool {
+        !matches!(self, Format::Wav)
+    }
+
     /// 既定ビットレート（kbps）。ビットレートの無い形式は `None`
     fn default_bitrate(self) -> Option<u32> {
         match self {
@@ -176,6 +181,20 @@ pub fn estimate_bytes(row: &SizeInput, target: Format, bitrate: Option<u32>) -> 
         }
     };
     u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
+/// 埋めるカバー画像（長辺 768 の JPEG）1 枚の見込み。空き容量の確認の目安
+pub const COVER_ESTIMATE_BYTES: u64 = 200 * 1024;
+
+/// カバー画像を入れる指定（`cover`）のとき、この曲に足す見込み。埋めるのは変換する曲だけ
+/// （そのまま入れる曲は原本のバイト列を変えない）
+pub fn cover_allowance(codec: Codec, target: Format, cover: bool) -> u64 {
+    let transcode = matches!(action_for(codec, target), Action::Transcode { .. });
+    if cover && transcode && target.embeds_cover() {
+        COVER_ESTIMATE_BYTES
+    } else {
+        0
+    }
 }
 
 /// zip の中のファイル名の上限（バイト）。一般的なファイルシステムの名前 1 つの上限
@@ -399,6 +418,23 @@ mod tests {
         assert_eq!(
             estimate_bytes(&r, Format::Flac, None),
             10 * 44_100 * 2 * 2 * 6 / 10
+        );
+    }
+
+    #[test]
+    fn cover_allowance_only_for_transcoded_non_wav() {
+        assert_eq!(
+            cover_allowance(Codec::Flac, Format::Aac, true),
+            COVER_ESTIMATE_BYTES
+        );
+        assert_eq!(cover_allowance(Codec::Flac, Format::Aac, false), 0);
+        // そのまま入れる曲は原本のまま
+        assert_eq!(cover_allowance(Codec::Flac, Format::Flac, true), 0);
+        // WAV には埋めない
+        assert_eq!(cover_allowance(Codec::Flac, Format::Wav, true), 0);
+        assert_eq!(
+            cover_allowance(Codec::Opus, Format::Mp3, true),
+            COVER_ESTIMATE_BYTES
         );
     }
 

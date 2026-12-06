@@ -27,6 +27,8 @@ pub struct DownloadRow {
     pub inode: Option<i64>,
     pub mtime_ns: i64,
     pub ctime_ns: i64,
+    /// 埋め込むカバー画像（トラック自身の画像、無ければアルバムの画像。Derived と同じ選び方）
+    pub artwork_id: Option<i64>,
 }
 
 impl DownloadRow {
@@ -46,8 +48,9 @@ pub fn load_rows(conn: &Connection, ids: &[i64]) -> Result<Vec<DownloadRow>> {
     let mut stmt = conn.prepare_cached(
         "SELECT t.id, t.rel_path, t.codec, t.size, COALESCE(t.duration_ms, 0),
                 t.sample_rate, t.channels, t.bit_depth, t.missing_since IS NOT NULL,
-                t.dev, t.inode, t.mtime_ns, t.ctime_ns
+                t.dev, t.inode, t.mtime_ns, t.ctime_ns, coalesce(t.artwork_id, a.artwork_id)
          FROM json_each(?1) j JOIN tracks t ON t.id = j.value
+              LEFT JOIN albums a ON a.id = t.album_id
          ORDER BY j.key",
     )?;
     let rows = stmt.query_map([json], |r| {
@@ -65,6 +68,7 @@ pub fn load_rows(conn: &Connection, ids: &[i64]) -> Result<Vec<DownloadRow>> {
             inode: r.get(10)?,
             mtime_ns: r.get(11)?,
             ctime_ns: r.get(12)?,
+            artwork_id: r.get(13)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

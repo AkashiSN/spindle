@@ -3,15 +3,17 @@
 //! 基本タグは `-map_metadata 0` で引き継ぎ、ReplayGain 系は空値指定で落とす。音量は変えない
 //! （`-af` を使わない。書き出し先では RG タグも載せない）。空値指定は既知のキーにしか効かないので、
 //! 書き出した後に lofty で読み直し、`REPLAYGAIN_*` / `R128_*`（大小文字を問わない）のキーを
-//! すべて消す（[`strip_replaygain`]。`REPLAYGAIN_TRACK_MINMAX` などの未知のキーも残さない）。
+//! すべて消す（[`finish_tags`]。`REPLAYGAIN_TRACK_MINMAX` などの未知のキーも残さない）。
 //!
 //! Opus / Ogg は タグを音声ストリーム側に持つので、グローバルとストリームの両方から
 //! 出力のグローバルへ写し、RG のキーも両方の階層で空にする（ffmpeg のキー照合は大文字小文字を区別しない）。
-//! `-map 0:a:0` は埋め込みカバーアートを落とす（仕様どおり）。
+//! `-map 0:a:0` は原本の埋め込み画像を落とす。カバー画像を入れる指定なら、同じ後処理で縮めた 1 枚
+//! （[`ExportEncoder::encode`] の `cover`）を埋める。
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use lofty::picture::Picture;
 use tokio_util::sync::CancellationToken;
 
 use crate::domain::download::Format;
@@ -143,13 +145,19 @@ impl ExportEncoder {
         }
     }
 
-    /// `source`（読み取りで開いた Library のファイル）を `spec` の形式で `out` へ書く。
-    /// 失敗・キャンセル時に `out` が残るかもしれないので、呼び出し側（`TempGuard`）が片付ける
+    /// ffmpeg の場所（カバー画像の縮小にも使う）
+    pub fn ffmpeg(&self) -> &Path {
+        &self.ffmpeg
+    }
+
+    /// `source`（読み取りで開いた Library のファイル）を `spec` の形式で `out` へ書く。`cover` があれば
+    /// その 1 枚を埋める。失敗・キャンセル時に `out` が残るかもしれないので、呼び出し側（`TempGuard`）が片付ける
     pub async fn encode(
         &self,
         source: File,
         spec: &ExportSpec,
         out: &Path,
+        cover: Option<Picture>,
         token: &CancellationToken,
     ) -> Result<(), EncodeError> {
         ExternalCommand::new(&self.ffmpeg)
@@ -162,7 +170,7 @@ impl ExportEncoder {
             .await?;
         let out = out.to_path_buf();
         let ext = spec.format.ext();
-        tokio::task::spawn_blocking(move || strip_replaygain(&out, ext))
+        tokio::task::spawn_blocking(move || finish_tags(&out, ext, cover.as_ref()))
             .await
             .map_err(|e| EncodeError::Retag(format!("タグの後処理が止まった: {e}")))?
     }
@@ -174,9 +182,10 @@ pub fn is_replaygain_key(key: &str) -> bool {
     k.starts_with("REPLAYGAIN_") || k.starts_with("R128_")
 }
 
-/// 書き出したファイル `out`（拡張子 `ext`）から ReplayGain 系のキーをすべて消す。無ければ書かない。
+/// 書き出したファイル `out`（拡張子 `ext`）から ReplayGain 系のキーをすべて消し、`cover` があれば
+/// 埋め込み画像をその 1 枚にする。どちらも無ければ書かない。
 /// 開けない・書けないは `Io`（環境の失敗）、タグを解釈できないは `Retag`（その曲だけ飛ばす）
-pub fn strip_replaygain(out: &Path, ext: &str) -> Result<(), EncodeError> {
+pub fn finish_tags(out: &Path, ext: &str, cover: Option<&Picture>) -> Result<(), EncodeError> {
     use crate::domain::tags::{read_audio_file, write_tag_changes, TagChange, TagWriteError};
 
     let file = File::open(out)?;
@@ -189,8 +198,9 @@ pub fn strip_replaygain(out: &Path, ext: &str) -> Result<(), EncodeError> {
         .map(|(k, _)| k.as_str())
         .filter(|k| is_replaygain_key(k))
         .collect();
+    keys.sort_unstable();
     keys.dedup();
-    if keys.is_empty() {
+    if keys.is_empty() && cover.is_none() {
         return Ok(());
     }
     let changes: Vec<TagChange> = keys
@@ -201,7 +211,13 @@ pub fn strip_replaygain(out: &Path, ext: &str) -> Result<(), EncodeError> {
         })
         .collect();
     let mut file = File::options().read(true).write(true).open(out)?;
-    write_tag_changes(&mut file, Some(ext), &changes, None).map_err(|e| match e {
+    write_tag_changes(
+        &mut file,
+        Some(ext),
+        &changes,
+        cover.map(std::slice::from_ref),
+    )
+    .map_err(|e| match e {
         TagWriteError::Io(io) => EncodeError::Io(io),
         other => EncodeError::Retag(other.to_string()),
     })
