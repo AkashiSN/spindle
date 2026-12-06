@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use zip::write::SimpleFileOptions;
+use zip::write::FullFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::db::downloads::{self as dbdl, DownloadRow};
@@ -96,11 +96,61 @@ fn random_hex(n: usize) -> String {
     raw.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// zip のエントリの指定。音声は圧縮が効かないので Stored、4 GiB 超に備えて zip64
-pub fn entry_options() -> SimpleFileOptions {
-    SimpleFileOptions::default()
+/// zip のエントリの指定。音声は圧縮が効かないので Stored、4 GiB 超に備えて zip64。
+///
+/// 更新日時は原本の mtime（`mtime_secs`、UNIX 秒。変換したものも原本の日時）。zip の本来の日時（DOS
+/// 時刻）は時差を持たないので、このプロセスのローカル時刻（`TZ`）で書き、UTC の拡張タイムスタンプ
+/// （0x5455）も添える（多くの展開ツールはこちらを優先する）。DOS 時刻で表せない日時（1980 年より前など）は
+/// DOS 時刻だけ既定（1980-01-01）のままにする
+pub fn entry_options(mtime_secs: i64) -> FullFileOptions<'static, 'static> {
+    let mut opts = FullFileOptions::default()
         .compression_method(CompressionMethod::Stored)
-        .large_file(true)
+        .large_file(true);
+    if let Some(dt) = local_offset(mtime_secs).and_then(|off| dos_datetime(mtime_secs, off)) {
+        opts = opts.last_modified_time(dt);
+    }
+    if let Ok(t) = u32::try_from(mtime_secs) {
+        // flags = 1（更新日時だけ）+ u32 LE
+        let mut data = vec![0x01];
+        data.extend_from_slice(&t.to_le_bytes());
+        if let Err(e) = opts.add_extra_field(EXTENDED_TIMESTAMP, data, false) {
+            tracing::warn!(error = %e, "zip に拡張タイムスタンプを書けない");
+        }
+    }
+    opts
+}
+
+/// zip の拡張タイムスタンプ（Info-ZIP の "UT"）の見出し id
+const EXTENDED_TIMESTAMP: u16 = 0x5455;
+
+/// UNIX 秒 `secs` を、UTC からの時差 `offset_secs` の地方時の DOS 時刻にする。表せなければ None
+pub fn dos_datetime(secs: i64, offset_secs: i64) -> Option<zip::DateTime> {
+    let local = secs.checked_add(offset_secs)?;
+    let (y, m, d) = super::backup::civil_from_days(local.div_euclid(86_400));
+    let sod = local.rem_euclid(86_400);
+    let small = |v: i64| u8::try_from(v).ok();
+    zip::DateTime::from_date_and_time(
+        u16::try_from(y).ok()?,
+        small(m)?,
+        small(d)?,
+        small(sod / 3600)?,
+        small(sod % 3600 / 60)?,
+        small(sod % 60)?,
+    )
+    .ok()
+}
+
+/// その時点のこのプロセスのローカル時刻の UTC からの時差（秒）。`TZ` が無ければ /etc/localtime
+fn local_offset(secs: i64) -> Option<i64> {
+    let t = libc::time_t::try_from(secs).ok()?;
+    // SAFETY: tm は C の構造体でゼロ初期化が有効な値。localtime_r は渡した t と tm だけを読み書きし、
+    // 失敗すると NULL を返す（そのときは tm を使わない）
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::localtime_r(&t, &mut tm) };
+    if r.is_null() {
+        return None;
+    }
+    Some(tm.tm_gmtoff)
 }
 
 /// zip の置き場（`[download].dir`）。完成 `<job_id>.zip`、作成中 `<job_id>.zip.part`、
@@ -606,10 +656,13 @@ impl DownloadHandler {
         };
         let row = item.row.clone();
         let name = item.name.clone();
+        // 原本の mtime（開いた FD と行が一致することは still_matches で確かめる）
+        let mtime_secs = row.mtime_ns.div_euclid(1_000_000_000);
         match action_for(codec, format) {
             Action::Copy => tokio::task::spawn_blocking(move || -> Result<Step, JobError> {
                 let (mut zip, mut src) = (zip, file);
-                zip.start_file(name, entry_options()).map_err(zip_failed)?;
+                zip.start_file(name, entry_options(mtime_secs))
+                    .map_err(zip_failed)?;
                 io::copy(&mut src, &mut zip)?;
                 // 読んでいる間に書き換わっていたら入れたものを取り消して飛ばす
                 if !still_matches(&row, &src)? {
@@ -664,7 +717,8 @@ impl DownloadHandler {
                 tokio::task::spawn_blocking(move || -> Result<Step, JobError> {
                     let mut zip = zip;
                     let mut out = File::open(tmp.path())?;
-                    zip.start_file(name, entry_options()).map_err(zip_failed)?;
+                    zip.start_file(name, entry_options(mtime_secs))
+                        .map_err(zip_failed)?;
                     io::copy(&mut out, &mut zip)?;
                     drop(tmp);
                     Ok((zip, None))

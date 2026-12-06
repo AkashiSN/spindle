@@ -94,7 +94,7 @@ fn parse_utc(s: &str) -> Option<i64> {
 }
 
 /// 1970-01-01 からの日数 → (年, 月, 日)。Howard Hinnant の civil_from_days
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
