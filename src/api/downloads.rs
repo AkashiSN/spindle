@@ -466,16 +466,21 @@ pub async fn file(
         return Ok(error_response(StatusCode::NOT_FOUND, "not_found"));
     };
 
-    let range = match parse_range(
-        headers.get(header::RANGE).and_then(|v| v.to_str().ok()),
-        size,
-    ) {
+    // ETag は zip の実体ごとに変わるように inode も入れる（jobs.id は再利用されるので id・完了時刻・
+    // サイズだけでは別の zip と一致しうる）
+    let finished = job.finished_at.unwrap_or(0);
+    let etag_str = format!("\"download-{job_id}-{finished}-{size}-{inode}\"");
+    let etag = HeaderValue::from_str(&etag_str).map_err(|e| ApiError::Internal(e.to_string()))?;
+    // If-Range が今の ETag と一致しない（または日付）なら Range を無視して全体を返す。中断した取得を
+    // 別の zip の続きで再開させない（RFC 9110 §13.1.5。Last-Modified は出さないので日付は常に不一致）
+    let range_header = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|_| if_range_matches(headers.get(header::IF_RANGE), &etag_str));
+    let range = match parse_range(range_header, size) {
         Ok(r) => r,
         Err(Unsatisfiable) => return range_not_satisfiable(size),
     };
-    let finished = job.finished_at.unwrap_or(0);
-    let etag = HeaderValue::from_str(&format!("\"download-{job_id}-{finished}-{size}\""))
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
     let head = method == Method::HEAD;
     // 最後のバイトまで含む応答か（途中から再開した Range でもよい）
     let reaches_end = !head && size > 0 && range.is_none_or(|(_, end)| end + 1 == size);
@@ -526,6 +531,14 @@ pub async fn file(
     // nginx（Nginx Proxy Manager）に数 GB を一度ディスクへ溜めさせない
     h.insert("x-accel-buffering", HeaderValue::from_static("no"));
     Ok(res)
+}
+
+/// `If-Range` が無いか、強い ETag として `etag` と一致すれば true（Range を使ってよい）
+fn if_range_matches(if_range: Option<&HeaderValue>, etag: &str) -> bool {
+    match if_range {
+        None => true,
+        Some(v) => v.to_str().is_ok_and(|v| v.trim() == etag),
+    }
 }
 
 /// 本文の最後のバイトまでを送り出したら（エラーも切断も無く `expected` バイトを渡したら）一度だけ

@@ -370,7 +370,8 @@ GET    /api/downloads                             → { items: [{ job_id, state,
                                                   `[download].retention_hours` 以内に終わった download ジョブ。新しい順
 GET    /api/downloads/:job_id/file                zip を返す（Range・HEAD 対応。`Content-Disposition: attachment; filename*=UTF-8''
                                                   <組の名前> (<形式> <ビットレート>k).zip`（組の名前が無ければ spindle-<format>-<job_id>.zip）、
-                                                  `X-Accel-Buffering: no`）。最後のバイトまで送り出したら受け取り済みの印を置く。未完了は
+                                                  `X-Accel-Buffering: no`）。`If-Range` が今の ETag と一致しなければ Range を無視して 200。
+                                                  最後のバイトまで送り出したら受け取り済みの印を置く。未完了は
                                                   409 `not_ready`、download 以外のジョブ・期限切れ・zip が無ければ 404。取り消しは /api/jobs の API
 DELETE /api/downloads/:job_id                     → 204。終わった（done / failed / cancelled）ダウンロードのジョブ行と置き場のファイル（zip・
                                                   作成中・受け取り済みの印）を消す。待ち・実行中は 409 `not_terminal`、download 以外・無いものは 404

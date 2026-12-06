@@ -6,7 +6,8 @@
 // - 投入が 409 `preview_stale`（token の期限切れ）なら preview を捨てて「プレビューし直す」を出す。
 //   古いのはそのときの組（選択・形式・ビットレート）だけ。組が変われば新しい preview を自動で引く
 // - 自動ダウンロード（lib/download の settleAutoDownload）: このタブで始めたジョブ（メモリだけ）の done を
-//   初めて見たとき、タブが見えていれば `<a href download>` をクリックする。見えていなければ落とさないと
+//   初めて見たとき、タブが見えていて、しかも終わった時刻（サーバの完了時刻をこのタブの時計に直したもの）の
+//   前後にタブが見えていなかったことが無ければ `<a href download>` をクリックする。見えていなければ落とさないと
 //   決めて覚える（直後の一覧の引き直しや、戻ってきてからの引き直しでも落とさない。[ダウンロード] を押す）。
 //   SSE を取りこぼしたときは一覧を引き直したときに同じ判定をする
 // - job イベントには種別が無いので、一覧に載っている・このタブで始めた id だけを見る。進捗はその場で
@@ -19,8 +20,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, apiFetch, apiPost, parseErrorBody } from '../api/client'
 import type { DownloadFormat, DownloadItem, DownloadList, DownloadPreview, JobEvent } from '../api/types'
 import {
+  clientFinishedAt,
   defaultBitrate,
   fileUrl,
+  hiddenAround,
+  type HiddenSpan,
   FORMATS,
   previewKey,
   receivedPending,
@@ -91,8 +95,10 @@ export function useDownloads(selection: Selection): Downloads {
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
-  // SSE のコールバックは描画をまたいで呼ばれるので ref で持つ
-  const startedHere = useRef(new Set<number>())
+  // SSE のコールバックは描画をまたいで呼ばれるので ref で持つ。値は投入の応答を受けた時刻（このタブの時計の epoch 秒）
+  const startedHere = useRef(new Map<number, number>())
+  // タブが見えていなかった区間（このタブで始めたものが見ていない間に終わったかの判定に使う）
+  const hiddenSpans = useRef<HiddenSpan[]>([])
   // 自動ダウンロードを決め済み（落とした・見えていなかったので落とさない・手で落とした）の id
   const settled = useRef(new Set<number>())
   const known = useRef(new Set<number>())
@@ -182,10 +188,15 @@ export function useDownloads(selection: Selection): Downloads {
         known.current = new Set(l.items.map((i) => i.job_id))
         setItems(l.items)
         setListedAt(Date.now() / 1000)
-        // SSE の取りこぼし: 一覧で done を見つけたら同じ判定で落とす
+        // 自動ダウンロードはここで決める（SSE の done は終端の引き直しを経てここへ来る）。完了時刻を
+        // このタブの時計に直し、その前後にタブが見えていなかったら落とさない。裏のタブでは SSE が止まる・
+        // 遅れるので、done を見た時点で見えていても、終わったのは見ていない間のことがある
         for (const i of l.items) {
           const e = { id: i.job_id, state: i.state }
-          if (i.available && settleAutoDownload(e, startedHere.current, visible(), settled.current)) {
+          const startedAt = startedHere.current.get(i.job_id)
+          const finished = startedAt == null ? null : clientFinishedAt(i, startedAt)
+          const watched = visible() && (finished == null || !hiddenAround(hiddenSpans.current, finished))
+          if (i.available && settleAutoDownload(e, startedHere.current, watched, settled.current)) {
             fetchFile(i.job_id)
           }
         }
@@ -209,6 +220,25 @@ export function useDownloads(selection: Selection): Downloads {
   }, [waitingReceived, refresh])
 
   useEffect(() => {
+    const onVisibility = () => {
+      const now = Date.now() / 1000
+      const spans = hiddenSpans.current
+      const last = spans.at(-1)
+      if (!visible()) {
+        if (last == null || last.to != null) spans.push({ from: now, to: null })
+      } else if (last != null && last.to == null) {
+        last.to = now
+      }
+      // 古い区間は捨てる（ダウンロードの保持時間より前のものは使わない）
+      while (spans.length > 0 && (spans[0].to ?? Infinity) < now - 7 * 24 * 3600) spans.shift()
+    }
+    // 見えない状態で開かれたときも区間を始める
+    onVisibility()
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [])
+
+  useEffect(() => {
     const timers = watchTimers.current
     return () => {
       for (const t of timers.values()) window.clearTimeout(t)
@@ -226,11 +256,12 @@ export function useDownloads(selection: Selection): Downloads {
               i.job_id === e.id ? { ...i, state: e.state, done: e.done ?? i.done, total: e.total ?? i.total } : i,
             ),
       )
-      // 見えていなければここで「落とさない」と決まるので、続く refresh でも落とさない
-      if (settleAutoDownload(e, startedHere.current, visible(), settled.current)) fetchFile(e.id)
+      // 見えていなければここで「落とさない」と決まるので、続く refresh でも落とさない。見えていれば
+      // 終端の引き直しで完了時刻を見て決める
+      if (!visible()) settleAutoDownload(e, startedHere.current, false, settled.current)
       if (TERMINAL.has(e.state)) refresh()
     },
-    [fetchFile, refresh],
+    [refresh],
   )
 
   const start = useCallback(async () => {
@@ -247,7 +278,7 @@ export function useDownloads(selection: Selection): Downloads {
         body: JSON.stringify({ selection_token: preview.selection_token, format, bitrate: bitrate ?? undefined }),
       })
       if (r.ok) {
-        startedHere.current.add(r.body.job_id)
+        startedHere.current.set(r.body.job_id, Date.now() / 1000)
         setNotice(`ダウンロードの準備を始めた（ジョブ #${r.body.job_id}）。できたら自動で落とす`)
         refresh()
         return

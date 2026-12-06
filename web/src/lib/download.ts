@@ -40,13 +40,35 @@ export function defaultBitrate(f: DownloadFormat): number | null {
  */
 export function settleAutoDownload(
   e: { id: number; state: string },
-  startedHere: ReadonlySet<number>,
+  startedHere: { has(id: number): boolean },
   visible: boolean,
   settled: Set<number>,
 ): boolean {
   if (e.state !== 'done' || !startedHere.has(e.id) || settled.has(e.id)) return false
   settled.add(e.id)
   return visible
+}
+
+/** タブが見えていなかった区間（このタブの時計の epoch 秒。`to` が null なら今も見えていない） */
+export type HiddenSpan = { from: number; to: number | null }
+
+/** 完了の判定の時刻の誤差の許し（秒）。サーバの時刻は秒単位で、このタブの時計への換算に通信の遅れが乗る */
+export const HIDDEN_SLACK_SECS = 2
+
+/** 時刻 `t`（このタブの時計）の前後 `slack` 秒にタブが見えていなかったか */
+export function hiddenAround(spans: readonly HiddenSpan[], t: number, slack = HIDDEN_SLACK_SECS): boolean {
+  return spans.some((s) => s.from - slack <= t && t <= (s.to ?? Infinity) + slack)
+}
+
+/**
+ * サーバの完了時刻をこのタブの時計に直す。投入の応答を受けた時刻（このタブの時計）とサーバの作成時刻の差を
+ * 時計のずれとみなす。完了時刻が無ければ null
+ */
+export function clientFinishedAt(
+  item: { created_at: number; finished_at: number | null },
+  startedAtClient: number,
+): number | null {
+  return item.finished_at == null ? null : item.finished_at + (startedAtClient - item.created_at)
 }
 
 export function previewWarning(p: { lossy_to_lossy: number }): string | null {

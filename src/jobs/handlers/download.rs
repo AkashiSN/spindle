@@ -540,10 +540,18 @@ impl DownloadHandler {
         let zip_path = self.store.zip_path(job_id);
         let size = tokio::task::spawn_blocking(move || -> Result<u64, JobError> {
             let file = zip.finish().map_err(zip_failed)?;
+            // 完了を記録した後に電源が落ちても欠けた zip が残らないよう、中身と rename を永続化してから終える
+            file.sync_all()?;
             let size = file.metadata()?.len();
             drop(file);
             std::fs::rename(part.path(), &zip_path)?;
             let _ = part.keep();
+            // ディレクトリの fsync は読めない置き場（書き込みだけ許す権限）では開けないので、失敗しても警告に留める
+            if let Some(dir) = zip_path.parent() {
+                if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+                    tracing::warn!(dir = %dir.display(), error = %e, "ダウンロードの置き場を fsync できない");
+                }
+            }
             Ok(size)
         })
         .await
@@ -553,14 +561,17 @@ impl DownloadHandler {
         )))
     }
 
-    /// 置き場を用意し、このジョブの古い `.part` と期限切れの zip を消す
+    /// 置き場を用意し、このジョブの id の古いファイル（zip・`.part`・受け取り済みの印）と期限切れの zip を消す
     async fn prepare_dir(&self, job_id: i64) -> Result<(), JobError> {
         let live: HashSet<i64> = self.db.read(dbdl::live_job_ids).await?;
         let store = Arc::clone(&self.store);
         let finished_before = now_epoch() - self.retention_secs;
         tokio::task::spawn_blocking(move || -> Result<(), JobError> {
             std::fs::create_dir_all(store.dir())?;
-            remove_if_exists(&store.part_path(job_id))?;
+            // この id の古いファイルを全部消す。jobs.id は再利用されるので、前に同じ id だった
+            // ジョブの zip・受け取り済みの印が（GC が消し損ねて）残っていると、新しいジョブが
+            // 「受け取り済み」を引き継ぐ。このジョブが動いている間は同じ id の別のジョブは無い
+            store.remove_job_files(job_id)?;
             // 期限切れの掃除はついで。失敗してもこのジョブは続ける（GC でも消す）
             match store.remove_expired(finished_before, &live) {
                 Ok((0, _)) => {}

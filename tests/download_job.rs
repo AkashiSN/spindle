@@ -626,6 +626,24 @@ mod job {
     }
 
     #[tokio::test]
+    async fn start_removes_stale_files_of_reused_id() {
+        require_ffmpeg!();
+        let env = Env::new();
+        env.add("A/01 one.flac", 1);
+        env.scan().await;
+        let ids = vec![env.track_id("A/01 one.flac")];
+        // ワーカーを動かす前に投入し、前に同じ id だったジョブの残りを置く
+        let job = env.download(ids, Format::Flac, None).await;
+        std::fs::create_dir_all(env.downloads()).unwrap();
+        std::fs::write(env.store.zip_path(job), b"old").unwrap();
+        env.store.mark_received(job).unwrap();
+        env.start();
+        assert_eq!(env.wait_job(job).await, JobState::Done);
+        assert!(!env.store.is_received(job), "古い印を引き継がない");
+        assert_eq!(env.entries(job).len(), 1);
+    }
+
+    #[tokio::test]
     async fn cancel_removes_part() {
         require_ffmpeg!();
         let env = Env::new();

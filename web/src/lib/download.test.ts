@@ -14,6 +14,8 @@ import {
   previewWarning,
   settleAutoDownload,
   staleApplies,
+  hiddenAround,
+  clientFinishedAt,
 } from './download'
 
 describe('BITRATES', () => {
@@ -21,6 +23,23 @@ describe('BITRATES', () => {
     expect(BITRATES.aac).toEqual({ def: 256, options: [128, 192, 256, 320] })
     expect(BITRATES.opus).toEqual({ def: 160, options: [96, 128, 160, 192, 256] })
     expect(BITRATES.mp3).toEqual({ def: 320, options: [128, 192, 256, 320] })
+  })
+})
+
+describe('hiddenAround / clientFinishedAt', () => {
+  it('完了の前後に見えていない区間があれば見ていなかったとみなす', () => {
+    const spans = [{ from: 100, to: 200 }]
+    expect(hiddenAround(spans, 150)).toBe(true)
+    expect(hiddenAround(spans, 201)).toBe(true) // 誤差の許し
+    expect(hiddenAround(spans, 210)).toBe(false)
+    expect(hiddenAround(spans, 90)).toBe(false)
+    expect(hiddenAround([{ from: 100, to: null }], 1e9)).toBe(true) // 今も見えていない
+    expect(hiddenAround([], 150)).toBe(false)
+  })
+  it('サーバの完了時刻を投入の応答の時刻との差でこのタブの時計に直す', () => {
+    // サーバの時計が 30 秒遅れている
+    expect(clientFinishedAt({ created_at: 1000, finished_at: 1100 }, 1030)).toBe(1130)
+    expect(clientFinishedAt({ created_at: 1000, finished_at: null }, 1030)).toBeNull()
   })
 })
 
