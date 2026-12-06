@@ -8,6 +8,7 @@ import {
   FORMATS,
   hasBitrate,
   itemLabel,
+  itemRemovable,
   itemStatus,
   previewBlocked,
   previewSummary,
@@ -92,7 +93,7 @@ export function DownloadList({ d }: { d: Downloads }) {
       <ul>
         {d.items.map((i) => (
           <li key={i.job_id} className={i.state === 'failed' ? 'error' : undefined}>
-            <span className="download-label">{itemLabel({ ...i, format: i.format ?? '?' })}</span>
+            <span className="download-label">{itemLabel({ ...i, format: i.format ?? '?' }, d.listedAt)}</span>
             <span className="download-status">{itemStatus(i, d.listedAt)}</span>
             {(i.state === 'queued' || i.state === 'running') && (
               <button type="button" className="ghost" onClick={() => void d.cancel(i.job_id)}>
@@ -102,6 +103,11 @@ export function DownloadList({ d }: { d: Downloads }) {
             {i.state === 'done' && i.available && (
               <button type="button" onClick={() => d.fetchFile(i.job_id)}>
                 ダウンロード
+              </button>
+            )}
+            {itemRemovable(i.state) && (
+              <button type="button" className="ghost" onClick={() => void d.remove(i.job_id)}>
+                削除
               </button>
             )}
           </li>

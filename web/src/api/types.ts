@@ -632,6 +632,8 @@ export type DownloadItem = {
   total: number | null
   format: DownloadFormat | null
   bitrate: number | null
+  /** 組の名前（「アルバム — アーティスト」「アルバム ほか 2 アルバム」など）。古いジョブは null */
+  label: string | null
   tracks: number
   created_at: number
   finished_at: number | null
@@ -639,6 +641,8 @@ export type DownloadItem = {
   bytes: number | null
   /** 完了・期限内・zip がある */
   available: boolean
+  /** サーバが zip を最後まで送り出したことがある（目安。ブラウザが保存し終えたかは分からない） */
+  received: boolean
   error: string | null
 }
 

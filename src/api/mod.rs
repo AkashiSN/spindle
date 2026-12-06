@@ -183,6 +183,10 @@ pub fn router(state: AppState) -> Router {
         .route("/uploads/{id}/publish", post(upload::publish))
         .route("/downloads", get(downloads::list).post(downloads::create))
         .route("/downloads/preview", post(downloads::preview))
+        .route(
+            "/downloads/{job_id}",
+            axum::routing::delete(downloads::remove),
+        )
         .route("/downloads/{job_id}/file", get(downloads::file))
         .route("/ytmusic/download", post(ytmusic::download))
         .route("/ytmusic/lookup", post(ytmusic::lookup))

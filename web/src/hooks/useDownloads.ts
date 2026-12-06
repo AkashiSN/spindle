@@ -11,6 +11,7 @@
 //   SSE を取りこぼしたときは一覧を引き直したときに同じ判定をする
 // - job イベントには種別が無いので、一覧に載っている・このタブで始めた id だけを見る。進捗はその場で
 //   書き換え、終端で一覧を引き直す
+// - [削除]（終わった行）は `DELETE /api/downloads/:id`。行と zip を消す。既に無ければ黙って一覧から外す
 // - App から画面に関わらず onJob を受ける（ライブラリ以外を見ていても、タブが見えていれば落とす）
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -49,6 +50,8 @@ export type Downloads = {
   /** [ダウンロードを準備]。preview の token でジョブを入れる */
   start: () => Promise<void>
   cancel: (jobId: number) => Promise<void>
+  /** 終わった行を消す（[削除]。zip も消える） */
+  remove: (jobId: number) => Promise<void>
   /** できた zip を落とす（[ダウンロード]） */
   fetchFile: (jobId: number) => void
   onJob: (e: JobEvent) => void
@@ -235,6 +238,28 @@ export function useDownloads(selection: Selection): Downloads {
     [refresh],
   )
 
+  const remove = useCallback(
+    async (jobId: number) => {
+      try {
+        await apiFetch<void>(`/api/downloads/${jobId}`, { method: 'DELETE' })
+        // 消した行はすぐ外す（一覧の引き直しを待たない）
+        setItems((list) => (list == null ? list : list.filter((i) => i.job_id !== jobId)))
+      } catch (e) {
+        setError(
+          e instanceof ApiError && e.code === 'not_terminal'
+            ? `#${jobId}: 準備中なので消せない。先に取り消してください`
+            : e instanceof ApiError && e.code === 'not_found'
+              ? null
+              : e instanceof Error
+                ? e.message
+                : String(e),
+        )
+      }
+      refresh()
+    },
+    [refresh],
+  )
+
   const clearMessages = useCallback(() => {
     setError(null)
     setNotice(null)
@@ -259,6 +284,7 @@ export function useDownloads(selection: Selection): Downloads {
     clearMessages,
     start,
     cancel,
+    remove,
     fetchFile,
     onJob,
     refresh,

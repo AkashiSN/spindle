@@ -7,13 +7,19 @@
 //!   見つからない曲を除き、上限を検査して `download` ジョブを入れる。202 `{job_id}`
 //! - `GET /api/downloads`: 期限内のダウンロード（ジョブ）の一覧
 //! - `GET /api/downloads/{job_id}/file`: できた zip を返す（Range 対応。nginx に溜めさせない
-//!   `X-Accel-Buffering: no`）。未完了は 409 `not_ready`、期限切れ・無しは 404
+//!   `X-Accel-Buffering: no`）。未完了は 409 `not_ready`、期限切れ・無しは 404。最後のバイトまで
+//!   送り出したら受け取り済みの印を置く。zip の名前は組の名前と形式（`<組> (MP3 320k).zip`）
+//! - `DELETE /api/downloads/{job_id}`: 終わったダウンロードの行とファイルを消す（[`remove`]）
 //!
 //! `AppState::downloads` が無ければすべて 503
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -25,7 +31,8 @@ use crate::db::downloads::{self as dbdl, DownloadRow};
 use crate::db::jobs::{self as dbjobs, Job, JobState, JobType};
 use crate::db::now_epoch;
 use crate::domain::download::{
-    action_for, estimate_bytes, resolve_bitrate, Action, Format, SizeInput,
+    action_for, download_label, estimate_bytes, resolve_bitrate, zip_file_name, Action, Format,
+    SizeInput,
 };
 use crate::domain::selection::SelectionBody;
 use crate::domain::tags::Codec;
@@ -244,10 +251,17 @@ pub async fn create(
         .map(|r| r.id)
         .filter(|id| seen.insert(*id))
         .collect();
+    let label_ids = track_ids.clone();
+    let label_rows = state
+        .db
+        .read(move |c| dbdl::label_rows(c, &label_ids))
+        .await?;
+    let tracks: Vec<_> = label_rows.iter().map(|r| r.as_label_track()).collect();
     let job = new_download_job(&DownloadPayload {
         track_ids,
         format: body.format,
         bitrate,
+        label: download_label(&tracks),
     });
     let id = state
         .db
@@ -266,6 +280,8 @@ pub struct ListItem {
     pub total: Option<i64>,
     pub format: Option<Format>,
     pub bitrate: Option<u32>,
+    /// 組の名前（この項を足す前のジョブは null）
+    pub label: Option<String>,
     pub tracks: usize,
     pub created_at: i64,
     pub finished_at: Option<i64>,
@@ -275,6 +291,8 @@ pub struct ListItem {
     pub bytes: Option<u64>,
     /// 完了・期限内・zip がある
     pub available: bool,
+    /// `/file` が最後のバイトまで送り出したことがある（目安。ブラウザが保存し終えたかは分からない）
+    pub received: bool,
     /// 失敗の理由
     pub error: Option<String>,
 }
@@ -332,12 +350,14 @@ pub async fn list(State(state): State<AppState>) -> Result<Response, ApiError> {
                     total: job.total,
                     format: payload.as_ref().map(|p| p.format),
                     bitrate: payload.as_ref().and_then(|p| p.bitrate),
+                    label: payload.as_ref().and_then(|p| p.label.clone()),
                     tracks: payload.as_ref().map_or(0, |p| p.track_ids.len()),
                     created_at: job.created_at,
                     finished_at: job.finished_at,
                     expires_at: expires,
                     bytes,
                     available,
+                    received: available && store.is_received(job.id),
                     error: match job.state {
                         JobState::Failed => job.last_error,
                         _ => None,
@@ -349,6 +369,40 @@ pub async fn list(State(state): State<AppState>) -> Result<Response, ApiError> {
     .await
     .map_err(|e| ApiError::Internal(format!("一覧のタスクが異常終了: {e}")))?;
     Ok(Json(ListResponse { items }).into_response())
+}
+
+/// `DELETE /api/downloads/{job_id}`: 終わった（完了・失敗・取り消し）ダウンロードを消す。ジョブ行を消して
+/// から置き場のファイル（zip・作成中・受け取り済みの印）を消す。待ち・実行中は 409 `not_terminal`、
+/// download 以外・無いものは 404。ファイルを消せなかったときも行は消えている（残りは期限切れの掃除が消す）
+pub async fn remove(
+    State(state): State<AppState>,
+    Path(job_id): Path<i64>,
+) -> Result<Response, ApiError> {
+    let store = match store_of(&state) {
+        Ok(s) => s,
+        Err(r) => return Ok(*r),
+    };
+    let job = state.db.read(move |c| dbjobs::get(c, job_id)).await?;
+    if !job.is_some_and(|j| j.job_type == JobType::Download) {
+        return Ok(error_response(StatusCode::NOT_FOUND, "not_found"));
+    }
+    // 行を先に消す（終端のときだけ消える）。消えた後なら、走り出したジョブのファイルを消すことは無い
+    match state.jobs.remove(job_id).await? {
+        dbjobs::DeleteOutcome::Deleted => {}
+        dbjobs::DeleteOutcome::NotFound => {
+            return Ok(error_response(StatusCode::NOT_FOUND, "not_found"))
+        }
+        dbjobs::DeleteOutcome::NotTerminal => {
+            return Ok(error_response(StatusCode::CONFLICT, "not_terminal"))
+        }
+    }
+    let removed = tokio::task::spawn_blocking(move || store.remove_job_files(job_id))
+        .await
+        .map_err(|e| ApiError::Internal(format!("削除のタスクが異常終了: {e}")))?;
+    if let Err(e) = removed {
+        tracing::warn!(job_id, error = %e, "ダウンロードのファイルを消せない（期限切れの掃除に任せる）");
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 pub async fn file(
@@ -372,9 +426,9 @@ pub async fn file(
     if expires_at(&job, retention_secs(&state)).is_none_or(|e| now >= e) {
         return Ok(error_response(StatusCode::NOT_FOUND, "not_found"));
     }
-    let format = serde_json::from_value::<DownloadPayload>(job.payload.clone())
-        .map(|p| p.format)
+    let payload = serde_json::from_value::<DownloadPayload>(job.payload.clone())
         .map_err(|e| ApiError::Internal(format!("download の payload が読めない: {e}")))?;
+    let format = payload.format;
     // 置き場のパスはジョブ id だけから作る（利用者の文字列を混ぜない）
     let path = store.zip_path(job_id);
     let opened =
@@ -411,22 +465,36 @@ pub async fn file(
     let finished = job.finished_at.unwrap_or(0);
     let etag = HeaderValue::from_str(&format!("\"download-{job_id}-{finished}-{size}\""))
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let mut res = ranged_body(
-        file,
-        size,
-        range,
-        etag,
-        "application/zip",
-        method == Method::HEAD,
-    )?;
-    let fmt = serde_json::to_value(format)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_default();
-    let disposition = format!(
-        "attachment; filename*=UTF-8''{}",
-        percent_encode(&format!("spindle-{fmt}-{job_id}.zip"))
-    );
+    let head = method == Method::HEAD;
+    // 最後のバイトまで含む応答か（途中から再開した Range でもよい）
+    let reaches_end = !head && size > 0 && range.is_none_or(|(_, end)| end + 1 == size);
+    let res = ranged_body(file, size, range, etag, "application/zip", head)?;
+    let mut res = if reaches_end {
+        res.map(|body| {
+            Body::from_stream(NotifyOnEnd::new(
+                body.into_data_stream(),
+                Box::new(move || {
+                    // 小さなファイルを 1 つ作るだけ。失敗しても配信には響かせない
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(e) = store.mark_received(job_id) {
+                            tracing::warn!(job_id, error = %e, "受け取り済みの印を置けない");
+                        }
+                    });
+                }),
+            ))
+        })
+    } else {
+        res
+    };
+    let name =
+        zip_file_name(payload.label.as_deref(), format, payload.bitrate).unwrap_or_else(|| {
+            let fmt = serde_json::to_value(format)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            format!("spindle-{fmt}-{job_id}.zip")
+        });
+    let disposition = format!("attachment; filename*=UTF-8''{}", percent_encode(&name));
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_DISPOSITION,
@@ -435,4 +503,41 @@ pub async fn file(
     // nginx（Nginx Proxy Manager）に数 GB を一度ディスクへ溜めさせない
     h.insert("x-accel-buffering", HeaderValue::from_static("no"));
     Ok(res)
+}
+
+/// 本文を最後まで読み出したら（エラーも切断も無く EOF に達したら）一度だけ `on_end` を呼ぶ。
+/// 途中で drop された（切断）・読み出しのエラーで終わったときは呼ばない
+struct NotifyOnEnd<S> {
+    inner: S,
+    on_end: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl<S> NotifyOnEnd<S> {
+    fn new(inner: S, on_end: Box<dyn FnOnce() + Send>) -> Self {
+        Self {
+            inner,
+            on_end: Some(on_end),
+        }
+    }
+}
+
+impl<S> futures_core::Stream for NotifyOnEnd<S>
+where
+    S: futures_core::Stream<Item = Result<Bytes, axum::Error>> + Unpin,
+{
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = std::task::ready!(Pin::new(&mut self.inner).poll_next(cx));
+        match &item {
+            None => {
+                if let Some(f) = self.on_end.take() {
+                    f();
+                }
+            }
+            Some(Err(_)) => self.on_end = None,
+            Some(Ok(_)) => {}
+        }
+        Poll::Ready(item)
+    }
 }

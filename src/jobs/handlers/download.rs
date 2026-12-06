@@ -49,6 +49,8 @@ const DEDUP_PREFIX: &str = "download:";
 const TMP_PREFIX: &str = "spindle-download-";
 /// 作成中の zip の接尾辞
 const PART_SUFFIX: &str = ".part";
+/// 受け取り済みの印の接尾辞（`<job_id>.received`）
+const RECEIVED_SUFFIX: &str = ".received";
 
 /// 飛ばした理由
 const MISSING: &str = "見つからない";
@@ -64,6 +66,9 @@ pub struct DownloadPayload {
     /// kbps（flac / wav は無し。非可逆で無ければ既定値）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate: Option<u32>,
+    /// 組の名前（投入時に選択の中身から決める。一覧と zip の名前に使う）。この項を足す前のジョブは無し
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// ダウンロードジョブ。dedup_key は毎回の乱数（同じ選択を 2 回押せば 2 つできる）
@@ -120,6 +125,49 @@ impl DownloadStore {
 
     pub fn part_path(&self, job_id: i64) -> PathBuf {
         self.dir.join(format!("{job_id}.zip{PART_SUFFIX}"))
+    }
+
+    /// 受け取り済みの印（`/file` が最後のバイトまで送り出したら置く空のファイル）
+    pub fn received_path(&self, job_id: i64) -> PathBuf {
+        self.dir.join(format!("{job_id}{RECEIVED_SUFFIX}"))
+    }
+
+    /// 受け取り済みの印を置く（既にあればそのまま）
+    pub fn mark_received(&self, job_id: i64) -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.received_path(job_id))
+            .map(drop)
+    }
+
+    /// 受け取り済みの印があるか（通常ファイルのときだけ）
+    pub fn is_received(&self, job_id: i64) -> bool {
+        std::fs::symlink_metadata(self.received_path(job_id)).is_ok_and(|m| m.is_file())
+    }
+
+    /// このジョブの置き場のファイル（zip・作成中・受け取り済みの印）を消す（利用者の削除）。
+    /// 消した zip のバイト数。どれかが消せなければ Err（残りも試す）
+    pub fn remove_job_files(&self, job_id: i64) -> io::Result<u64> {
+        let zip = self.zip_path(job_id);
+        let bytes = std::fs::symlink_metadata(&zip)
+            .ok()
+            .filter(|m| m.is_file())
+            .map_or(0, |m| m.len());
+        let mut first_err = None;
+        for p in [zip, self.part_path(job_id), self.received_path(job_id)] {
+            if let Err(e) = remove_if_exists(&p) {
+                tracing::warn!(path = %p.display(), error = %e, "ダウンロードのファイルを消せない");
+                first_err.get_or_insert(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(bytes),
+        }
     }
 
     fn tmp_path(&self, ext: &str) -> PathBuf {
@@ -193,7 +241,15 @@ impl DownloadStore {
         remove: impl Fn(&Path) -> io::Result<bool>,
     ) -> io::Result<(usize, u64)> {
         let (mut n, mut bytes) = (0, 0u64);
+        let mut markers = Vec::new();
         for (name, md, path) in self.files()? {
+            if let Some(id) = name
+                .strip_suffix(RECEIVED_SUFFIX)
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                markers.push((id, path));
+                continue;
+            }
             let Some(id) = name
                 .strip_suffix(".zip")
                 .and_then(|s| s.parse::<i64>().ok())
@@ -225,6 +281,15 @@ impl DownloadStore {
                 Err(e) => {
                     tracing::warn!(path = %path.display(), error = %e, "期限切れのダウンロードを消せない");
                 }
+            }
+        }
+        // zip の無くなった受け取り済みの印（数えない）
+        for (id, path) in markers {
+            if live_job_ids.contains(&id) || self.zip_path(id).exists() {
+                continue;
+            }
+            if let Err(e) = remove(&path) {
+                tracing::warn!(path = %path.display(), error = %e, "受け取り済みの印を消せない");
             }
         }
         Ok((n, bytes))
@@ -741,5 +806,46 @@ mod tests {
         let a = random_hex(16);
         assert_eq!(a.len(), 32);
         assert_ne!(a, random_hex(16));
+    }
+    #[test]
+    fn received_marker_roundtrip_and_removed_with_job_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DownloadStore::new(dir.path().to_path_buf());
+        std::fs::write(store.zip_path(5), b"abcdef").unwrap();
+        std::fs::write(store.part_path(5), b"x").unwrap();
+        assert!(!store.is_received(5));
+        store.mark_received(5).unwrap();
+        store.mark_received(5).unwrap(); // 2 回目もよい
+        assert!(store.is_received(5));
+        assert_eq!(store.remove_job_files(5).unwrap(), 6);
+        assert!(!store.zip_path(5).exists());
+        assert!(!store.part_path(5).exists());
+        assert!(!store.is_received(5));
+        // 何も無くてもよい
+        assert_eq!(store.remove_job_files(5).unwrap(), 0);
+    }
+
+    #[test]
+    fn remove_expired_drops_orphan_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DownloadStore::new(dir.path().to_path_buf());
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        // 1: 期限切れの zip と印 → 両方消える。2: 期限内の zip と印 → 残る。3: zip の無い印 → 消える
+        for id in [1, 2] {
+            std::fs::write(store.zip_path(id), b"ab").unwrap();
+            store.mark_received(id).unwrap();
+        }
+        File::options()
+            .write(true)
+            .open(store.zip_path(1))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        store.mark_received(3).unwrap();
+        let res = store.remove_expired(now_epoch() - 3600, &HashSet::new());
+        assert_eq!(res.unwrap(), (1, 2));
+        assert!(!store.zip_path(1).exists() && !store.is_received(1));
+        assert!(store.zip_path(2).exists() && store.is_received(2));
+        assert!(!store.is_received(3));
     }
 }
