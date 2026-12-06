@@ -545,3 +545,239 @@ async fn file_rejects_other_job_types() {
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["error"], "not_found");
 }
+
+impl App {
+    async fn delete(&self, c: &str, uri: &str) -> (StatusCode, Value) {
+        let r = req(Method::DELETE, uri)
+            .header(header::COOKIE, c)
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap();
+        let res = self.router.clone().oneshot(r).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn list_item(&self, c: &str, id: i64) -> Value {
+        let (st, _, body) = self.get(c, "/api/downloads", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["job_id"] == id)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+}
+
+/// 受け取り済みの印は spawn_blocking で置くので、少し待つ
+async fn wait_received(store: &DownloadStore, id: i64) -> bool {
+    for _ in 0..100 {
+        if store.is_received(id) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn create_sets_label_from_selection() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let a = app.add_track(1, "flac", false);
+    let b = app.add_track(2, "flac", false);
+    let conn = app.conn();
+    conn.execute(
+        "INSERT INTO albums (id, rel_dir, rel_dir_key, album, albumartist) VALUES (7, 'A', 'a', 'Alb', 'Art')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE tracks SET album_id = 7, album = 'Alb', albumartist = 'Art' WHERE id IN (?1, ?2)",
+        params![a, b],
+    )
+    .unwrap();
+    let (st, v) = app
+        .post(
+            &c,
+            "/api/downloads/preview",
+            json!({"selection": {"ids": [a, b]}, "format": "mp3"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let token = v["selection_token"].as_str().unwrap().to_owned();
+    let (st, v) = app
+        .post(
+            &c,
+            "/api/downloads",
+            json!({"selection_token": token, "format": "mp3"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+    let id = v["job_id"].as_i64().unwrap();
+    let item = app.list_item(&c, id).await;
+    assert_eq!(item["label"], "Alb — Art", "{item}");
+    assert_eq!(item["received"], false);
+}
+
+#[tokio::test]
+async fn file_names_zip_by_label() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let conn = app.conn();
+    conn.execute(
+        "INSERT INTO jobs (type, payload, state, created_at, finished_at)
+         VALUES ('download', ?1, 'done', ?2, ?2)",
+        params![
+            json!({"track_ids": [1], "format": "aac", "bitrate": 256, "label": "A/B ほか 2 アルバム"})
+                .to_string(),
+            now_epoch() - 60
+        ],
+    )
+    .unwrap();
+    let id = conn.last_insert_rowid();
+    std::fs::write(app.store.zip_path(id), b"zz").unwrap();
+    let (st, h, _) = app
+        .get(&c, &format!("/api/downloads/{id}/file"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let d = h[header::CONTENT_DISPOSITION].to_str().unwrap();
+    let encoded = d.strip_prefix("attachment; filename*=UTF-8''").unwrap();
+    let name = percent_decode(encoded);
+    assert_eq!(name, "A_B ほか 2 アルバム (AAC 256k).zip");
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+#[tokio::test]
+async fn file_marks_received_only_when_reaching_end() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let id = app.add_job("done", Some(now_epoch() - 60), None);
+    let data: Vec<u8> = (0..100u8).collect();
+    std::fs::write(app.store.zip_path(id), &data).unwrap();
+    let uri = format!("/api/downloads/{id}/file");
+
+    // 途中までの Range と HEAD では印を置かない
+    let (st, _, _) = app.get(&c, &uri, Some("bytes=0-9")).await;
+    assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+    let r = req(Method::HEAD, &uri)
+        .header(header::COOKIE, &c)
+        .body(Body::empty())
+        .unwrap();
+    let res = app.router.clone().oneshot(r).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let _ = res.into_body().collect().await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!app.store.is_received(id));
+    assert_eq!(app.list_item(&c, id).await["received"], false);
+
+    // 途中から最後までの Range（再開）なら置く
+    let (st, _, body) = app.get(&c, &uri, Some("bytes=90-")).await;
+    assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body, &data[90..]);
+    assert!(wait_received(&app.store, id).await);
+    assert_eq!(app.list_item(&c, id).await["received"], true);
+}
+
+#[tokio::test]
+async fn file_marks_received_on_full_get() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let id = app.add_job("done", Some(now_epoch() - 60), None);
+    std::fs::write(app.store.zip_path(id), b"0123456789").unwrap();
+    let (st, _, _) = app
+        .get(&c, &format!("/api/downloads/{id}/file"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(wait_received(&app.store, id).await);
+}
+
+#[tokio::test]
+async fn delete_removes_row_and_files() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let now = now_epoch();
+    let done = app.add_job("done", Some(now - 60), None);
+    std::fs::write(app.store.zip_path(done), b"zz").unwrap();
+    app.store.mark_received(done).unwrap();
+    let (st, _) = app.delete(&c, &format!("/api/downloads/{done}")).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(!app.store.zip_path(done).exists());
+    assert!(!app.store.is_received(done));
+    assert_eq!(app.list_item(&c, done).await, Value::Null);
+    let n: i64 = app
+        .conn()
+        .query_row("SELECT count(*) FROM jobs WHERE id = ?1", [done], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(n, 0);
+    // 2 回目は無い
+    let (st, v) = app.delete(&c, &format!("/api/downloads/{done}")).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(v["error"], "not_found");
+
+    // 失敗・取り消しも消せる
+    let failed = app.add_job("failed", Some(now - 10), Some("x"));
+    let (st, _) = app.delete(&c, &format!("/api/downloads/{failed}")).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let cancelled = app.add_job("cancelled", Some(now - 10), None);
+    let (st, _) = app.delete(&c, &format!("/api/downloads/{cancelled}")).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn delete_rejects_live_and_other_types() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let queued = app.add_job("queued", None, None);
+    std::fs::write(app.store.part_path(queued), b"x").unwrap();
+    let (st, v) = app.delete(&c, &format!("/api/downloads/{queued}")).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(v["error"], "not_terminal");
+    assert!(
+        app.store.part_path(queued).exists(),
+        "作成中のものは消さない"
+    );
+
+    let conn = app.conn();
+    conn.execute(
+        "INSERT INTO jobs (type, payload, state, created_at, finished_at)
+         VALUES ('scan', '{}', 'done', ?1, ?1)",
+        params![now_epoch() - 60],
+    )
+    .unwrap();
+    let scan = conn.last_insert_rowid();
+    let (st, _) = app.delete(&c, &format!("/api/downloads/{scan}")).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let n: i64 = conn
+        .query_row("SELECT count(*) FROM jobs WHERE id = ?1", [scan], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(n, 1, "別種別のジョブは消さない");
+    let (st, _) = app.delete(&c, "/api/downloads/99999").await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}

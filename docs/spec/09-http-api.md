@@ -363,13 +363,17 @@ POST   /api/downloads                             { selection_token, format, bit
                                                   何度でも作れる）。見つからない曲を除いて download ジョブを投入する。409 `preview_stale`（token が
                                                   切れた・download の token でない）| 409 `no_changes`（落とせる曲が無い）| 422 `over_limit`
                                                   （`[download].max_tracks` / `max_bytes` を超える。message 付き）
-GET    /api/downloads                             → { items: [{ job_id, state, done, total, format, bitrate, tracks, created_at, finished_at,
-                                                  expires_at（done のとき finished_at + retention_hours）, bytes（zip の大きさ。無ければ null）,
-                                                  available（完了・期限内・zip がある）, error（failed の理由）}] }。待ち・実行中と、
+GET    /api/downloads                             → { items: [{ job_id, state, done, total, format, bitrate, label（組の名前。古いジョブは
+                                                  null）, tracks, created_at, finished_at, expires_at（done のとき finished_at + retention_hours）,
+                                                  bytes（zip の大きさ。無ければ null）, available（完了・期限内・zip がある）, received（最後の
+                                                  バイトまで送り出したことがある。目安）, error（failed の理由）}] }。待ち・実行中と、
                                                   `[download].retention_hours` 以内に終わった download ジョブ。新しい順
 GET    /api/downloads/:job_id/file                zip を返す（Range・HEAD 対応。`Content-Disposition: attachment; filename*=UTF-8''
-                                                  spindle-<format>-<job_id>.zip`、`X-Accel-Buffering: no`）。未完了は 409 `not_ready`、
-                                                  download 以外のジョブ・期限切れ・zip が無ければ 404。取り消し・片付けは /api/jobs の API
+                                                  <組の名前> (<形式> <ビットレート>k).zip`（組の名前が無ければ spindle-<format>-<job_id>.zip）、
+                                                  `X-Accel-Buffering: no`）。最後のバイトまで送り出したら受け取り済みの印を置く。未完了は
+                                                  409 `not_ready`、download 以外のジョブ・期限切れ・zip が無ければ 404。取り消しは /api/jobs の API
+DELETE /api/downloads/:job_id                     → 204。終わった（done / failed / cancelled）ダウンロードのジョブ行と置き場のファイル（zip・
+                                                  作成中・受け取り済みの印）を消す。待ち・実行中は 409 `not_terminal`、download 以外・無いものは 404
 POST   /api/ytmusic/download                      { urls: [string] }（1 件以上、各 1〜2048 文字）。URL ごとに ytdl ジョブを投入
 POST   /api/ytmusic/lookup                        { urls: [string] }（200 件まで）→ { items: [{ url, kind: video|playlist|other|invalid,
                                                    video_url?, located?: { location: library|inbox, path }, list_id?, subscription?: { id, albumartist, album } }] }

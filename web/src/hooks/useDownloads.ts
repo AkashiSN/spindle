@@ -11,12 +11,22 @@
 //   SSE を取りこぼしたときは一覧を引き直したときに同じ判定をする
 // - job イベントには種別が無いので、一覧に載っている・このタブで始めた id だけを見る。進捗はその場で
 //   書き換え、終端で一覧を引き直す
+// - 「受け取り済み」はイベントが無いので、このタブで取得を始めたものが変わるまで見ている間だけ一覧を引き直す
+// - [削除]（終わった行）は `DELETE /api/downloads/:id`。行と zip を消す。既に無ければ黙って一覧から外す
 // - App から画面に関わらず onJob を受ける（ライブラリ以外を見ていても、タブが見えていれば落とす）
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, apiFetch, apiPost, parseErrorBody } from '../api/client'
 import type { DownloadFormat, DownloadItem, DownloadList, DownloadPreview, JobEvent } from '../api/types'
-import { defaultBitrate, fileUrl, FORMATS, previewKey, settleAutoDownload, staleApplies } from '../lib/download'
+import {
+  defaultBitrate,
+  fileUrl,
+  FORMATS,
+  previewKey,
+  receivedPending,
+  settleAutoDownload,
+  staleApplies,
+} from '../lib/download'
 import { operationErrorMessage } from '../lib/operations'
 import type { Selection } from '../lib/selection'
 import { toSelectionBody } from '../lib/selection'
@@ -49,6 +59,8 @@ export type Downloads = {
   /** [ダウンロードを準備]。preview の token でジョブを入れる */
   start: () => Promise<void>
   cancel: (jobId: number) => Promise<void>
+  /** 終わった行を消す（[削除]。zip も消える） */
+  remove: (jobId: number) => Promise<void>
   /** できた zip を落とす（[ダウンロード]） */
   fetchFile: (jobId: number) => void
   onJob: (e: JobEvent) => void
@@ -56,6 +68,8 @@ export type Downloads = {
 }
 
 const PREVIEW_DELAY_MS = 250
+const RECEIVED_POLL_MS = 10_000
+const RECEIVED_POLL_MAX_MS = 60 * 60 * 1000
 const TERMINAL = new Set(['done', 'failed', 'cancelled'])
 
 const isFormat = (v: unknown): v is DownloadFormat => FORMATS.includes(v as DownloadFormat)
@@ -82,6 +96,9 @@ export function useDownloads(selection: Selection): Downloads {
   // 自動ダウンロードを決め済み（落とした・見えていなかったので落とさない・手で落とした）の id
   const settled = useRef(new Set<number>())
   const known = useRef(new Set<number>())
+  // このタブで取得を始めてから RECEIVED_POLL_MAX_MS 経っていない id。「受け取り済み」に変わるまで一覧を引き直す
+  const [watching, setWatching] = useState<ReadonlySet<number>>(() => new Set())
+  const watchTimers = useRef(new Map<number, number>())
   const listSeq = useRef(0)
 
   const sel = useMemo(() => toSelectionBody(selection), [selection])
@@ -133,6 +150,21 @@ export function useDownloads(selection: Selection): Downloads {
 
   const fetchFile = useCallback((jobId: number) => {
     settled.current.add(jobId)
+    setWatching((w) => new Set(w).add(jobId))
+    // 期限は独立したタイマーで外す（一覧の取得が失敗し続けてもポーリングが止まる）
+    const old = watchTimers.current.get(jobId)
+    if (old != null) window.clearTimeout(old)
+    watchTimers.current.set(
+      jobId,
+      window.setTimeout(() => {
+        watchTimers.current.delete(jobId)
+        setWatching((w) => {
+          const next = new Set(w)
+          next.delete(jobId)
+          return next
+        })
+      }, RECEIVED_POLL_MAX_MS),
+    )
     const a = document.createElement('a')
     a.href = fileUrl(jobId)
     a.download = ''
@@ -166,6 +198,23 @@ export function useDownloads(selection: Selection): Downloads {
   useEffect(() => {
     if (shown) refresh()
   }, [shown, refresh])
+
+  // 受け取り済みの印はサーバが送り終えたときに置くだけでイベントが無いので、このタブで取得を始めたものが
+  // 「受け取り済み」になるまで、見ている間だけ間を置いて一覧を引き直す（取得から RECEIVED_POLL_MAX_MS まで）
+  const waitingReceived = shown && items != null && items.some((i) => receivedPending(i, watching.has(i.job_id)))
+  useEffect(() => {
+    if (!waitingReceived) return
+    const timer = window.setInterval(refresh, RECEIVED_POLL_MS)
+    return () => window.clearInterval(timer)
+  }, [waitingReceived, refresh])
+
+  useEffect(() => {
+    const timers = watchTimers.current
+    return () => {
+      for (const t of timers.values()) window.clearTimeout(t)
+      timers.clear()
+    }
+  }, [])
 
   const onJob = useCallback(
     (e: JobEvent) => {
@@ -235,6 +284,34 @@ export function useDownloads(selection: Selection): Downloads {
     [refresh],
   )
 
+  const remove = useCallback(
+    async (jobId: number) => {
+      try {
+        await apiFetch<void>(`/api/downloads/${jobId}`, { method: 'DELETE' })
+        // 消した行はすぐ外す（一覧の引き直しを待たない）。id は再利用されうるので覚えていたことも忘れる
+        for (const s of [startedHere.current, settled.current, known.current]) s.delete(jobId)
+        setWatching((w) => {
+          const next = new Set(w)
+          next.delete(jobId)
+          return next
+        })
+        setItems((list) => (list == null ? list : list.filter((i) => i.job_id !== jobId)))
+      } catch (e) {
+        setError(
+          e instanceof ApiError && e.code === 'not_terminal'
+            ? `#${jobId}: 準備中なので消せない。先に取り消してください`
+            : e instanceof ApiError && e.code === 'not_found'
+              ? null
+              : e instanceof Error
+                ? e.message
+                : String(e),
+        )
+      }
+      refresh()
+    },
+    [refresh],
+  )
+
   const clearMessages = useCallback(() => {
     setError(null)
     setNotice(null)
@@ -259,6 +336,7 @@ export function useDownloads(selection: Selection): Downloads {
     clearMessages,
     start,
     cancel,
+    remove,
     fetchFile,
     onJob,
     refresh,

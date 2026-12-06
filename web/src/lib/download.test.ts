@@ -3,8 +3,11 @@ import {
   BITRATES,
   downloadBlocked,
   expiryLabel,
+  dayTime,
   itemLabel,
+  itemRemovable,
   itemStatus,
+  receivedPending,
   previewBlocked,
   previewKey,
   previewSummary,
@@ -74,6 +77,36 @@ describe('itemLabel', () => {
     expect(itemLabel({ format: 'flac', bitrate: null, tracks: 8 })).toBe('FLAC · 8 曲')
     expect(itemLabel({ format: 'wav', bitrate: null, tracks: 3 })).toBe('WAV · 3 曲')
   })
+  it('組の名前と作った時刻を添える', () => {
+    const now = new Date(2026, 11, 6, 15, 0).getTime() / 1000
+    const at = new Date(2026, 11, 6, 14, 5).getTime() / 1000
+    expect(
+      itemLabel({ label: 'A ほか 2 アルバム', format: 'mp3', bitrate: 320, tracks: 12, created_at: at }, now),
+    ).toBe('A ほか 2 アルバム · MP3 320k · 12 曲 · 今日 14:05')
+    expect(itemLabel({ label: null, format: 'flac', bitrate: null, tracks: 1, created_at: at }, now)).toBe(
+      'FLAC · 1 曲 · 今日 14:05',
+    )
+  })
+})
+
+describe('dayTime', () => {
+  const now = new Date(2026, 11, 6, 10, 0).getTime() / 1000
+  it('今日・明日・昨日・それ以外は月日', () => {
+    expect(dayTime(new Date(2026, 11, 6, 9, 3).getTime() / 1000, now)).toBe('今日 09:03')
+    expect(dayTime(new Date(2026, 11, 7, 23, 59).getTime() / 1000, now)).toBe('明日 23:59')
+    expect(dayTime(new Date(2026, 11, 5, 0, 0).getTime() / 1000, now)).toBe('昨日 00:00')
+    expect(dayTime(new Date(2026, 11, 1, 8, 0).getTime() / 1000, now)).toBe('12/1 08:00')
+  })
+})
+
+describe('itemRemovable', () => {
+  it('終わった行だけ消せる', () => {
+    expect(itemRemovable('done')).toBe(true)
+    expect(itemRemovable('failed')).toBe(true)
+    expect(itemRemovable('cancelled')).toBe(true)
+    expect(itemRemovable('queued')).toBe(false)
+    expect(itemRemovable('running')).toBe(false)
+  })
 })
 
 describe('previewSummary', () => {
@@ -122,6 +155,12 @@ describe('itemStatus', () => {
     expect(
       itemStatus({ ...base, state: 'done', bytes: 327155712, expires_at: exp, available: true }, now),
     ).toBe('準備完了 · 312.0 MB · 明日 14:02 まで')
+  })
+  it('最後まで送り出したものは受け取り済み', () => {
+    const exp = new Date(2026, 11, 6, 14, 2).getTime() / 1000
+    expect(
+      itemStatus({ ...base, state: 'done', bytes: 1024, expires_at: exp, available: true, received: true }, now),
+    ).toBe('受け取り済み · 1.0 KB · 明日 14:02 まで')
   })
   it('完了でも取れないものは期限切れ', () => {
     expect(itemStatus({ ...base, state: 'done' }, now)).toBe('期限切れ')
@@ -175,5 +214,17 @@ describe('staleApplies', () => {
     expect(staleApplies(k, previewKey(sel, 'aac', 256))).toBe(false)
     expect(staleApplies(k, previewKey(sel, 'mp3', 256))).toBe(false)
     expect(staleApplies(k, previewKey(null, 'mp3', 320))).toBe(false)
+  })
+})
+
+describe('receivedPending', () => {
+  const it0 = { available: true, received: false }
+  it('見張っている行で受け取り済みでなければ待つ', () => {
+    expect(receivedPending(it0, true)).toBe(true)
+  })
+  it('見張っていない・受け取り済み・取れないなら待たない', () => {
+    expect(receivedPending(it0, false)).toBe(false)
+    expect(receivedPending({ available: true, received: true }, true)).toBe(false)
+    expect(receivedPending({ available: false, received: false }, true)).toBe(false)
   })
 })

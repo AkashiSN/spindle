@@ -38,6 +38,11 @@ fn subject_of_download() {
         dbjobs::subject_of(JobType::Download, &p, None, None, None).as_deref(),
         Some("FLAC · 1 曲")
     );
+    let p = serde_json::json!({"format":"wav","track_ids":[1,2],"label":"Alb — Art"});
+    assert_eq!(
+        dbjobs::subject_of(JobType::Download, &p, None, None, None).as_deref(),
+        Some("Alb — Art · WAV · 2 曲")
+    );
     let p = serde_json::json!({"format":"bogus","track_ids":[1]});
     assert_eq!(
         dbjobs::subject_of(JobType::Download, &p, None, None, None),
@@ -195,6 +200,7 @@ mod job {
                 track_ids: ids,
                 format,
                 bitrate,
+                label: None,
             }))
             .await
         }
@@ -600,6 +606,7 @@ mod job {
                     track_ids: vec![id],
                     format: Format::Flac,
                     bitrate: None,
+                    label: None,
                 })
                 .run_after(i64::MAX / 2),
             )
@@ -690,6 +697,7 @@ mod job {
             track_ids: vec![1, 2],
             format: Format::Opus,
             bitrate: Some(160),
+            label: None,
         };
         let conn = spindle::db::open_memory_connection().unwrap();
         let a = spindle::db::jobs::enqueue(&conn, &new_download_job(&p), 1)

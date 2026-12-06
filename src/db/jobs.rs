@@ -384,9 +384,14 @@ fn download_subject(payload: &serde_json::Value) -> Option<String> {
         .get("track_ids")
         .and_then(|v| v.as_array())
         .map_or(0, Vec::len);
-    Some(match payload.get("bitrate").and_then(|v| v.as_u64()) {
+    let spec = match payload.get("bitrate").and_then(|v| v.as_u64()) {
         Some(k) => format!("{} {k}k · {count} 曲", format.label()),
         None => format!("{} · {count} 曲", format.label()),
+    };
+    // 組の名前があれば前に付ける（`アルバム — アーティスト · MP3 320k · 3 曲`）
+    Some(match payload.get("label").and_then(|v| v.as_str()) {
+        Some(l) if !l.is_empty() => format!("{l} · {spec}"),
+        _ => spec,
     })
 }
 

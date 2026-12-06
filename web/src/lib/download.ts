@@ -104,31 +104,50 @@ export function downloadBlocked(d: {
   return previewBlocked(d.preview)
 }
 
-export function itemLabel(i: { format: string; bitrate: number | null; tracks: number }): string {
+/** 一覧の 1 行目（`アルバム ほか 2 アルバム · MP3 320k · 12 曲 · 今日 14:05`）。組の名前が無ければ形式から */
+export function itemLabel(
+  i: { label?: string | null; format: string; bitrate: number | null; tracks: number; created_at?: number },
+  now?: number,
+): string {
   const name = FORMAT_LABEL[i.format as DownloadFormat] ?? i.format
   const head = i.bitrate != null && hasBitrate(i.format) ? `${name} ${i.bitrate}k` : name
-  return `${head} · ${formatCount(i.tracks)} 曲`
+  const parts = [`${head} · ${formatCount(i.tracks)} 曲`]
+  if (i.label != null && i.label !== '') parts.unshift(i.label)
+  if (i.created_at != null && now != null) parts.push(dayTime(i.created_at, now))
+  return parts.join(' · ')
 }
 
 const pad2 = (n: number) => String(n).padStart(2, '0')
 
-/** 期限の表示（「今日 23:05 まで」「明日 14:02 まで」「12/8 09:00 まで」）。時刻は epoch 秒 */
-export function expiryLabel(expiresAt: number, now: number): string {
-  const d = new Date(expiresAt * 1000)
+/** 「今日 23:05」「明日 14:02」「昨日 09:00」「12/8 09:00」。時刻は epoch 秒 */
+export function dayTime(at: number, now: number): string {
+  const d = new Date(at * 1000)
   const today = new Date(now * 1000)
   today.setHours(0, 0, 0, 0)
-  const tomorrow = new Date(today)
-  tomorrow.setDate(today.getDate() + 1)
   const day = new Date(d)
   day.setHours(0, 0, 0, 0)
+  const diff = Math.round((day.getTime() - today.getTime()) / 86400000)
   const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
-  const date =
-    day.getTime() === today.getTime()
-      ? '今日'
-      : day.getTime() === tomorrow.getTime()
-        ? '明日'
-        : `${d.getMonth() + 1}/${d.getDate()}`
-  return `${date} ${hm} まで`
+  const date = diff === 0 ? '今日' : diff === 1 ? '明日' : diff === -1 ? '昨日' : `${d.getMonth() + 1}/${d.getDate()}`
+  return `${date} ${hm}`
+}
+
+/** 期限の表示（「今日 23:05 まで」「明日 14:02 まで」「12/8 09:00 まで」）。時刻は epoch 秒 */
+export function expiryLabel(expiresAt: number, now: number): string {
+  return `${dayTime(expiresAt, now)} まで`
+}
+
+/**
+ * このタブで取得を始めた行（`watching`。取得から一定時間まで）が、まだ「受け取り済み」になっていないか
+ * （一覧を引き直して待つ）
+ */
+export function receivedPending(i: { available: boolean; received: boolean }, watching: boolean): boolean {
+  return watching && i.available && !i.received
+}
+
+/** 終わった（完了・失敗・取り消し）行。[削除] を出す */
+export function itemRemovable(state: string): boolean {
+  return state === 'done' || state === 'failed' || state === 'cancelled'
 }
 
 /** 「最近のダウンロード」の状態の欄 */
@@ -140,6 +159,7 @@ export function itemStatus(
     bytes: number | null
     expires_at: number | null
     available: boolean
+    received?: boolean
     error: string | null
   },
   now: number,
@@ -151,7 +171,7 @@ export function itemStatus(
       return i.done != null && i.total != null ? `準備中 ${formatCount(i.done)} / ${formatCount(i.total)}` : '準備中'
     case 'done': {
       if (!i.available) return '期限切れ'
-      const parts = ['準備完了']
+      const parts = [i.received ? '受け取り済み' : '準備完了']
       if (i.bytes != null) parts.push(formatBytes(i.bytes))
       if (i.expires_at != null) parts.push(expiryLabel(i.expires_at, now))
       return parts.join(' · ')

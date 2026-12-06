@@ -70,6 +70,48 @@ pub fn load_rows(conn: &Connection, ids: &[i64]) -> Result<Vec<DownloadRow>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// 組の名前（[`crate::domain::download::download_label`]）に使う列
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelRow {
+    pub album_id: Option<i64>,
+    pub album: Option<String>,
+    pub albumartist: Option<String>,
+    pub title: Option<String>,
+    pub rel_path: String,
+}
+
+impl LabelRow {
+    pub fn as_label_track(&self) -> crate::domain::download::LabelTrack<'_> {
+        crate::domain::download::LabelTrack {
+            album_id: self.album_id,
+            album: self.album.as_deref(),
+            albumartist: self.albumartist.as_deref(),
+            title: self.title.as_deref(),
+            rel_path: &self.rel_path,
+        }
+    }
+}
+
+/// `ids` の組の名前の列を入力順で返す。存在しない id は落とす
+pub fn label_rows(conn: &Connection, ids: &[i64]) -> Result<Vec<LabelRow>> {
+    let json = serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_owned());
+    let mut stmt = conn.prepare_cached(
+        "SELECT t.album_id, t.album, t.albumartist, t.title, t.rel_path
+         FROM json_each(?1) j JOIN tracks t ON t.id = j.value
+         ORDER BY j.key",
+    )?;
+    let rows = stmt.query_map([json], |r| {
+        Ok(LabelRow {
+            album_id: r.get(0)?,
+            album: r.get(1)?,
+            albumartist: r.get(2)?,
+            title: r.get(3)?,
+            rel_path: r.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 /// ダウンロードのジョブ一覧。待ち・実行中と、`finished_since` 以降に終わったもの。新しい順
 pub fn list_jobs(conn: &Connection, finished_since: i64) -> Result<Vec<Job>> {
     let mut stmt = conn.prepare_cached(&format!(
@@ -173,5 +215,23 @@ mod tests {
         assert_eq!(jobs[0].state.as_str(), "running");
         assert_eq!(jobs[1].state.as_str(), "done");
         assert!(jobs.iter().all(|j| j.job_type == JobType::Download));
+    }
+    #[test]
+    fn label_rows_keep_order() {
+        let conn = open_memory_connection().unwrap();
+        add_track(&conn, 1, false);
+        add_track(&conn, 2, false);
+        conn.execute(
+            "UPDATE tracks SET album = 'Alb', albumartist = 'Art', title = 'T' WHERE id = 2",
+            [],
+        )
+        .unwrap();
+        let rows = label_rows(&conn, &[2, 99, 1]).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].album.as_deref(), Some("Alb"));
+        assert_eq!(rows[0].albumartist.as_deref(), Some("Art"));
+        assert_eq!(rows[0].title.as_deref(), Some("T"));
+        assert_eq!(rows[1].rel_path, "A/1.flac");
+        assert_eq!(rows[1].album, None);
     }
 }
