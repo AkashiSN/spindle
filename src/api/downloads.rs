@@ -371,9 +371,9 @@ pub async fn list(State(state): State<AppState>) -> Result<Response, ApiError> {
     Ok(Json(ListResponse { items }).into_response())
 }
 
-/// `DELETE /api/downloads/{job_id}`: 終わった（完了・失敗・取り消し）ダウンロードを消す。ジョブ行を消して
-/// から置き場のファイル（zip・作成中・受け取り済みの印）を消す。待ち・実行中は 409 `not_terminal`、
-/// download 以外・無いものは 404。ファイルを消せなかったときも行は消えている（残りは期限切れの掃除が消す）
+/// `DELETE /api/downloads/{job_id}`: 終わった（完了・失敗・取り消し）ダウンロードを消す。ジョブ行と
+/// 置き場のファイル（zip・作成中・受け取り済みの印）を消す。待ち・実行中は 409 `not_terminal`、
+/// download 以外・無いものは 404。ファイルを消せなかったときも行は消えている（残りは期限切れの掃除が消す。作りかけは起動時の掃除も消す）
 pub async fn remove(
     State(state): State<AppState>,
     Path(job_id): Path<i64>,
@@ -382,12 +382,27 @@ pub async fn remove(
         Ok(s) => s,
         Err(r) => return Ok(*r),
     };
-    let job = state.db.read(move |c| dbjobs::get(c, job_id)).await?;
-    if !job.is_some_and(|j| j.job_type == JobType::Download) {
-        return Ok(error_response(StatusCode::NOT_FOUND, "not_found"));
-    }
-    // 行を先に消す（終端のときだけ消える）。消えた後なら、走り出したジョブのファイルを消すことは無い
-    match state.jobs.remove(job_id).await? {
+    // 種別の確認・行の削除・ファイルの削除を書き込みのコネクションを握ったまま行う。jobs.id は
+    // AUTOINCREMENT でないので、行を消した後に手を離すと、同じ id の新しいジョブが投入されて
+    // そのファイルを消しうる（投入・再試行・状態の遷移はどれもこのコネクションを通る）
+    let outcome = state
+        .db
+        .write(move |c| {
+            let is_download = dbjobs::get(c, job_id)?.is_some_and(|j| j.job_type == JobType::Download);
+            if !is_download {
+                return Ok(dbjobs::DeleteOutcome::NotFound);
+            }
+            let outcome = dbjobs::delete_terminal(c, job_id)?;
+            if outcome == dbjobs::DeleteOutcome::Deleted {
+                // 置き場はコンテナの /tmp で、小さな unlink が 3 つだけ
+                if let Err(e) = store.remove_job_files(job_id) {
+                    tracing::warn!(job_id, error = %e, "ダウンロードのファイルを消せない（期限切れの掃除・起動時の掃除に任せる）");
+                }
+            }
+            Ok(outcome)
+        })
+        .await?;
+    match outcome {
         dbjobs::DeleteOutcome::Deleted => {}
         dbjobs::DeleteOutcome::NotFound => {
             return Ok(error_response(StatusCode::NOT_FOUND, "not_found"))
@@ -395,12 +410,6 @@ pub async fn remove(
         dbjobs::DeleteOutcome::NotTerminal => {
             return Ok(error_response(StatusCode::CONFLICT, "not_terminal"))
         }
-    }
-    let removed = tokio::task::spawn_blocking(move || store.remove_job_files(job_id))
-        .await
-        .map_err(|e| ApiError::Internal(format!("削除のタスクが異常終了: {e}")))?;
-    if let Err(e) = removed {
-        tracing::warn!(job_id, error = %e, "ダウンロードのファイルを消せない（期限切れの掃除に任せる）");
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -431,8 +440,8 @@ pub async fn file(
     let format = payload.format;
     // 置き場のパスはジョブ id だけから作る（利用者の文字列を混ぜない）
     let path = store.zip_path(job_id);
-    let opened =
-        tokio::task::spawn_blocking(move || -> std::io::Result<Option<(std::fs::File, u64)>> {
+    let opened = tokio::task::spawn_blocking(
+        move || -> std::io::Result<Option<(std::fs::File, u64, u64)>> {
             use std::os::unix::fs::OpenOptionsExt as _;
             // シンボリックリンクはたどらない（一覧の zip_size と同じく通常ファイルだけを配る）
             let file = match std::fs::File::options()
@@ -446,12 +455,14 @@ pub async fn file(
                 Err(e) => return Err(e),
             };
             let md = file.metadata()?;
-            Ok(md.is_file().then_some((file, md.len())))
-        })
-        .await
-        .map_err(|e| ApiError::Internal(format!("open タスクが異常終了: {e}")))?
-        .map_err(|e| ApiError::Internal(format!("zip を開けない: {e}")))?;
-    let Some((file, size)) = opened else {
+            use std::os::unix::fs::MetadataExt as _;
+            Ok(md.is_file().then_some((file, md.len(), md.ino())))
+        },
+    )
+    .await
+    .map_err(|e| ApiError::Internal(format!("open タスクが異常終了: {e}")))?
+    .map_err(|e| ApiError::Internal(format!("zip を開けない: {e}")))?;
+    let Some((file, size, inode)) = opened else {
         return Ok(error_response(StatusCode::NOT_FOUND, "not_found"));
     };
 
@@ -476,7 +487,8 @@ pub async fn file(
                 Box::new(move || {
                     // 小さなファイルを 1 つ作るだけ。失敗しても配信には響かせない
                     tokio::task::spawn_blocking(move || {
-                        if let Err(e) = store.mark_received(job_id) {
+                        // 送っている間に消された（同じ id の別の zip に変わった）なら置かない
+                        if let Err(e) = store.mark_received_if_same(job_id, inode) {
                             tracing::warn!(job_id, error = %e, "受け取り済みの印を置けない");
                         }
                     });

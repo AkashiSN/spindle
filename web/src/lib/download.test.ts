@@ -7,6 +7,7 @@ import {
   itemLabel,
   itemRemovable,
   itemStatus,
+  receivedPending,
   previewBlocked,
   previewKey,
   previewSummary,
@@ -213,5 +214,18 @@ describe('staleApplies', () => {
     expect(staleApplies(k, previewKey(sel, 'aac', 256))).toBe(false)
     expect(staleApplies(k, previewKey(sel, 'mp3', 256))).toBe(false)
     expect(staleApplies(k, previewKey(null, 'mp3', 320))).toBe(false)
+  })
+})
+
+describe('receivedPending', () => {
+  const it0 = { available: true, received: false }
+  it('取得を始めて受け取り済みでなく、期限内なら待つ', () => {
+    expect(receivedPending(it0, 1000, 5000, 10_000)).toBe(true)
+  })
+  it('始めていない・受け取り済み・取れない・期限を過ぎたら待たない', () => {
+    expect(receivedPending(it0, undefined, 5000, 10_000)).toBe(false)
+    expect(receivedPending({ available: true, received: true }, 1000, 5000, 10_000)).toBe(false)
+    expect(receivedPending({ available: false, received: false }, 1000, 5000, 10_000)).toBe(false)
+    expect(receivedPending(it0, 1000, 11_000, 10_000)).toBe(false)
   })
 })

@@ -137,6 +137,19 @@ export function expiryLabel(expiresAt: number, now: number): string {
   return `${dayTime(expiresAt, now)} まで`
 }
 
+/**
+ * このタブで取得を始めた行が、まだ「受け取り済み」になっていないか（一覧を引き直して待つ）。
+ * `fetchedAt` は取得を始めた時刻（ms。始めていなければ undefined）、`maxMs` を過ぎたら待たない
+ */
+export function receivedPending(
+  i: { available: boolean; received: boolean },
+  fetchedAt: number | undefined,
+  nowMs: number,
+  maxMs: number,
+): boolean {
+  return fetchedAt != null && i.available && !i.received && nowMs - fetchedAt < maxMs
+}
+
 /** 終わった（完了・失敗・取り消し）行。[削除] を出す */
 export function itemRemovable(state: string): boolean {
   return state === 'done' || state === 'failed' || state === 'cancelled'

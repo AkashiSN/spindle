@@ -144,6 +144,18 @@ impl DownloadStore {
             .map(drop)
     }
 
+    /// `<job_id>.zip` が inode `inode` の通常ファイルのままなら受け取り済みの印を置く。送っている間に
+    /// zip が消された・別のものに変わったときは置かない（Ok）
+    pub fn mark_received_if_same(&self, job_id: i64, inode: u64) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        match std::fs::symlink_metadata(self.zip_path(job_id)) {
+            Ok(m) if m.is_file() && m.ino() == inode => self.mark_received(job_id),
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// 受け取り済みの印があるか（通常ファイルのときだけ）
     pub fn is_received(&self, job_id: i64) -> bool {
         std::fs::symlink_metadata(self.received_path(job_id)).is_ok_and(|m| m.is_file())
@@ -224,7 +236,8 @@ impl DownloadStore {
     }
 
     /// `<id>.zip` のうち、mtime が `finished_before`（UNIX 秒）より古く、`live_job_ids`
-    /// （待ち・実行中）に無いものを消す。消した数とバイト数。
+    /// （待ち・実行中）に無いものを消す。消した数とバイト数。同じ条件の `<id>.zip.part`（数えない）と、
+    /// zip の無くなった `<id>.received`（数えない）も消す。
     /// 1 件消せなくても警告を出して残りを続ける（置き場を一覧できないときだけ Err）
     pub fn remove_expired(
         &self,
@@ -250,10 +263,20 @@ impl DownloadStore {
                 markers.push((id, path));
                 continue;
             }
-            let Some(id) = name
+            // `<id>.zip` は数える。`<id>.zip.part` は作りかけの残り（ガードが走らなかった・削除で消し損ねた）で、
+            // 同じ条件で消すが数えない
+            let (id, counted) = if let Some(id) = name
                 .strip_suffix(".zip")
                 .and_then(|s| s.parse::<i64>().ok())
-            else {
+            {
+                (id, true)
+            } else if let Some(id) = name
+                .strip_suffix(PART_SUFFIX)
+                .and_then(|s| s.strip_suffix(".zip"))
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                (id, false)
+            } else {
                 continue;
             };
             if live_job_ids.contains(&id) {
@@ -273,11 +296,11 @@ impl DownloadStore {
                 continue;
             }
             match remove(&path) {
-                Ok(true) => {
+                Ok(true) if counted => {
                     n += 1;
                     bytes += md.len();
                 }
-                Ok(false) => {}
+                Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(path = %path.display(), error = %e, "期限切れのダウンロードを消せない");
                 }
@@ -826,6 +849,27 @@ mod tests {
     }
 
     #[test]
+    fn mark_received_if_same_checks_inode() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store = DownloadStore::new(dir.path().to_path_buf());
+        std::fs::write(store.zip_path(1), b"a").unwrap();
+        let ino = std::fs::metadata(store.zip_path(1)).unwrap().ino();
+        // 消えた・作り直された zip には置かない
+        std::fs::remove_file(store.zip_path(1)).unwrap();
+        store.mark_received_if_same(1, ino).unwrap();
+        assert!(!store.is_received(1));
+        std::fs::write(store.zip_path(1), b"b").unwrap();
+        let other = std::fs::metadata(store.zip_path(1)).unwrap().ino();
+        store
+            .mark_received_if_same(1, other.wrapping_add(1))
+            .unwrap();
+        assert!(!store.is_received(1));
+        store.mark_received_if_same(1, other).unwrap();
+        assert!(store.is_received(1));
+    }
+
+    #[test]
     fn remove_expired_drops_orphan_markers() {
         let dir = tempfile::tempdir().unwrap();
         let store = DownloadStore::new(dir.path().to_path_buf());
@@ -842,8 +886,23 @@ mod tests {
             .set_modified(old)
             .unwrap();
         store.mark_received(3).unwrap();
-        let res = store.remove_expired(now_epoch() - 3600, &HashSet::new());
+        // 4: 古い作りかけ → 消える（数えない）。5: 新しい作りかけ → 残る。6: 古いが待ち・実行中 → 残る
+        for id in [4, 5, 6] {
+            std::fs::write(store.part_path(id), b"xyz").unwrap();
+        }
+        for id in [4, 6] {
+            File::options()
+                .write(true)
+                .open(store.part_path(id))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let res = store.remove_expired(now_epoch() - 3600, &HashSet::from([6]));
         assert_eq!(res.unwrap(), (1, 2));
+        assert!(!store.part_path(4).exists());
+        assert!(store.part_path(5).exists());
+        assert!(store.part_path(6).exists());
         assert!(!store.zip_path(1).exists() && !store.is_received(1));
         assert!(store.zip_path(2).exists() && store.is_received(2));
         assert!(!store.is_received(3));

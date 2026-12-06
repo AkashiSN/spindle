@@ -207,7 +207,7 @@ pub fn entry_names(rel_paths: &[&str], target: Format) -> Vec<String> {
     out
 }
 
-/// 組の名前を決めるための 1 曲（選択の順）
+/// 組の名前を決めるための 1 曲（曲の id 順。選択の解決順）
 #[derive(Debug, Clone, Copy)]
 pub struct LabelTrack<'a> {
     pub album_id: Option<i64>,
@@ -240,7 +240,7 @@ fn album_name(t: &LabelTrack<'_>) -> String {
 /// 「最近のダウンロード」と zip の名前に使う組の名前（D-118 追記）。
 ///
 /// - アルバム 1 つだけ: `アルバム — アルバムアーティスト`（アーティストが無ければアルバムだけ）
-/// - それ以外: 先頭（選択の順）のアルバム名か曲名に `ほか N アルバム` / `ほか N 曲` /
+/// - それ以外: 先頭（曲の id 順）のアルバム名か曲名に `ほか N アルバム` / `ほか N 曲` /
 ///   `ほか N アルバムと M 曲`
 ///
 /// アルバムに属さない曲は 1 曲ずつ数える。空なら None
