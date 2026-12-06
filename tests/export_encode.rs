@@ -30,6 +30,7 @@ async fn run(ffmpeg: &Path, src: &Path, spec: &ExportSpec, out: &Path) {
             File::open(src).unwrap(),
             spec,
             out,
+            None,
             &CancellationToken::new(),
         )
         .await

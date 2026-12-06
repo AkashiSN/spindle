@@ -81,6 +81,7 @@ mod job {
         DownloadStore, TestHook,
     };
     use spindle::jobs::{EnqueueResult, JobState, JobType, Jobs, NewJob, Registry};
+    use spindle::media::artwork::ArtworkStore;
     use spindle::media::export::ExportEncoder;
 
     macro_rules! require_ffmpeg {
@@ -102,20 +103,24 @@ mod job {
         scanner: Arc<Scanner>,
         library: Arc<RootDir>,
         store: Arc<DownloadStore>,
+        artwork: Arc<ArtworkStore>,
         shutdown: CancellationToken,
     }
 
     impl Env {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            for d in ["Library", "downloads"] {
+            for d in ["Library", "downloads", "thumbs"] {
                 std::fs::create_dir(dir.path().join(d)).unwrap();
             }
             let db_path = dir.path().join("spindle.db");
             let db = Arc::new(Db::open(&db_path).unwrap());
             let library = Arc::new(RootDir::open(&dir.path().join("Library")).unwrap());
             let jobs = Jobs::new(db.clone());
-            let scanner = Arc::new(Scanner::new(db.clone(), library.clone(), 2));
+            let artwork = Arc::new(ArtworkStore::new(dir.path().join("thumbs")));
+            let scanner = Arc::new(
+                Scanner::new(db.clone(), library.clone(), 2).with_artwork(artwork.clone()),
+            );
             let store = Arc::new(DownloadStore::new(dir.path().join("downloads")));
             Self {
                 dir,
@@ -125,6 +130,7 @@ mod job {
                 scanner,
                 library,
                 store,
+                artwork,
                 shutdown: CancellationToken::new(),
             }
         }
@@ -134,6 +140,7 @@ mod job {
                 self.library.clone(),
                 self.store.clone(),
                 ExportEncoder::new("ffmpeg"),
+                self.artwork.clone(),
                 self.db.clone(),
                 RETENTION,
             )
@@ -197,13 +204,36 @@ mod job {
         }
 
         async fn download(&self, ids: Vec<i64>, format: Format, bitrate: Option<u32>) -> i64 {
+            self.download_cover(ids, format, bitrate, false).await
+        }
+
+        async fn download_cover(
+            &self,
+            ids: Vec<i64>,
+            format: Format,
+            bitrate: Option<u32>,
+            cover: bool,
+        ) -> i64 {
             self.enqueue(new_download_job(&DownloadPayload {
                 track_ids: ids,
                 format,
                 bitrate,
                 label: None,
+                cover,
             }))
             .await
+        }
+
+        /// アルバムのフォルダに cover.png（1200×1200。ffmpeg で生成）を置く
+        fn add_cover(&self, dir: &str) {
+            let p = self.lib().join(dir).join("cover.png");
+            let st = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+                .args(["-i", "color=c=red:s=1200x1200", "-frames:v", "1"])
+                .arg(&p)
+                .status()
+                .unwrap();
+            assert!(st.success());
         }
 
         async fn wait_job(&self, id: i64) -> JobState {
@@ -318,6 +348,100 @@ mod job {
         );
     }
 
+    /// zip の 1 エントリの埋め込み画像（拡張子 `ext` として読む）
+    fn pictures_of(env: &Env, bytes: &[u8], ext: &str) -> Vec<lofty::picture::Picture> {
+        let p = env.dir.path().join(format!("entry.{ext}"));
+        std::fs::write(&p, bytes).unwrap();
+        let (_, pics) = spindle::domain::tags::read_audio_file_with_pictures(
+            std::fs::File::open(&p).unwrap(),
+            Some(ext),
+        )
+        .unwrap();
+        pics
+    }
+
+    #[tokio::test]
+    async fn embeds_resized_cover_into_transcoded_tracks_only() {
+        require_ffmpeg!();
+        let env = Env::new();
+        let flac = env.add("A/01.flac", 1);
+        let opus = env.add("A/02.opus", 2);
+        env.add_cover("A");
+        env.scan().await;
+        env.start();
+        let ids = vec![env.track_id("A/01.flac"), env.track_id("A/02.opus")];
+
+        for format in [Format::Opus, Format::Mp3, Format::Aac, Format::Flac] {
+            let job = env.download_cover(ids.clone(), format, None, true).await;
+            assert_eq!(
+                env.wait_job(job).await,
+                JobState::Done,
+                "{:?}",
+                env.col(job, "last_error")
+            );
+            let ext = format.ext();
+            for (name, bytes) in env.entries(job) {
+                // そのまま入れる曲は原本のバイト列のまま
+                let copied = match (format, name.as_str()) {
+                    (Format::Opus, "02.opus") => Some(&opus),
+                    (Format::Flac, "01.flac") => Some(&flac),
+                    _ => None,
+                };
+                if let Some(orig) = copied {
+                    assert_eq!(bytes, std::fs::read(orig).unwrap());
+                    continue;
+                }
+                let pics = pictures_of(&env, &bytes, ext);
+                assert_eq!(pics.len(), 1, "{format:?} {name}");
+                let info = spindle::media::artwork::sniff(pics[0].data()).unwrap();
+                assert_eq!(info.mime, "image/jpeg", "{format:?} {name}");
+                // 1200×1200 を長辺 768 に縮めた
+                assert_eq!((info.width, info.height), (768, 768), "{format:?} {name}");
+            }
+        }
+
+        // 入れない指定・WAV は画像なし
+        let job = env
+            .download_cover(ids.clone(), Format::Mp3, None, false)
+            .await;
+        assert_eq!(env.wait_job(job).await, JobState::Done);
+        for (name, bytes) in env.entries(job) {
+            assert!(pictures_of(&env, &bytes, "mp3").is_empty(), "{name}");
+        }
+        let job = env.download_cover(ids, Format::Wav, None, true).await;
+        assert_eq!(env.wait_job(job).await, JobState::Done);
+        for (name, bytes) in env.entries(job) {
+            assert!(pictures_of(&env, &bytes, "wav").is_empty(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cover_without_artwork_still_builds() {
+        require_ffmpeg!();
+        let env = Env::new();
+        env.add("A/01.flac", 1);
+        env.scan().await;
+        env.start();
+        let id = env.track_id("A/01.flac");
+        let job = env.download_cover(vec![id], Format::Mp3, None, true).await;
+        assert_eq!(
+            env.wait_job(job).await,
+            JobState::Done,
+            "{:?}",
+            env.col(job, "last_error")
+        );
+        let entries = env.entries(job);
+        assert_eq!(entries.len(), 1);
+        assert!(pictures_of(&env, &entries[0].1, "mp3").is_empty());
+    }
+
+    #[test]
+    fn payload_without_cover_defaults_to_no_cover() {
+        let p: DownloadPayload =
+            serde_json::from_value(serde_json::json!({"track_ids": [1], "format": "mp3"})).unwrap();
+        assert!(!p.cover);
+    }
+
     #[tokio::test]
     async fn skips_changed_and_missing_tracks() {
         require_ffmpeg!();
@@ -423,6 +547,7 @@ mod job {
             env.library.clone(),
             env.store.clone(),
             ExportEncoder::new(env.dir.path().join("no-such-ffmpeg")),
+            env.artwork.clone(),
             env.db.clone(),
             RETENTION,
         ));
@@ -698,6 +823,7 @@ mod job {
                     format: Format::Flac,
                     bitrate: None,
                     label: None,
+                    cover: false,
                 })
                 .run_after(i64::MAX / 2),
             )
@@ -789,6 +915,7 @@ mod job {
             format: Format::Opus,
             bitrate: Some(160),
             label: None,
+            cover: false,
         };
         let conn = spindle::db::open_memory_connection().unwrap();
         let a = spindle::db::jobs::enqueue(&conn, &new_download_job(&p), 1)

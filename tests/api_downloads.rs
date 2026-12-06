@@ -261,6 +261,52 @@ async fn preview_counts_and_token() {
 }
 
 #[tokio::test]
+async fn cover_adds_to_estimate_and_payload() {
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let a = app.add_track(1, "flac", false);
+    let o = app.add_track(2, "opus", false);
+    let (st, v) = app
+        .post(
+            &c,
+            "/api/downloads/preview",
+            json!({"selection": {"ids": [a, o]}, "format": "opus", "cover": true}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, without) = app
+        .post(
+            &c,
+            "/api/downloads/preview",
+            json!({"selection": {"ids": [a, o]}, "format": "opus"}),
+        )
+        .await;
+    // 変換する FLAC 1 曲にだけ画像の見込み（200 KiB）を足す（Opus はそのまま入れるので足さない）
+    assert_eq!(
+        v["estimated_bytes"].as_u64().unwrap() - without["estimated_bytes"].as_u64().unwrap(),
+        200 * 1024
+    );
+    let token = v["selection_token"].as_str().unwrap().to_owned();
+    for (body, want) in [
+        (
+            json!({"selection_token": token, "format": "mp3", "cover": true}),
+            true,
+        ),
+        (json!({"selection_token": token, "format": "mp3"}), false),
+    ] {
+        let (st, v) = app.post(&c, "/api/downloads", body).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{v}");
+        let id = v["job_id"].as_i64().unwrap();
+        let payload: String = app
+            .conn()
+            .query_row("SELECT payload FROM jobs WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap();
+        let p: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(p["cover"], want);
+    }
+}
+
+#[tokio::test]
 async fn create_rejects_missing_only_selection() {
     let app = App::new().await;
     let c = app.cookie().await;

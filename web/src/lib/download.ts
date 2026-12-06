@@ -103,9 +103,14 @@ export function previewBlocked(p: {
   return null
 }
 
-/** preview を引く組（選択・形式・ビットレート）の鍵。「プレビューし直す」の回数は含めない */
-export function previewKey(selection: unknown, format: DownloadFormat, bitrate: number | null): string {
-  return JSON.stringify([selection, format, bitrate])
+/** preview を引く組（選択・形式・ビットレート・カバー画像）の鍵。「プレビューし直す」の回数は含めない */
+export function previewKey(selection: unknown, format: DownloadFormat, bitrate: number | null, cover: boolean): string {
+  return JSON.stringify([selection, format, bitrate, cover])
+}
+
+/** 変換した曲にカバー画像を埋められる形式か（WAV には埋めない） */
+export function embedsCover(format: DownloadFormat): boolean {
+  return format !== 'wav'
 }
 
 /**

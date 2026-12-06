@@ -34,7 +34,6 @@ use std::sync::Arc;
 
 use lofty::picture::{MimeType, Picture, PictureType};
 
-use crate::db::artwork as dbart;
 use crate::db::derived::{self as dbderived, Profiles, TagState};
 use crate::db::jobs as dbjobs;
 use crate::db::replaygain::{self as dbrg, Member};
@@ -47,7 +46,7 @@ use crate::domain::relpath::{canonical_key, RelPath};
 use crate::domain::replaygain::Values;
 use crate::domain::tags::{read_transfer_tags, write_mp4_tags, write_opus_tags, TransferTags};
 use crate::fsroot::{self, FsError, RootDir};
-use crate::jobs::handlers::thumbnail::make_thumb;
+use crate::jobs::handlers::thumbnail::cover_bytes;
 use crate::jobs::{BoxFuture, Handler, HandlerResult, JobContext, JobError, Outcome};
 use crate::media::artwork::{ArtworkStore, ThumbFormat};
 use crate::media::encode::{AacEncoder, OpusEncoder};
@@ -837,31 +836,20 @@ impl TranscodeHandler {
         let Some(id) = artwork_id else {
             return Ok((None, None));
         };
-        let Some(art) = ctx.db().read(move |c| dbart::get(c, id)).await? else {
+        let Some(bytes) = cover_bytes(
+            ctx.db(),
+            &self.artwork,
+            &self.ffmpeg,
+            id,
+            COVER_SIZE,
+            format,
+            ctx.job.id,
+            &ctx.cancel_token(),
+        )
+        .await?
+        else {
             return Ok((None, None));
         };
-        let thumb = self.artwork.thumb_path_of(&art.sha256, COVER_SIZE, format);
-        if !thumb.is_file() {
-            let orig = self.artwork.original_path(&art.sha256, &art.mime);
-            if !orig.is_file() {
-                tracing::warn!(
-                    artwork_id = id,
-                    "原画像がキャッシュに無いので画像なしで作る（復旧後に書き直す）"
-                );
-                return Ok((None, None));
-            }
-            make_thumb(
-                &self.ffmpeg,
-                &orig,
-                &thumb,
-                COVER_SIZE,
-                format,
-                ctx.job.id,
-                &ctx.cancel_token(),
-            )
-            .await?;
-        }
-        let bytes = tokio::fs::read(&thumb).await?;
         let mime = match format {
             ThumbFormat::WebP => MimeType::Unknown("image/webp".into()),
             ThumbFormat::Jpeg => MimeType::Jpeg,

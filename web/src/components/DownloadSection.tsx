@@ -4,6 +4,7 @@
 import type { Downloads } from '../hooks/useDownloads'
 import {
   BITRATES,
+  embedsCover,
   FORMAT_LABEL,
   FORMATS,
   hasBitrate,
@@ -37,6 +38,18 @@ export function DownloadCheck({ d, hasSelection }: { d: Downloads; hasSelection:
           </label>
         ))}
       </div>
+      <label
+        className="small"
+        title="変換する曲に、長辺 768px に縮めたカバー画像を 1 枚埋めます。原本のまま入れる曲は原本のままです"
+      >
+        <input
+          type="checkbox"
+          checked={d.cover && embedsCover(d.format)}
+          disabled={d.starting || !embedsCover(d.format)}
+          onChange={(e) => d.setCover(e.target.checked)}
+        />{' '}
+        カバー画像を入れる{!embedsCover(d.format) && '（WAV には入れません）'}
+      </label>
       {hasBitrate(d.format) && (
         <details className="small">
           <summary>詳細設定</summary>

@@ -44,6 +44,9 @@ export type Downloads = {
   /** FLAC / WAV は null */
   bitrate: number | null
   setBitrate: (kbps: number) => void
+  /** 変換した曲にカバー画像を入れるか（前回の選択を覚える） */
+  cover: boolean
+  setCover: (cover: boolean) => void
   /** 現在の選択・形式・ビットレートに対する preview（引き直し中・古いときは null） */
   preview: DownloadPreview | null
   previewing: boolean
@@ -78,12 +81,14 @@ const RECEIVED_POLL_MAX_MS = 60 * 60 * 1000
 const TERMINAL = new Set(['done', 'failed', 'cancelled'])
 
 const isFormat = (v: unknown): v is DownloadFormat => FORMATS.includes(v as DownloadFormat)
+const isBool = (v: unknown): v is boolean => typeof v === 'boolean'
 
 const visible = () => document.visibilityState === 'visible'
 
 export function useDownloads(selection: Selection): Downloads {
   const [format, setFormatState] = useLocalStorageState<DownloadFormat>('download.format', 'flac', isFormat)
   const [bitrate, setBitrateState] = useState<number | null>(() => defaultBitrate(format))
+  const [cover, setCover] = useLocalStorageState<boolean>('download.cover', true, isBool)
   const [shown, setShown] = useState(false)
   const [stored, setStored] = useState<{ key: string; preview: DownloadPreview } | null>(null)
   const [previewError, setPreviewError] = useState<{ key: string; message: string } | null>(null)
@@ -109,7 +114,7 @@ export function useDownloads(selection: Selection): Downloads {
   const listSeq = useRef(0)
 
   const sel = useMemo(() => toSelectionBody(selection), [selection])
-  const pKey = useMemo(() => previewKey(sel, format, bitrate), [sel, format, bitrate])
+  const pKey = useMemo(() => previewKey(sel, format, bitrate, cover), [sel, format, bitrate, cover])
   const key = useMemo(() => JSON.stringify([pKey, nonce]), [pKey, nonce])
   const stale = staleApplies(staleKey, pKey)
   const preview = !stale && stored != null && stored.key === key ? stored.preview : null
@@ -131,7 +136,7 @@ export function useDownloads(selection: Selection): Downloads {
     const timer = window.setTimeout(() => {
       parseErrorBody<DownloadPreview>('/api/downloads/preview', {
         method: 'POST',
-        body: JSON.stringify({ selection: sel, format, bitrate: bitrate ?? undefined }),
+        body: JSON.stringify({ selection: sel, format, bitrate: bitrate ?? undefined, cover }),
       })
         .then((r) => {
           if (cancelled) return
@@ -146,7 +151,7 @@ export function useDownloads(selection: Selection): Downloads {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [shown, sel, format, bitrate, key, stale])
+  }, [shown, sel, format, bitrate, cover, key, stale])
 
   const repreview = useCallback(() => {
     setStaleKey(null)
@@ -278,7 +283,12 @@ export function useDownloads(selection: Selection): Downloads {
     try {
       const r = await parseErrorBody<{ job_id: number }>('/api/downloads', {
         method: 'POST',
-        body: JSON.stringify({ selection_token: preview.selection_token, format, bitrate: bitrate ?? undefined }),
+        body: JSON.stringify({
+          selection_token: preview.selection_token,
+          format,
+          bitrate: bitrate ?? undefined,
+          cover,
+        }),
       })
       if (r.ok) {
         startedHere.current.add(r.body.job_id)
@@ -298,7 +308,7 @@ export function useDownloads(selection: Selection): Downloads {
     } finally {
       setStarting(false)
     }
-  }, [preview, format, bitrate, pKey, refresh])
+  }, [preview, format, bitrate, cover, pKey, refresh])
 
   const cancel = useCallback(
     async (jobId: number) => {
@@ -356,6 +366,8 @@ export function useDownloads(selection: Selection): Downloads {
     setFormat,
     bitrate,
     setBitrate,
+    cover,
+    setCover,
     preview,
     previewing,
     previewError: currentError,

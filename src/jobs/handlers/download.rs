@@ -11,18 +11,21 @@
 //!    含む）・変わっていた・形式が分からない・変換に失敗した曲は飛ばして note に残す（ジョブは
 //!    失敗させない。全曲飛ばしても空の zip で完了する）。ffmpeg を起動できない・書き出し先に書けないといった
 //!    環境の失敗はどの曲でも同じなので、ジョブを `Fatal` で失敗させる
+//!    カバー画像を入れる指定（`cover`）なら、変換する曲（WAV を除く）に長辺 768 の JPEG を 1 枚埋める
+//!    （トラックの画像、無ければアルバムの画像。Derived と同じキャッシュを使う）。そのまま入れる曲は触らない
 //! 4. 1 曲ごとに `progress`（取り消しもここで効く）。終わったら `.part` を `<job_id>.zip` へ rename
 //!
 //! 冪等: 途中で止まったら `.part` と中間ファイルはガードが消し、再開時は最初から作り直す。
 //! SIGKILL などでガードが走らなかった残りは起動時に [`DownloadStore::sweep_dir`] が消す。
 //! ファイルはロックしない（読むだけ。原本が書き換わっていたら照合で外れるので飛ばす）
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use lofty::picture::{MimeType, Picture, PictureType};
 use serde::{Deserialize, Serialize};
 use zip::write::FullFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -31,16 +34,19 @@ use crate::db::downloads::{self as dbdl, DownloadRow};
 use crate::db::now_epoch;
 use crate::db::Db;
 use crate::domain::download::{
-    action_for, entry_names, estimate_bytes, resolve_bitrate, Action, Format, SizeInput,
+    action_for, cover_allowance, entry_names, estimate_bytes, resolve_bitrate, Action, Format,
+    SizeInput,
 };
 use crate::domain::relpath::RelPath;
 use crate::domain::tags::Codec;
 use crate::fsroot::{self, FsError, RootDir};
+use crate::jobs::handlers::thumbnail::cover_bytes;
 use crate::jobs::note::{human_bytes, NOTE_LIST_MAX};
 use crate::jobs::process::ProcessError;
 use crate::jobs::{
     BoxFuture, Handler, HandlerResult, JobContext, JobError, JobType, NewJob, Outcome, TempGuard,
 };
+use crate::media::artwork::{ArtworkStore, ThumbFormat};
 use crate::media::encode::EncodeError;
 use crate::media::export::{ExportEncoder, ExportSpec};
 
@@ -58,6 +64,9 @@ const CHANGED: &str = "ファイルが変わっていた";
 const UNKNOWN_CODEC: &str = "形式が分からない";
 const ENCODE_FAILED: &str = "変換に失敗した";
 
+/// 変換した曲に埋めるカバー画像の長辺（Derived と同じ。`thumbs/<hex>/768.jpg` を共有する）
+const COVER_SIZE: u32 = 768;
+
 /// ジョブの payload
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadPayload {
@@ -69,6 +78,9 @@ pub struct DownloadPayload {
     /// 組の名前（投入時に選択の中身から決める。一覧と zip の名前に使う）。この項を足す前のジョブは無し
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// 変換した曲にカバー画像を埋めるか。この項を足す前のジョブは埋めない
+    #[serde(default)]
+    pub cover: bool,
 }
 
 /// ダウンロードジョブ。dedup_key は毎回の乱数（同じ選択を 2 回押せば 2 つできる）
@@ -414,6 +426,7 @@ pub struct DownloadHandler {
     library: Arc<RootDir>,
     store: Arc<DownloadStore>,
     encoder: ExportEncoder,
+    artwork: Arc<ArtworkStore>,
     db: Arc<Db>,
     retention_secs: i64,
     free_bytes: FreeBytes,
@@ -425,6 +438,7 @@ impl DownloadHandler {
         library: Arc<RootDir>,
         store: Arc<DownloadStore>,
         encoder: ExportEncoder,
+        artwork: Arc<ArtworkStore>,
         db: Arc<Db>,
         retention_secs: i64,
     ) -> Self {
@@ -432,6 +446,7 @@ impl DownloadHandler {
             library,
             store,
             encoder,
+            artwork,
             db,
             retention_secs,
             free_bytes: Arc::new(statvfs_free),
@@ -527,7 +542,7 @@ impl DownloadHandler {
                 Item { row, name, codec }
             })
             .collect();
-        self.check_space(&items, p.format, bitrate)?;
+        self.check_space(&items, p.format, bitrate, p.cover)?;
 
         // 作成中の zip。どの抜け方（取り消し・失敗・shutdown）でもガードが消す
         let part = TempGuard::new(self.store.part_path(job_id));
@@ -543,8 +558,17 @@ impl DownloadHandler {
         if base > 0 {
             ctx.progress(base, total).await?;
         }
+        // アートワーク id ごとの画像（同じアルバムの曲で作り直さない）
+        let mut covers: HashMap<i64, Option<Picture>> = HashMap::new();
         for (i, item) in items.iter().enumerate() {
-            let (z, skip) = self.add_one(&ctx, zip, item, p.format, bitrate).await?;
+            let cover = if p.cover {
+                self.cover_for(&ctx, &mut covers, item, p.format).await?
+            } else {
+                None
+            };
+            let (z, skip) = self
+                .add_one(&ctx, zip, item, p.format, bitrate, cover)
+                .await?;
             zip = z;
             match skip {
                 None => written += 1,
@@ -611,24 +635,28 @@ impl DownloadHandler {
         items: &[Item],
         format: Format,
         bitrate: Option<u32>,
+        cover: bool,
     ) -> Result<(), JobError> {
         let need = items
             .iter()
             .filter_map(|it| {
                 let codec = it.codec.ok()?;
                 let r = &it.row;
-                Some(estimate_bytes(
-                    &SizeInput {
-                        codec,
-                        size: r.size,
-                        duration_ms: r.duration_ms,
-                        sample_rate: r.sample_rate,
-                        channels: r.channels,
-                        bit_depth: r.bit_depth,
-                    },
-                    format,
-                    bitrate,
-                ))
+                Some(
+                    estimate_bytes(
+                        &SizeInput {
+                            codec,
+                            size: r.size,
+                            duration_ms: r.duration_ms,
+                            sample_rate: r.sample_rate,
+                            channels: r.channels,
+                            bit_depth: r.bit_depth,
+                        },
+                        format,
+                        bitrate,
+                    )
+                    .saturating_add(cover_allowance(codec, format, cover)),
+                )
             })
             .fold(0u64, u64::saturating_add);
         let free = (self.free_bytes)(self.store.dir())
@@ -641,6 +669,55 @@ impl DownloadHandler {
             )));
         }
         Ok(())
+    }
+
+    /// この曲に埋めるカバー画像（変換する曲で、埋められる形式のときだけ）。`cache` はアートワーク id ごとの結果。
+    /// 画像を作れなかったら画像なしで続ける（取り消しだけは止める）
+    async fn cover_for(
+        &self,
+        ctx: &JobContext,
+        cache: &mut HashMap<i64, Option<Picture>>,
+        item: &Item,
+        format: Format,
+    ) -> Result<Option<Picture>, JobError> {
+        let Ok(codec) = item.codec else {
+            return Ok(None);
+        };
+        if cover_allowance(codec, format, true) == 0 {
+            return Ok(None);
+        }
+        let Some(id) = item.row.artwork_id else {
+            return Ok(None);
+        };
+        if let Some(hit) = cache.get(&id) {
+            return Ok(hit.clone());
+        }
+        let picture = match cover_bytes(
+            &self.db,
+            &self.artwork,
+            self.encoder.ffmpeg(),
+            id,
+            COVER_SIZE,
+            ThumbFormat::Jpeg,
+            ctx.job.id,
+            &ctx.cancel_token(),
+        )
+        .await
+        {
+            Ok(bytes) => bytes.map(|b| {
+                Picture::unchecked(b)
+                    .pic_type(PictureType::CoverFront)
+                    .mime_type(MimeType::Jpeg)
+                    .build()
+            }),
+            Err(JobError::Cancelled) => return Err(JobError::Cancelled),
+            Err(e) => {
+                tracing::warn!(job_id = ctx.job.id, artwork_id = id, error = %e, "カバー画像を作れないので画像なしで入れる");
+                None
+            }
+        };
+        cache.insert(id, picture.clone());
+        Ok(picture)
     }
 
     /// 原本を開いて fstat を行と照合する。見つからない・変わっていたら理由
@@ -675,6 +752,7 @@ impl DownloadHandler {
         item: &Item,
         format: Format,
         bitrate: Option<u32>,
+        cover: Option<Picture>,
     ) -> Result<Step, JobError> {
         let codec = match item.codec {
             Ok(c) => c,
@@ -716,7 +794,7 @@ impl DownloadHandler {
                 let token = ctx.cancel_token();
                 match self
                     .encoder
-                    .encode(file.try_clone()?, &spec, tmp.path(), &token)
+                    .encode(file.try_clone()?, &spec, tmp.path(), cover, &token)
                     .await
                 {
                     Ok(()) => {}

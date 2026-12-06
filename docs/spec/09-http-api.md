@@ -353,13 +353,14 @@ DELETE /api/uploads/broken/:dir                   壊れたステージング（
 // MemberView = { staged, display, publish_name, renamed, included, library_match }
 // status = { kind: library_duplicate, paths } | { kind: inbox_exists, dir } | { kind: append_to, album, track_count }
 //          | { kind: needs_name } | { kind: new }。track_count は入れる曲の数、format は `FLAC 96k/24`（混在は `… ほか`）
-POST   /api/downloads/preview                     { selection, format: flac|aac|opus|mp3|wav, bitrate? } → { selection_token, total, copy,
+POST   /api/downloads/preview                     { selection, format: flac|aac|opus|mp3|wav, bitrate?, cover? } → { selection_token, total, copy,
                                                   transcode, lossy_to_lossy, missing, estimated_bytes, max_tracks, max_bytes, over_limit:
                                                   "tracks" | "bytes" | null }（ライブラリのダウンロード。§7.13、D-118。以下 downloads は置き場が
                                                   無ければ 503 `downloads_unavailable`）。selection を固めて token を返す（D-33。スナップショットに
                                                   `{"kind":"download"}` の印）。内訳は見つかる曲で数え、missing は `missing_since` の曲と行が
-                                                  消えた曲。bitrate は AAC / Opus / MP3 だけで許可リスト（既定 256 / 160 / 320）、外れれば 400
-POST   /api/downloads                             { selection_token, format, bitrate? } → 202 { job_id }。token は消費しない（形式を変えて
+                                                  消えた曲。bitrate は AAC / Opus / MP3 だけで許可リスト（既定 256 / 160 / 320）、外れれば 400。
+                                                  cover（既定 false）は変換した曲にカバー画像を埋めるか（見込みに 1 曲 200 KiB を足す）
+POST   /api/downloads                             { selection_token, format, bitrate?, cover? } → 202 { job_id }。token は消費しない（形式を変えて
                                                   何度でも作れる）。見つからない曲を除いて download ジョブを投入する。409 `preview_stale`（token が
                                                   切れた・download の token でない）| 409 `no_changes`（落とせる曲が無い）| 422 `over_limit`
                                                   （`[download].max_tracks` / `max_bytes` を超える。message 付き）

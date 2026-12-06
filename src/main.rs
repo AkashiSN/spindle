@@ -632,6 +632,7 @@ async fn main() -> anyhow::Result<()> {
             Arc::clone(&library_root),
             Arc::clone(&download_store),
             ExportEncoder::new(&state.config.bin.ffmpeg),
+            Arc::clone(&artwork),
             Arc::clone(&state.db),
             i64::from(state.config.download.retention_hours) * 3600,
         )),

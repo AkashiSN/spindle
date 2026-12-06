@@ -1,9 +1,9 @@
 //! ライブラリのダウンロード（選んだ曲を指定の形式で zip にまとめる）の API。
 //!
-//! - `POST /api/downloads/preview { selection, format, bitrate? }`: selection を解決して固定し
+//! - `POST /api/downloads/preview { selection, format, bitrate?, cover? }`: selection を解決して固定し
 //!   `selection_token` を返す。内訳（そのまま / 変換 / 非可逆からの再変換 / 見つからない）と
 //!   見込みサイズ、上限を超えるかを返す。token は集合だけを固め、内訳は形式ごとに計算し直す
-//! - `POST /api/downloads { selection_token, format, bitrate? }`: token の集合（消費しない）から
+//! - `POST /api/downloads { selection_token, format, bitrate?, cover? }`: token の集合（消費しない）から
 //!   見つからない曲を除き、上限を検査して `download` ジョブを入れる。202 `{job_id}`
 //! - `GET /api/downloads`: 期限内のダウンロード（ジョブ）の一覧
 //! - `GET /api/downloads/{job_id}/file`: できた zip を返す（Range 対応。nginx に溜めさせない
@@ -31,8 +31,8 @@ use crate::db::downloads::{self as dbdl, DownloadRow};
 use crate::db::jobs::{self as dbjobs, Job, JobState, JobType};
 use crate::db::now_epoch;
 use crate::domain::download::{
-    action_for, download_label, estimate_bytes, resolve_bitrate, zip_file_name, Action, Format,
-    SizeInput,
+    action_for, cover_allowance, download_label, estimate_bytes, resolve_bitrate, zip_file_name,
+    Action, Format, SizeInput,
 };
 use crate::domain::selection::SelectionBody;
 use crate::domain::tags::Codec;
@@ -70,6 +70,9 @@ pub struct PreviewBody {
     pub format: Format,
     #[serde(default)]
     pub bitrate: Option<u32>,
+    /// 変換した曲にカバー画像を埋めるか（見込みサイズに足す）
+    #[serde(default)]
+    pub cover: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -96,6 +99,9 @@ pub struct CreateBody {
     pub format: Format,
     #[serde(default)]
     pub bitrate: Option<u32>,
+    /// 変換した曲にカバー画像を埋めるか
+    #[serde(default)]
+    pub cover: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,7 +120,7 @@ struct Tally {
 }
 
 /// `rows` は見つかる曲だけ。形式が分からない曲は変換に数え、見込みは 0（ジョブが飛ばす）
-fn tally(rows: &[DownloadRow], format: Format, bitrate: Option<u32>) -> Tally {
+fn tally(rows: &[DownloadRow], format: Format, bitrate: Option<u32>, cover: bool) -> Tally {
     let mut t = Tally::default();
     for r in rows {
         t.tracks += 1;
@@ -141,7 +147,8 @@ fn tally(rows: &[DownloadRow], format: Format, bitrate: Option<u32>) -> Tally {
         };
         t.bytes = t
             .bytes
-            .saturating_add(estimate_bytes(&input, format, bitrate));
+            .saturating_add(estimate_bytes(&input, format, bitrate))
+            .saturating_add(cover_allowance(codec, format, cover));
     }
     t
 }
@@ -183,7 +190,7 @@ pub async fn preview(
     let total = ids.len();
     let rows = state.db.read(move |c| dbdl::load_rows(c, &ids)).await?;
     let found: Vec<DownloadRow> = rows.into_iter().filter(|r| !r.missing).collect();
-    let t = tally(&found, body.format, bitrate);
+    let t = tally(&found, body.format, bitrate, body.cover);
     Ok(Json(PreviewResponse {
         selection_token: token,
         total,
@@ -227,7 +234,7 @@ pub async fn create(
     if found.is_empty() {
         return Ok(error_response(StatusCode::CONFLICT, "no_changes"));
     }
-    let t = tally(&found, body.format, bitrate);
+    let t = tally(&found, body.format, bitrate, body.cover);
     if let Some(what) = over_limit(&state, &t) {
         let cfg = &state.config.download;
         let msg = match what {
@@ -264,6 +271,7 @@ pub async fn create(
         format: body.format,
         bitrate,
         label: download_label(&tracks),
+        cover: body.cover,
     });
     let id = state
         .db
