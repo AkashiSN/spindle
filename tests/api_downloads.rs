@@ -714,6 +714,57 @@ async fn file_marks_received_on_full_get() {
     assert!(wait_received(&app.store, id).await);
 }
 
+/// 本物の hyper 越しに全体を受け取ると印が付く。hyper は Content-Length 分を書き終えると本文の
+/// ストリームを末尾（None）まで読まずに捨てるので、oneshot で collect するテストでは見抜けない。
+/// 接続は keep-alive のまま開けておく（切断で終わったのではないことを確かめる）
+#[tokio::test]
+async fn file_marks_received_over_real_http_keepalive() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let app = App::new().await;
+    let c = app.cookie().await;
+    let id = app.add_job("done", Some(now_epoch() - 60), None);
+    let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(app.store.zip_path(id), &body).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = app.router.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req =
+        format!("GET /api/downloads/{id}/file HTTP/1.1\r\nHost: {addr}\r\nCookie: {c}\r\n\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 65536];
+    let head_end = loop {
+        let n = s.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "応答の途中で切れた");
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    while buf.len() - head_end < body.len() {
+        let n = s.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "本文の途中で切れた");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(&buf[head_end..], &body[..]);
+    assert!(wait_received(&app.store, id).await);
+    drop(s);
+}
+
 #[tokio::test]
 async fn delete_removes_row_and_files() {
     let app = App::new().await;

@@ -485,6 +485,7 @@ pub async fn file(
         res.map(|body| {
             Body::from_stream(NotifyOnEnd::new(
                 body.into_data_stream(),
+                size - range.map_or(0, |(start, _)| start),
                 Box::new(move || {
                     // 確かめて置くまでを書き込みのコネクションを握ったまま行う。削除（同じく握ったまま行と
                     // ファイルを消す）と同じ id の新しいジョブの投入の間に割り込まないので、送っている間に
@@ -527,17 +528,22 @@ pub async fn file(
     Ok(res)
 }
 
-/// 本文を最後まで読み出したら（エラーも切断も無く EOF に達したら）一度だけ `on_end` を呼ぶ。
-/// 途中で drop された（切断）・読み出しのエラーで終わったときは呼ばない
+/// 本文の最後のバイトまでを送り出したら（エラーも切断も無く `expected` バイトを渡したら）一度だけ
+/// `on_end` を呼ぶ。途中で drop された（切断）・読み出しのエラーで終わったときは呼ばない。
+///
+/// 末尾（`None`）では判定しない。hyper は Content-Length 分を書き終えると本文のストリームを末尾まで
+/// 読まずに捨てるので、`None` は本物の接続では返らない
 struct NotifyOnEnd<S> {
     inner: S,
+    remaining: u64,
     on_end: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl<S> NotifyOnEnd<S> {
-    fn new(inner: S, on_end: Box<dyn FnOnce() + Send>) -> Self {
+    fn new(inner: S, expected: u64, on_end: Box<dyn FnOnce() + Send>) -> Self {
         Self {
             inner,
+            remaining: expected,
             on_end: Some(on_end),
         }
     }
@@ -552,13 +558,17 @@ where
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let item = std::task::ready!(Pin::new(&mut self.inner).poll_next(cx));
         match &item {
-            None => {
-                if let Some(f) = self.on_end.take() {
-                    f();
+            Some(Ok(chunk)) => {
+                let n = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                self.remaining = self.remaining.saturating_sub(n);
+                if self.remaining == 0 {
+                    if let Some(f) = self.on_end.take() {
+                        f();
+                    }
                 }
             }
             Some(Err(_)) => self.on_end = None,
-            Some(Ok(_)) => {}
+            None => {}
         }
         Poll::Ready(item)
     }
