@@ -13,6 +13,7 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY src/ src/
 COPY agent-proto/ agent-proto/
 COPY agent/ agent/
+COPY spindle-cd/ spindle-cd/
 # rust-embed / include_str! でバイナリへ埋め込むものは build context に入れる
 COPY db/migrations/ db/migrations/
 COPY --from=web /web/dist/ web/dist/
