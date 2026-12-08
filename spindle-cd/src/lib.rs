@@ -19,6 +19,7 @@ pub mod offset;
 pub mod process;
 pub mod record;
 pub mod repair;
+pub mod rip;
 pub mod riplog;
 pub mod temp;
 pub mod time;
