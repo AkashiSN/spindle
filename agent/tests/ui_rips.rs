@@ -289,11 +289,15 @@ async fn draft_put_bumps_rev_and_keeps_disc_json() {
     let after = e.state.store.load(&id).unwrap();
     assert_eq!(after.updated_at, before.updated_at);
     assert_eq!(after, before);
-    // 一覧の名前が変わったことを流す
+    // 状態を持たない draft_saved だけを流す（Disc は流さない）
     match rx.try_recv().unwrap() {
-        LocalEvent::Disc(s) => assert_eq!(s.album, "アルバム"),
+        LocalEvent::DraftSaved { id: got, rev } => {
+            assert_eq!(got, id);
+            assert_eq!(rev, rev0 + 1);
+        }
         other => panic!("{other:?}"),
     }
+    assert!(rx.try_recv().is_err());
     // 2 回目でさらに 1 つ上がる
     let res = send(
         &e,
