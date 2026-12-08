@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use agent_proto::CatalogResponse;
 use serde::{Deserialize, Serialize};
 
+use crate::rips::settings::RipSettingsStore;
 use crate::server::{CatalogFetch, Server};
 use crate::state::write_durable;
 use crate::{Error, Result};
@@ -36,6 +37,8 @@ pub struct RefreshSummary {
     pub thumbs_fetched: usize,
     /// 取得に失敗した画像（サーバに無い 404 は含めない）。次の更新で取り直す
     pub thumbs_failed: usize,
+    /// 吸い出しの設定を取って保存できたか（古いサーバ・通信の失敗なら false。目録の更新は失敗にしない）
+    pub rip_settings_updated: bool,
 }
 
 impl CatalogStore {
@@ -104,7 +107,13 @@ fn norm_hash(hash: &str) -> Option<String> {
 /// 目録を取り直す。手元の etag と同じなら `fetched_at` だけ更新する。
 /// どちらの場合も、目録が参照する画像のうち手元に無いものだけ取る（前の失敗の取り直しも兼ねる）。
 /// 手元の `catalog.json` が読めなければ捨てて取り直す。目録の取得に失敗したら前の `catalog.json` を残して `Err`。画像の失敗は数えて続ける
-pub fn refresh(store: &CatalogStore, server: &dyn Server, now: i64) -> Result<RefreshSummary> {
+/// 目録の取得に成功したら、吸い出しの設定も取って `settings` へ保存する（その失敗は警告だけ）
+pub fn refresh(
+    store: &CatalogStore,
+    settings: &RipSettingsStore,
+    server: &dyn Server,
+    now: i64,
+) -> Result<RefreshSummary> {
     // 読めない catalog.json は前が無いものとして、etag なしで全体を取り直して上書きする
     let prev = store.load().unwrap_or_else(|e| {
         eprintln!("警告: {e}。ライブラリの写しを最初から取り直します");
@@ -132,11 +141,26 @@ pub fn refresh(store: &CatalogStore, server: &dyn Server, now: i64) -> Result<Re
     };
     store.save(&stored)?;
     let (thumbs_fetched, thumbs_failed) = fetch_missing_thumbs(store, server, &stored.catalog);
+    let rip_settings_updated = match server.rip_settings() {
+        Ok(Some(s)) => match settings.save(&s, now) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("警告: 吸い出しの設定を保存できません: {e}");
+                false
+            }
+        },
+        Ok(None) => false,
+        Err(e) => {
+            eprintln!("警告: 吸い出しの設定を取得できません: {e}");
+            false
+        }
+    };
     Ok(RefreshSummary {
         changed,
         albums: stored.catalog.albums.len(),
         thumbs_fetched,
         thumbs_failed,
+        rip_settings_updated,
     })
 }
 

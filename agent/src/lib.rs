@@ -21,6 +21,7 @@ pub(crate) mod proc;
 pub mod progress;
 pub mod recover;
 pub mod rediscover;
+pub mod rips;
 pub mod secrets;
 pub mod server;
 pub mod state;

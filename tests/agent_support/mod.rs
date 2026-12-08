@@ -114,6 +114,20 @@ impl App {
 
     /// `[auth]` を `auth_override` で上書きして組み立てる。パスワードがあればログインして Cookie を持つ
     async fn build(password: Option<&str>, auth_override: &str, with_roots: bool) -> Self {
+        Self::build_with(password, auth_override, with_roots, "").await
+    }
+
+    /// 設定の上書き（`[encode]` `[rip]` など、節ごとに 1 段だけ重ねる）
+    pub async fn with_config(patch: &str) -> Self {
+        Self::build_with(Some("correct horse"), "", false, patch).await
+    }
+
+    async fn build_with(
+        password: Option<&str>,
+        auth_override: &str,
+        with_roots: bool,
+        config_patch: &str,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Db::open(&dir.path().join("spindle.db")).unwrap());
         let mut root: toml::Table = toml::from_str(EXAMPLE).unwrap();
@@ -121,6 +135,17 @@ impl App {
         let section = root.get_mut("auth").unwrap().as_table_mut().unwrap();
         for (k, v) in patch {
             section.insert(k, v);
+        }
+        let extra: toml::Table = toml::from_str(config_patch).unwrap();
+        for (name, v) in extra {
+            let (Some(dst), toml::Value::Table(src)) =
+                (root.get_mut(&name).and_then(|d| d.as_table_mut()), v)
+            else {
+                panic!("上書きできない節: {name}");
+            };
+            for (k, v) in src {
+                dst.insert(k, v);
+            }
         }
         let config = Arc::new(Config::parse(&toml::to_string(&root).unwrap()).unwrap());
         let mode = auth::bootstrap(&db, password.map(str::to_owned))

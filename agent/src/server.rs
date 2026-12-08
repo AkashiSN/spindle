@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use agent_proto::{
     AbandonRequest, AdoptRequest, AdoptResponse, CatalogResponse, ConfirmRequest, ErrorBody,
-    ManifestResponse, PairRequest, PairResponse, Plan, ProgressRequest, ReportRequest,
+    ManifestResponse, PairRequest, PairResponse, Plan, ProgressRequest, ReportRequest, RipSettings,
 };
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
@@ -100,6 +100,8 @@ pub trait Server {
     fn catalog(&self, etag: Option<&str>) -> Result<CatalogFetch>;
     /// サムネイル（webp）を `out` へ書く。サーバに無ければ（404）`false`
     fn artwork(&self, hash: &str, out: &mut dyn Write) -> Result<bool>;
+    /// 吸い出しの設定（`GET /api/agent/rip-settings`）。404（この API を持たない古いサーバ）は `None`
+    fn rip_settings(&self) -> Result<Option<RipSettings>>;
 }
 
 /// `Content-Range: bytes <start>-<end>/<total>` の開始が `offset` なら総サイズを返す
@@ -519,6 +521,15 @@ impl Server for HttpServer {
                     body: json(res)?,
                 })
             }
+            _ => Err(unexpected(res)),
+        }
+    }
+
+    fn rip_settings(&self) -> Result<Option<RipSettings>> {
+        let res = self.send(self.auth(self.client.get(self.url("api/agent/rip-settings")?))?)?;
+        match res.status() {
+            StatusCode::OK => Ok(Some(json(res)?)),
+            StatusCode::NOT_FOUND => Ok(None),
             _ => Err(unexpected(res)),
         }
     }

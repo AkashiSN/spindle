@@ -277,6 +277,24 @@ pub struct ProgressRequest {
     pub current: Option<String>,
 }
 
+/// `GET /api/agent/rip-settings`: Mac での吸い出しに使う、サーバの設定の写し
+/// （`[encode].flac_compression`・`[rip].retry_on_mismatch`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RipSettings {
+    pub flac_compression: u8,
+    pub retry_on_mismatch: u32,
+}
+
+impl Default for RipSettings {
+    /// サーバの既定値と同じ（まだ取っていないときの吸い出しに使う）
+    fn default() -> Self {
+        Self {
+            flac_compression: 8,
+            retry_on_mismatch: 2,
+        }
+    }
+}
+
 /// `GET /api/agent/catalog`: ライブラリの目録（エージェントのオフライン用の写し）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogResponse {

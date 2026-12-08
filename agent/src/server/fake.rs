@@ -62,6 +62,10 @@ struct World {
     catalog_fail: u32,
     /// artwork をこの回数だけ通信エラーにする
     artwork_fail: u32,
+    /// 吸い出しの設定。None なら 404（古いサーバ）
+    rip_settings: Option<RipSettings>,
+    /// rip_settings をこの回数だけ通信エラーにする
+    rip_settings_fail: u32,
 }
 
 #[derive(Clone, Default)]
@@ -208,6 +212,15 @@ impl FakeServer {
     /// artwork をこの回数だけ通信エラーにする
     pub fn fail_artwork(&self, times: u32) {
         self.0.borrow_mut().artwork_fail = times;
+    }
+
+    pub fn set_rip_settings(&self, s: RipSettings) {
+        self.0.borrow_mut().rip_settings = Some(s);
+    }
+
+    /// rip_settings をこの回数だけ通信エラーにする
+    pub fn fail_rip_settings(&self, times: u32) {
+        self.0.borrow_mut().rip_settings_fail = times;
     }
 
     /// catalog をこの回数だけ通信エラーにする
@@ -614,6 +627,15 @@ impl Server for FakeServer {
             etag: Some(new),
             body: c,
         })
+    }
+
+    fn rip_settings(&self) -> Result<Option<RipSettings>> {
+        let mut w = self.0.borrow_mut();
+        if w.rip_settings_fail > 0 {
+            w.rip_settings_fail -= 1;
+            return Err(Error::Server("吸い出しの設定の取得に失敗（偽）".to_owned()));
+        }
+        Ok(w.rip_settings)
     }
 
     fn artwork(&self, hash: &str, out: &mut dyn Write) -> Result<bool> {

@@ -13,6 +13,7 @@ use serde::Serialize;
 use super::{error, UiState};
 use crate::access;
 use crate::catalog::{self, RefreshSummary};
+use crate::rips::settings::RipSettingsStore;
 use crate::state::StateFile;
 use crate::{Error, Result};
 
@@ -36,6 +37,7 @@ struct RefreshBody {
     albums: usize,
     thumbs_fetched: usize,
     thumbs_failed: usize,
+    rip_settings: bool,
 }
 
 impl From<RefreshSummary> for RefreshBody {
@@ -45,6 +47,7 @@ impl From<RefreshSummary> for RefreshBody {
             albums: s.albums,
             thumbs_fetched: s.thumbs_fetched,
             thumbs_failed: s.thumbs_failed,
+            rip_settings: s.rip_settings_updated,
         }
     }
 }
@@ -207,7 +210,12 @@ pub async fn refresh(State(s): State<Arc<UiState>>) -> Response {
         }
         // 毎回作る（Access のトークンの控えを持ち越さない。ログイン直後の更新が新しいトークンを拾う）
         let server = (s2.server_factory)()?;
-        let summary = catalog::refresh(&s2.catalog, server.as_ref(), now())?;
+        let summary = catalog::refresh(
+            &s2.catalog,
+            &RipSettingsStore::new(&s2.paths.state_dir),
+            server.as_ref(),
+            now(),
+        )?;
         Ok(Outcome::Done(Json(summary.into())))
     })
     .await;

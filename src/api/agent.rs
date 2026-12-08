@@ -60,6 +60,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/manifest", get(manifest))
         .route("/files/{track_id}", get(file))
         .route("/catalog", get(catalog))
+        .route("/rip-settings", get(rip_settings))
         .route("/artwork/{hash}", get(artwork))
         .route("/plans", post(confirm))
         .route("/plans/open", get(open_plan))
@@ -590,6 +591,17 @@ async fn catalog(
         res.headers_mut().insert(header::ETAG, v);
     }
     Ok(res)
+}
+
+/// `GET /api/agent/rip-settings`: Mac での吸い出しに使う設定（エンコードの圧縮レベルと再読み取りの回数）
+async fn rip_settings(
+    State(state): State<AppState>,
+    Extension(_dev): Extension<AgentDevice>,
+) -> Json<agent_proto::RipSettings> {
+    Json(agent_proto::RipSettings {
+        flac_compression: state.config.encode.flac_compression,
+        retry_on_mismatch: state.config.rip.retry_on_mismatch,
+    })
 }
 
 /// `GET /api/agent/artwork/{hash}`: 256px のサムネイルだけ返す（原画像は返さない）
