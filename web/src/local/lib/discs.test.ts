@@ -57,6 +57,7 @@ function disc(id: string, state: RipState, phase?: SendPhase): DiscSummary {
             server_edited: false,
             can_resend: false,
             record_gone: false,
+            published: false,
           },
   }
 }

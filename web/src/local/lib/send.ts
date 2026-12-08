@@ -33,6 +33,29 @@ export function sendStateLabel(s: SendSummary): string | null {
 
 export type FailureAction = '続きから送る' | 'ログインして続ける' | '送り直す'
 
+/**
+ * 盤の送信の失敗・停止の理由と次の操作（理由のある失敗・停止でなければ null）。サーバで承認済み・配置済みの盤は
+ * 続きから送れない（送り直すと同じ盤がもう一度 Inbox に入る）ので操作を出さず、理由だけ出す
+ */
+export function sendFailureView(s: SendSummary): { text: string; action: FailureAction | null } | null {
+  if ((s.phase !== 'failed' && s.phase !== 'paused') || s.failure == null) return null
+  const v = failureView(s.failure)
+  return serverOwned(s) ? { text: v.text, action: null } : v
+}
+
+/** 止めた（理由なし）盤に「続きから送る」を出すか（承認済み・配置済みの盤には出さない） */
+export function canResumePaused(s: SendSummary): boolean {
+  return s.phase === 'paused' && s.failure == null && !serverOwned(s)
+}
+
+/**
+ * 一度でも公開された盤か（真なら MusicBrainz の候補を選び直せず、自動の照会もしない）。積んだだけ・公開の前に
+ * 止まった盤は偽（サーバには何も公開されていない）
+ */
+export function publishedOnce(s: SendSummary | null): boolean {
+  return s != null && s.published
+}
+
 /** 盤の送信の失敗の理由と次の操作 */
 export function failureView(f: SendFailure): { text: string; action: FailureAction | null } {
   switch (f.kind) {
@@ -150,12 +173,16 @@ export function discSendLine(d: DiscSummary, v: SendView | null): string | null 
   }
 }
 
-/** 送信に選べる盤: 取り込み済みで、送ったことが無い・止めた・失敗した・送り直せる。記録が整理された盤は選べない */
+/**
+ * 送信に選べる盤: 取り込み済みで、送ったことが無い・止めた・失敗した・送り直せる。記録が整理された盤、
+ * サーバで承認済み・配置済みの盤（止めた・失敗したより先に見る。送る前の下見で断られた盤も含む）は選べない
+ */
 export function selectableForSend(d: DiscSummary): boolean {
   if (d.state !== 'done') return false
   const s = d.send
   if (s == null) return true
   if (s.record_gone) return false
+  if (serverOwned(s)) return false
   // 積んだ・送っている盤は、送り直しの最中で前の状態（破棄）が残っていても選ばせない
   if (s.phase === 'queued' || s.phase === 'sending' || s.phase === 'publishing') return false
   return s.phase === 'paused' || s.phase === 'failed' || s.can_resend

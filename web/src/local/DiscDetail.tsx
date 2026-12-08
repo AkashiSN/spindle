@@ -65,7 +65,7 @@ import {
   type CopyTarget,
 } from './lib/draft'
 import { newerRev, SaveQueues } from './lib/saveQueue'
-import { draftFormKey, serverOwned } from './lib/send'
+import { draftFormKey, publishedOnce, serverOwned } from './lib/send'
 
 const OFFSET_SOURCE_LABELS: Record<OffsetSource, string> = {
   manual: '手動で指定',
@@ -168,8 +168,8 @@ export function DiscPane({
   const s = detail.summary
   /** サーバで承認済み・配置済み: 下書きは読み取りだけ */
   const readOnly = serverOwned(s.send)
-  /** 送った盤（候補を選び直せない） */
-  const sentOnce = s.send != null
+  /** 一度でも公開された盤（候補を選び直せない。公開の前に止まった盤は選び直せる） */
+  const sentOnce = publishedOnce(s.send)
   const [form, setForm] = useState<DiscDraft>(() => discDraftFromMetadata(detail.draft.metadata, detail.tracks))
   const [base, setBase] = useState<DiscMetadata>(detail.draft.base)
   const [typed, setTypedState] = useState<TypedIds>(detail.draft.typed)

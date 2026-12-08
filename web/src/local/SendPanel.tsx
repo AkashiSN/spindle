@@ -8,10 +8,11 @@ import { sendDraft, type DiscSummary, type SendView } from './api'
 import { isAccessLogin, isToolMissing } from './lib/accessLogin'
 import {
   KEEP_NOTE,
+  canResumePaused,
   canSendDraft,
   discSendLine,
-  failureView,
   sendErrorMessage,
+  sendFailureView,
   serverOwned,
   type FailureAction,
 } from './lib/send'
@@ -102,7 +103,7 @@ export function SendPanel({ summary, view, actions, draftUnsaved, onReload }: Se
   }
   const doSendDraft = () => void run('draft', attemptDraft)
 
-  const failure = (s.phase === 'failed' || s.phase === 'paused') && s.failure != null ? failureView(s.failure) : null
+  const failure = sendFailureView(s)
   const line = discSendLine(summary, view)
   const discarded = s.phase === 'sent' && s.can_resend
   const showDraftSend = canSendDraft(s)
@@ -122,7 +123,7 @@ export function SendPanel({ summary, view, actions, draftUnsaved, onReload }: Se
           <span className="note">{KEEP_NOTE}</span>
         </div>
       )}
-      {s.phase === 'paused' && s.failure == null && (
+      {canResumePaused(s) && (
         <div className="row">
           <button type="button" disabled={busy != null} onClick={() => doAction('続きから送る')}>
             {busy === '続きから送る' ? '始めています…' : '続きから送る'}

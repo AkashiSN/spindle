@@ -3,6 +3,7 @@ import { ApiError } from '../../api/client'
 import type { DiscSummary, RipState, SendSummary, SendView } from '../api'
 import {
   bandSendSummary,
+  canResumePaused,
   canSendDraft,
   discSendLine,
   draftFormKey,
@@ -11,9 +12,11 @@ import {
   formatSpeed,
   isVerifying,
   planSend,
+  publishedOnce,
   selectAllState,
   selectableForSend,
   sendErrorMessage,
+  sendFailureView,
   sendStateLabel,
   serverOwned,
   serverStateLabel,
@@ -31,6 +34,7 @@ function summary(p: Partial<SendSummary> = {}): SendSummary {
     server_edited: false,
     can_resend: false,
     record_gone: false,
+    published: true,
     ...p,
   }
 }
@@ -206,6 +210,18 @@ describe('selectableForSend', () => {
         selectableForSend(disc('a', 'done', summary({ phase, server_state: 'discarded', can_resend: true }))),
       ).toBe(false)
   })
+  it('サーバで承認済み・配置済みの盤は、失敗・停止のままでも選べない（止めた・失敗したより先に見る）', () => {
+    for (const server_state of ['approved', 'placed'] as const)
+      for (const phase of ['failed', 'paused'] as const)
+        expect(selectableForSend(disc('a', 'done', summary({ phase, server_state })))).toBe(false)
+    // 送る前の下見で断られた盤（失敗 conflict・最後の状態は配置済み）
+    const refused = summary({
+      phase: 'failed',
+      server_state: 'placed',
+      failure: { kind: 'conflict', message: 'サーバで配置済みです' },
+    })
+    expect(selectableForSend(disc('a', 'done', refused))).toBe(false)
+  })
   it('記録が整理された盤は選べない', () => {
     expect(
       selectableForSend(disc('a', 'done', summary({ phase: 'failed', server_state: 'placed', record_gone: true }))),
@@ -244,6 +260,52 @@ describe('planSend', () => {
       resume: ['paused', 'failed'],
       resend: ['gone'],
     })
+  })
+})
+
+describe('planSend（サーバのもの）', () => {
+  it('承認済み・配置済みの失敗・停止の盤は続きからにも入れない', () => {
+    const refused = summary({ phase: 'failed', server_state: 'placed', failure: { kind: 'conflict', message: 'x' } })
+    const discs = [
+      disc('approved', 'done', summary({ phase: 'failed', server_state: 'approved' })),
+      disc('placed', 'done', summary({ phase: 'paused', server_state: 'placed' })),
+      disc('refused', 'done', refused),
+    ]
+    expect(planSend(discs, new Set(['approved', 'placed', 'refused']))).toEqual({ fresh: [], resume: [], resend: [] })
+  })
+})
+
+describe('sendFailureView / canResumePaused', () => {
+  const net = { kind: 'network' as const, message: '' }
+  it('失敗・停止の盤には理由と次の操作を出す', () => {
+    expect(sendFailureView(summary({ phase: 'failed', server_state: 'receiving', failure: net }))).toEqual({
+      text: '回線が切れました',
+      action: '続きから送る',
+    })
+    expect(canResumePaused(summary({ phase: 'paused', server_state: 'receiving' }))).toBe(true)
+    expect(sendFailureView(summary({ phase: 'sent', failure: net }))).toBeNull()
+    expect(sendFailureView(summary({ phase: 'failed', failure: null }))).toBeNull()
+  })
+  it('承認済み・配置済みの盤には続きから送る操作を出さない（理由は出す）', () => {
+    for (const server_state of ['approved', 'placed'] as const) {
+      expect(sendFailureView(summary({ phase: 'failed', server_state, failure: net }))).toEqual({
+        text: '回線が切れました',
+        action: null,
+      })
+      const refused = summary({ phase: 'failed', server_state, failure: { kind: 'conflict', message: '配置済み' } })
+      expect(sendFailureView(refused)).toEqual({ text: '配置済み', action: null })
+      expect(canResumePaused(summary({ phase: 'paused', server_state }))).toBe(false)
+    }
+  })
+})
+
+describe('publishedOnce', () => {
+  it('一度でも公開された盤だけ候補を選び直せない', () => {
+    expect(publishedOnce(null)).toBe(false)
+    // 積んだが公開の前に失敗した盤（サーバの状態はまだ無い・受信中）
+    expect(publishedOnce(summary({ phase: 'failed', server_state: null, published: false }))).toBe(false)
+    expect(publishedOnce(summary({ phase: 'paused', server_state: 'receiving', published: false }))).toBe(false)
+    expect(publishedOnce(summary({ phase: 'sent', server_state: 'pending_approval', published: true }))).toBe(true)
   })
 })
 

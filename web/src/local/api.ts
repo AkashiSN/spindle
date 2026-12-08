@@ -202,6 +202,8 @@ export interface SendSummary {
   can_resend: boolean
   /** 最後に確かめた状態が承認済み・配置済みの後でサーバの受信記録が整理された */
   record_gone: boolean
+  /** 一度でも公開された（候補を選び直せず、破棄・記録無しと確かめるまで照合し直せない） */
+  published: boolean
 }
 
 /** 送信の待ち行列の進み具合（`GET /api/local/send` と SSE の `send`） */
