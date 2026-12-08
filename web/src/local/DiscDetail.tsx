@@ -266,12 +266,14 @@ export function DiscPane({
 
   /** 保存が送信の状態で断られた。保存していない変更は捨て、盤を取り直してその下書きに戻す */
   const onRefused = useCallback((e: ApiError) => {
+    // 並んだまま送っていない保存も捨てる。effect を待つと、この job の完了で次の保存が先に走るので、ここで世代を進める
+    saveQueues.bumpEpoch(id)
     setSaved(latest.current.edit)
     setSave({ kind: 'idle' })
     setRefusal(e.message)
     resetPending.current = true
     void onReloadRef.current()
-  }, [])
+  }, [id])
 
   const flush = useCallback(() => {
     const snap = latest.current

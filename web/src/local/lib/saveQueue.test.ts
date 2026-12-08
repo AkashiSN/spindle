@@ -194,6 +194,36 @@ describe('newerRev', () => {
     expect(sent).toEqual(['A', 'C'])
   })
 
+  it('保存を断った job の中で世代を進めると、後ろに並んだ保存は送らない', async () => {
+    const q = new SaveQueues()
+    const a = deferred<void>()
+    const sent: string[] = []
+    let dropped = 0
+    // 保存 A の応答が遅れている間に B が並ぶ
+    q.enqueue('d', async () => {
+      sent.push('A')
+      await a.promise
+      // A は server_owned / sent で断られた: 拒否の受け手（onRefused）が同期で世代を進める
+      q.bumpEpoch('d')
+    })
+    await settle()
+    q.enqueue(
+      'd',
+      async () => {
+        sent.push('B')
+      },
+      () => {
+        dropped += 1
+      },
+    )
+    // React の effect を待たずに、A の完了からそのまま B の番に進む
+    a.resolve()
+    await settle()
+    await settle()
+    expect(sent).toEqual(['A'])
+    expect(dropped).toBe(1)
+  })
+
   it('世代は盤ごと', () => {
     const q = new SaveQueues()
     q.bumpEpoch('d')
