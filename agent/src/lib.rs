@@ -24,6 +24,7 @@ pub mod secrets;
 pub mod server;
 pub mod state;
 pub mod sync;
+pub mod ui;
 
 /// エージェントのエラー。`Stop` はユーザへの案内付きで止めるもの（終了コード 1）
 #[derive(Debug, thiserror::Error)]

@@ -32,7 +32,8 @@ const USAGE: &str = "使い方:
   spindle-agent sync
   spindle-agent status
   spindle-agent resolve <op_id> (--delete-track <persistent_id> | --no-copy-created)
-  spindle-agent abandon";
+  spindle-agent abandon
+  spindle-agent ui [--port <N>] [--no-open]";
 
 enum Command {
     Pair {
@@ -48,6 +49,10 @@ enum Command {
         choice: Resolution,
     },
     Abandon,
+    Ui {
+        port: Option<u16>,
+        open: bool,
+    },
 }
 
 fn parse(args: &[String]) -> Option<Command> {
@@ -77,6 +82,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["sync"] => Some(Command::Sync),
         ["status"] => Some(Command::Status),
         ["abandon"] => Some(Command::Abandon),
+        ["ui", tail @ ..] => parse_ui(tail),
         ["resolve", op_id, "--delete-track", pid] => Some(Command::Resolve {
             op_id: (*op_id).to_owned(),
             choice: Resolution::DeleteTrack((*pid).to_owned()),
@@ -87,6 +93,23 @@ fn parse(args: &[String]) -> Option<Command> {
         }),
         _ => None,
     }
+}
+
+/// `ui [--port <N>] [--no-open]`（順不同・重複は誤り。ポートは 1〜65535）
+fn parse_ui(tail: &[&str]) -> Option<Command> {
+    let mut port = None;
+    let mut open = true;
+    let mut it = tail.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "--port" if port.is_none() => {
+                port = Some(it.next()?.parse::<u16>().ok().filter(|p| *p != 0)?);
+            }
+            "--no-open" if open => open = false,
+            _ => return None,
+        }
+    }
+    Some(Command::Ui { port, open })
 }
 
 /// TTY でないときに 1 行出す間隔（時間）
@@ -333,6 +356,7 @@ fn run(cmd: Command) -> Result<()> {
             let server = paired_server(&paths)?;
             sync::abandon(&music, &server, &paths, &fp, &mut ui)
         }
+        Command::Ui { port, open } => spindle_agent::ui::run_ui(&paths, port, open),
     }
 }
 
@@ -363,5 +387,30 @@ mod tests {
         assert!(!plain_due(last, t0 + Duration::from_secs(9), 12));
         assert!(plain_due(last, t0 + Duration::from_secs(10), 3));
         assert!(plain_due(last, t0 + Duration::from_secs(1), 13));
+    }
+
+    fn ui(args: &[&str]) -> Option<(Option<u16>, bool)> {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        match parse(&args)? {
+            Command::Ui { port, open } => Some((port, open)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn parses_ui_options() {
+        assert_eq!(ui(&["ui"]), Some((None, true)));
+        assert_eq!(ui(&["ui", "--no-open"]), Some((None, false)));
+        assert_eq!(ui(&["ui", "--port", "8123"]), Some((Some(8123), true)));
+        assert_eq!(
+            ui(&["ui", "--no-open", "--port", "8123"]),
+            Some((Some(8123), false))
+        );
+        assert_eq!(ui(&["ui", "--port"]), None);
+        assert_eq!(ui(&["ui", "--port", "0"]), None);
+        assert_eq!(ui(&["ui", "--port", "70000"]), None);
+        assert_eq!(ui(&["ui", "--port", "1", "--port", "2"]), None);
+        assert_eq!(ui(&["ui", "--no-open", "--no-open"]), None);
+        assert_eq!(ui(&["ui", "x"]), None);
     }
 }

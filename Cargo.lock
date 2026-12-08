@@ -1920,9 +1920,12 @@ name = "spindle-agent"
 version = "0.1.0"
 dependencies = [
  "agent-proto",
+ "axum",
  "caseless",
  "getrandom 0.4.3",
+ "mime_guess",
  "reqwest",
+ "rust-embed",
  "rustix",
  "rustls",
  "security-framework",
@@ -1931,6 +1934,8 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "tokio",
+ "tower",
  "unicode-normalization",
 ]
 

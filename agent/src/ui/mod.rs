@@ -1,0 +1,302 @@
+//! `spindle-agent ui`: Mac のブラウザで開くローカル画面（127.0.0.1 だけで待ち受ける HTTP）。
+//! 起動ごとに 32 バイトの乱数を作り、`http://127.0.0.1:<port>/?k=<乱数>` をブラウザで開く。入口はその乱数を
+//! セッション Cookie に置き換えて `/` へ 302 する（URL から乱数を消す）。`/api` の下はすべてその Cookie を求める。
+//! 検査の詳細は `guard`。tokio のランタイムはここでだけ作る（`sync` などのコマンドは同期のまま）
+
+pub mod assets;
+pub mod guard;
+
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Query, State};
+use axum::http::{header, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{middleware, Json, Router};
+use serde::{Deserialize, Serialize};
+
+use crate::catalog::CatalogStore;
+use crate::proc::{drain_shared, snapshot, wait_until};
+use crate::state::StateFile;
+use crate::sync::Paths;
+use crate::{Error, Result};
+
+/// ブラウザを開く `open` の上限
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub struct UiState {
+    pub port: u16,
+    /// 起動ごとの 32 バイトの乱数（16 進 64 桁）。入口の `k` とセッション Cookie の値
+    pub session: String,
+    pub paths: Paths,
+    pub catalog: CatalogStore,
+    /// 目録の更新を同時に 1 本にする
+    pub refresh_lock: tokio::sync::Mutex<()>,
+}
+
+pub fn router(state: Arc<UiState>) -> Router {
+    Router::new()
+        .route("/", get(entry))
+        .route("/api/local/status", get(status))
+        .fallback(fallback)
+        .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
+        .layer(middleware::from_fn(guard::security_headers))
+        .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct Launch {
+    k: Option<String>,
+}
+
+/// `GET /?k=<乱数>` → 一致すれば Cookie を付けて `/` へ 302、違えば 403。`k` が無ければ SPA
+async fn entry(State(s): State<Arc<UiState>>, Query(q): Query<Launch>, uri: Uri) -> Response {
+    let Some(k) = q.k else {
+        return assets::serve(uri).await;
+    };
+    if !guard::ct_eq(k.as_bytes(), s.session.as_bytes()) {
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "この URL は使えません。spindle-agent ui を起動し直してください",
+        )
+            .into_response();
+    }
+    (
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, "/".to_owned()),
+            (
+                header::SET_COOKIE,
+                guard::set_cookie_value(s.port, &s.session),
+            ),
+        ],
+    )
+        .into_response()
+}
+
+/// `/api` の下の知らない経路は JSON の 404、それ以外は SPA
+async fn fallback(uri: Uri) -> Response {
+    let path = uri.path();
+    if path == "/api" || path.starts_with("/api/") {
+        return error(StatusCode::NOT_FOUND, "not_found", None);
+    }
+    assets::serve(uri).await
+}
+
+fn error(status: StatusCode, code: &str, message: Option<String>) -> Response {
+    let mut v = serde_json::json!({ "error": code });
+    if let Some(m) = message {
+        v["message"] = serde_json::Value::String(m);
+    }
+    (status, Json(v)).into_response()
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatusResponse {
+    pub server_url: Option<String>,
+    pub device_name: Option<String>,
+    pub catalog_fetched_at: Option<i64>,
+    pub tools: Tools,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Tools {
+    pub cloudflared: bool,
+}
+
+/// `GET /api/local/status`: ペアの相手（state.json）・手元の目録の取得時刻・cloudflared の有無
+async fn status(State(s): State<Arc<UiState>>) -> Response {
+    let res = tokio::task::spawn_blocking(move || -> Result<StatusResponse> {
+        let state = StateFile::new(&s.paths.state_dir).load()?;
+        let fetched_at = s.catalog.load()?.map(|c| c.fetched_at);
+        Ok(StatusResponse {
+            server_url: state.server.as_ref().map(|i| i.url.clone()),
+            device_name: state.server.as_ref().map(|i| i.device_name.clone()),
+            catalog_fetched_at: fetched_at,
+            tools: Tools {
+                cloudflared: cloudflared_available(),
+            },
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            Some(e.to_string()),
+        ),
+        Err(e) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            Some(e.to_string()),
+        ),
+    }
+}
+
+/// `SPINDLE_AGENT_CLOUDFLARED` があればそのファイル、無ければ PATH に実行できる `cloudflared` があるか
+fn cloudflared_available() -> bool {
+    if let Some(p) = std::env::var_os("SPINDLE_AGENT_CLOUDFLARED").filter(|v| !v.is_empty()) {
+        return is_executable(Path::new(&p));
+    }
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|d| is_executable(&d.join("cloudflared")))
+    })
+}
+
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// 32 バイトの乱数の 16 進
+fn new_session() -> Result<String> {
+    let mut raw = [0u8; 32];
+    getrandom::fill(&mut raw).map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// `ui` の多重起動の防止（`<state_dir>/ui.lock` の flock。`sync` の `lock` とは別。落ちれば OS が解放する）
+struct UiLock {
+    _file: std::fs::File,
+}
+
+fn ui_lock(state_dir: &Path) -> Result<UiLock> {
+    std::fs::create_dir_all(state_dir)?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(state_dir.join("ui.lock"))?;
+    match rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(UiLock { _file: f }),
+        Err(rustix::io::Errno::WOULDBLOCK) => Err(Error::Stop(
+            "spindle-agent ui は既に起動しています".to_owned(),
+        )),
+        Err(e) => Err(Error::Io(e.into())),
+    }
+}
+
+/// `spindle-agent ui`。127.0.0.1 の `port`（無ければ空いているポート）で待ち受け、`open` ならブラウザで開く。
+/// `open` でないときと、ブラウザを開けなかったときは URL を標準出力に出す。Ctrl-C で止まるまで戻らない
+pub fn run_ui(paths: &Paths, port: Option<u16>, open: bool) -> Result<()> {
+    let _lock = ui_lock(&paths.state_dir)?;
+    let session = new_session()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let paths = paths.clone();
+    rt.block_on(async move {
+        let listener =
+            tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port.unwrap_or(0))).await?;
+        let port = listener.local_addr()?.port();
+        let url = format!("http://127.0.0.1:{port}/?k={session}");
+        let state = Arc::new(UiState {
+            port,
+            session,
+            catalog: CatalogStore::new(&paths.state_dir),
+            paths,
+            refresh_lock: tokio::sync::Mutex::new(()),
+        });
+        if open {
+            let u = url.clone();
+            match tokio::task::spawn_blocking(move || open_browser(Path::new("open"), &u)).await {
+                Ok(Ok(())) => println!(
+                    "ブラウザでローカル画面を開きました（127.0.0.1:{port}）。止めるには Ctrl-C"
+                ),
+                Ok(Err(e)) => {
+                    eprintln!("ブラウザを開けませんでした: {e}");
+                    println!("次の URL をブラウザで開いてください: {url}");
+                }
+                Err(e) => {
+                    eprintln!("ブラウザを開けませんでした: {e}");
+                    println!("次の URL をブラウザで開いてください: {url}");
+                }
+            }
+        } else {
+            println!("次の URL をブラウザで開いてください（止めるには Ctrl-C）: {url}");
+        }
+        axum::serve(listener, router(state)).await?;
+        Ok(())
+    })
+}
+
+/// `program <url>`（macOS の `open`）でブラウザを開く。上限 `OPEN_TIMEOUT`、終了コードを見て、stderr は出す
+fn open_browser(program: &Path, url: &str) -> Result<()> {
+    let program: PathBuf = program.to_owned();
+    let mut child = Command::new(&program)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Error::Stop(format!("{} を起動できない: {e}", program.display())))?;
+    let (err, reader) = drain_shared(child.stderr.take());
+    let status = match wait_until(&mut child, OPEN_TIMEOUT) {
+        Ok(Some(st)) => st,
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Stop(format!(
+                "{} が {} 秒で終わらない: {}",
+                program.display(),
+                OPEN_TIMEOUT.as_secs(),
+                snapshot(&err)
+            )));
+        }
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    let _ = reader.join();
+    let stderr = snapshot(&err);
+    if !stderr.is_empty() {
+        eprintln!("{} の stderr: {stderr}", program.display());
+    }
+    if !status.success() {
+        return Err(Error::Stop(format!(
+            "{} が失敗した（{status}）",
+            program.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_is_64_hex_and_differs() {
+        let a = new_session().unwrap();
+        let b = new_session().unwrap();
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn second_ui_lock_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let _a = ui_lock(dir.path()).unwrap();
+        match ui_lock(dir.path()) {
+            Err(Error::Stop(m)) => assert!(m.contains("既に起動"), "{m}"),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("二重に取れた"),
+        }
+    }
+
+    #[test]
+    fn open_browser_checks_exit_code() {
+        assert!(open_browser(Path::new("true"), "http://127.0.0.1:1/").is_ok());
+        assert!(open_browser(Path::new("false"), "http://127.0.0.1:1/").is_err());
+        assert!(open_browser(Path::new("/nonexistent/open"), "http://127.0.0.1:1/").is_err());
+    }
+}
