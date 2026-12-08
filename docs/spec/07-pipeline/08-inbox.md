@@ -172,6 +172,24 @@ Inbox/ に配置（ポーリング検出）
   `track_verifications` / `tracks.verification`（写像は [§7.3](03-retro-verify.md) と同じ）。全トラックに `rip` の記録が既にあれば
   書かない（commit の後に落ちて再配置したとき）。サイドカーは読んだ FD の inode / size / mtime / ctime を
   登録の直前と消す前に照合し、変わっていれば登録せず `pending`（登録後なら消さずに残す）
+- **Mac から送った件**（[§7.11](11-device-delivery.md)「Mac での CD 取り込み」、[D-124](../../decisions/D-124.md) / [D-125](../../decisions/D-125.md)）: Mac の
+  `spindle-agent` が送った盤は、サーバで照合してから `Inbox/CD/…` に公開され、CD の吸い出しの取り込みと同じ形（タグ・同梱ファイル・サイドカーの
+  `rip`。`rip.report.origin` は `{ kind: "mac", host, drive }`）で扱う。サイドカーには加えて `mac`（`MacEntry`: `rip_id`、`generation`、送った端末の
+  `device_uuid`、Mac の下書き `draft`（`DiscMetadata`）、版 `draft_rev`（公開で 1）、`draft_sha256`）を持つ
+  - **実効の下書きは 1 つ**: DB の保存済みの下書き（`inbox_items.draft`）> 提案に `mac.draft` を重ねたもの > 提案。重ね（`import/macrip/draft.rs` の
+    `apply_mac_draft`）は CAA の画像の初期値の後・保存済みの下書きの merge の前で、トラックは `rip.files[i]`（`NN.flac`）と basename で結ぶ。
+    写すのはアルバムアーティスト・アルバム・日付・release / release group（あるとき）・category（語彙にあるときだけ。無ければ警告
+    「Mac の下書きの category が語彙に無い: <名前>」）・曲名（空なら今の値）・曲のアーティスト（アルバムアーティストと同じか空なら空）・
+    ディスク番号・`LABEL` / `CATALOGNUMBER` / `BARCODE`。画像は触らない
+  - **Mac からの更新**（`PUT /api/agent/rips/:rip_id/draft`）は受信記録の鍵を持ったまま DB のトランザクションの中で版を確かめ、サイドカーの `mac` を
+    `draft_rev + 1` で書き直す。DB に保存済みの下書きがある件は 409 `server_edited`（サーバで編集済み。Mac からは変えない）、pending / failed でない件は
+    409 `not_pending`、同じハッシュの再送は 200（今の版）、`base_rev` が違えば 409 `draft_conflict`
+  - **承認の版**: `GET /api/inbox` の `mac_rip`（`{ host, drive, draft_rev }`）の版を承認画面が持ち、`POST /api/inbox/:id/approve?draft_rev=N` で渡す。
+    承認は同じトランザクションの中でサイドカーを読み、`mac` があって `draft_rev` が無い・違えば 409 `draft_conflict`（「Mac から新しい下書きが
+    届きました。画面を読み込み直してから承認してください」）。サイドカーが読めなければ、`draft_rev` 付きは 409、無しは従来どおり。`mac` の無い件は
+    `draft_rev` を見ない
+  - **却下の記録**: Mac から送った件の却下・破棄の要求・再開は、受信記録の `rejected_at` にも記録する（D-124 の 12。破棄の取り消しは触れない）。
+    Mac の状態の問い合わせが、DB を失っても・件が Inbox から消えた後でも「サーバで破棄」と答えるため
 - **承認後にファイルが増えた取り込み**（同じ album への追加ダウンロード）は既存の規則で `pending` に戻る。そのとき
   提案は「保存した下書き（既知のファイルの分）+ 新しいファイルの提案」を merge して返す（補正をやり直させない）
 

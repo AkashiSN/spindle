@@ -146,6 +146,12 @@
   同名・画像の無い曲）/ 緑（タグを直す曲数・画像を差し替える曲数）の一覧、配置先の見込み
   （`POST /api/inbox/:id/preview` を下書きの変更から 400ms 後に引く。`hooks/useInboxPreview`）、
   「承認して配置」「却下」「下書きに戻す」。
+  **Mac から送った件**（[§7.8](../07-pipeline/08-inbox.md)「Mac から送った件」、[D-125](../../decisions/D-125.md)）: ① の出どころに
+  「Mac で取り込み（<ホスト名> / <ドライブ>）」を添える（ドライブが分からなければ「不明」。`lib/inbox.ts` の `macRipLabel`。ほかの表示は CD の件と同じ）。
+  画面は下書きを作った時点の Mac の下書きの版（`HeldDraft.baseRev`）を持ち、一覧の取り直しで新しい版が届いても、直していなければ下書きと版を
+  一緒に進め、直していれば進めない（`heldOnRefresh`）。承認はその版を `?draft_rev=` で渡し（`approveQuery`）、その間に Mac から下書きが届いて
+  409 `draft_conflict` になったら、本文の文「Mac から新しい下書きが届きました。画面を読み込み直してから承認してください」と「読み込み直す」
+  （編集を捨てて最新の版から作り直す。`heldStateFrom`）を出す。
   **MusicBrainz の引き直し**（P4-21、[D-84](../../decisions/D-084.md)）: CD の取り込み（`GET /api/inbox` の `rip` がある取り込み）だけ、アルバムの欄の
   下に節を出す。ボタンで `POST /api/cd/lookup { toc, isrcs, mcn, release?, refresh?, widen? }`（CD 画面と同じ）を
   引いて候補を並べ、選ぶと下書きの `release_id` / `release_group_id` を写し、ディスク番号を候補の medium の位置に

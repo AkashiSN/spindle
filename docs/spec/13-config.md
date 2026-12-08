@@ -142,6 +142,10 @@ adb_transfer_timeout_secs = 3600
 - `[upload].stale_days`: 公開も破棄もされず最後の操作からこの日数たったアップロードを GC が破棄扱いにする（既定 30）。物理削除は
   その後 `[gc].retention_days` 経ってから
 - 節ごと省略してよい（すべて既定値）。チャンクの大きさ（web 32 MiB）とサーバの 1 リクエストの上限（40 MiB）は設定にしない
+- Mac から送る盤の受け口（[§7.11](07-pipeline/11-device-delivery.md)、[D-124](../decisions/D-124.md)）も `[upload]` を使う: begin で
+  `max_file_bytes`（1 ファイル）と `max_upload_bytes`（1 盤の合計）を確かめ（超えれば 413 `too_large`）、受信途中のまま `stale_days` 動きの無い世代を GC が
+  破棄扱いにする。受信記録の物理削除（破棄扱いの世代・公開した件が Inbox から消えた受信記録・壊れた受信記録）は `[gc].retention_days` の後。
+  Mac のチャンク（8 MiB）は設定にしない
 
 ライブラリのダウンロード（[§7.13](07-pipeline/13-download.md)、[D-118](../decisions/D-118.md)）の設定:
 
