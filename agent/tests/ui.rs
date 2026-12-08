@@ -9,7 +9,6 @@ use axum::http::{header, Method, Request, Response, StatusCode};
 use spindle_agent::catalog::CatalogStore;
 #[cfg(feature = "fake")]
 use spindle_agent::server::fake::FakeServer;
-#[cfg(feature = "fake")]
 use spindle_agent::server::Server;
 use spindle_agent::state::{ServerInfo, State, StateFile};
 use spindle_agent::sync::Paths;
@@ -511,6 +510,10 @@ async fn refresh_then_catalog_and_artwork_are_served() {
         res.headers().get(header::CONTENT_TYPE).unwrap(),
         "image/webp"
     );
+    assert_eq!(
+        res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, max-age=31536000, immutable"
+    );
     let b = axum::body::to_bytes(res.into_body(), 1 << 20)
         .await
         .unwrap();
@@ -536,6 +539,38 @@ async fn refresh_reports_access_login() {
     let v = json(res).await;
     assert_eq!(v["error"], "access_login");
     assert_eq!(v["app"], "https://spindle.example");
+}
+
+#[tokio::test]
+async fn refresh_reports_access_tool_missing() {
+    let e = env_with(
+        Box::new(|| {
+            Err(Error::AccessToolMissing {
+                app: "https://spindle.example".to_owned(),
+                program: "cloudflared".to_owned(),
+            })
+        }),
+        "cloudflared".into(),
+    );
+    pair(&e);
+    let res = send(&e, post_to("/api/local/catalog/refresh")).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    let v = json(res).await;
+    assert_eq!(v["error"], "access_login");
+    assert_eq!(v["app"], "https://spindle.example");
+    assert_eq!(v["tool_missing"], true);
+}
+
+#[tokio::test]
+async fn catalog_unreadable_json_is_reported() {
+    let e = env();
+    std::fs::write(e.state.paths.state_dir.join("catalog.json"), b"{ broken").unwrap();
+    let res = send(&e, get_authed("/api/local/catalog")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let v = json(res).await;
+    assert_eq!(v["unreadable"], true);
+    assert!(v["fetched_at"].is_null());
+    assert_eq!(v["albums"].as_array().unwrap().len(), 0);
 }
 
 #[tokio::test]

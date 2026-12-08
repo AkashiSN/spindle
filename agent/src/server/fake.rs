@@ -205,11 +205,12 @@ impl FakeServer {
             .insert(hash.to_owned(), bytes.to_vec());
     }
 
-    /// catalog をこの回数だけ通信エラーにする
+    /// artwork をこの回数だけ通信エラーにする
     pub fn fail_artwork(&self, times: u32) {
         self.0.borrow_mut().artwork_fail = times;
     }
 
+    /// catalog をこの回数だけ通信エラーにする
     pub fn fail_catalog(&self, times: u32) {
         self.0.borrow_mut().catalog_fail = times;
     }

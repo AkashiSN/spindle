@@ -107,11 +107,14 @@ fn cloudflared_without_token_is_none() {
 }
 
 #[test]
-fn cloudflared_missing_is_stop_with_install_hint() {
+fn cloudflared_missing_is_tool_missing_with_install_hint() {
     let dir = tempfile::tempdir().unwrap();
     let c = Cloudflared::new(dir.path().join("nonexistent"), Duration::from_secs(5));
     let e = c.token("https://nas").unwrap_err();
-    assert!(matches!(&e, Error::Stop(_)), "{e:?}");
+    assert!(
+        matches!(&e, Error::AccessToolMissing { app, .. } if app == "https://nas"),
+        "{e:?}"
+    );
     assert!(
         e.to_string().contains("cloudflared が見つかりません"),
         "{e}"
@@ -126,4 +129,18 @@ fn cloudflared_timeout_is_error() {
     let e = c.token("https://nas").unwrap_err();
     assert!(matches!(&e, Error::Stop(_)), "{e:?}");
     assert!(e.to_string().contains("cloudflared"), "{e}");
+}
+
+#[test]
+fn login_failure_redacts_token_in_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let prog = fake(
+        dir.path(),
+        "echo 'Please open https://x.cloudflareaccess.com/cli?token=SECRETVALUE&a=b' >&2\nexit 1",
+    );
+    let e = login(&prog, "https://nas", Duration::from_secs(5)).unwrap_err();
+    let msg = e.to_string();
+    assert!(!msg.contains("SECRETVALUE"), "{msg}");
+    assert!(msg.contains("token=<伏せた>"), "{msg}");
+    assert!(msg.contains("&a=b"), "{msg}");
 }

@@ -27,6 +27,8 @@ pub mod fake;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// 進捗の送信の上限（遅いときは捨てて次の機会に送る）
 const PROGRESS_TIMEOUT: Duration = Duration::from_secs(5);
+/// 縮小画像 1 枚の取得の上限
+const ARTWORK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// pair の 409 `not_adoptable`（行の差し替えを断られた）
 pub const NOT_ADOPTABLE_PAIR_STOP: &str = "この端末の行には引き継げません（行が既に使われているか、前の登録が別の行に残っています）。この Mac の登録が spindle の端末タブに残っている（DB を失っていない）なら、--adopt を付けずに spindle-agent pair してください。そうでなければ、端末タブで新しい iPhone 端末を作り、そのコードで pair --adopt し直してください";
@@ -527,7 +529,7 @@ impl Server for HttpServer {
                 self.client
                     .get(self.url(&format!("api/agent/artwork/{hash}"))?),
             )?
-            .timeout(PROGRESS_TIMEOUT * 6),
+            .timeout(ARTWORK_TIMEOUT),
         )?;
         match res.status() {
             StatusCode::OK => {}

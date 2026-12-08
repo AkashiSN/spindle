@@ -1,3 +1,4 @@
+#![cfg(feature = "fake")]
 use agent_proto::{CatalogAlbum, CatalogResponse};
 use spindle_agent::catalog::{refresh, CatalogStore};
 use spindle_agent::server::fake::FakeServer;
@@ -131,4 +132,20 @@ fn missing_thumb_on_server_is_not_a_failure() {
     s.set_catalog(cat(vec![album(1, Some(h('c')))]));
     let r = refresh(&store, &s, 1).unwrap();
     assert_eq!((r.thumbs_fetched, r.thumbs_failed), (0, 0));
+}
+
+#[test]
+fn refresh_recovers_from_unreadable_catalog_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CatalogStore::new(dir.path());
+    std::fs::write(dir.path().join("catalog.json"), b"{ broken").unwrap();
+    assert!(store.load().is_err());
+    let s = FakeServer::new("u");
+    s.set_catalog(cat(vec![album(1, None)]));
+    let r = refresh(&store, &s, 5).unwrap();
+    assert!(r.changed);
+    assert_eq!(r.albums, 1);
+    let st = store.load().unwrap().unwrap();
+    assert_eq!(st.fetched_at, 5);
+    assert_eq!(st.catalog.albums.len(), 1);
 }

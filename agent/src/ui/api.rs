@@ -19,10 +19,15 @@ use crate::{Error, Result};
 /// `cloudflared access login`（ブラウザでの認証を待つ）の上限
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
+const ARTWORK_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
+
 #[derive(Serialize)]
 struct CatalogBody {
     fetched_at: Option<i64>,
     albums: Vec<agent_proto::CatalogAlbum>,
+    /// catalog.json を読めない（壊れている）。更新で取り直せる
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unreadable: bool,
 }
 
 #[derive(Serialize)]
@@ -81,7 +86,9 @@ fn finish<T: IntoResponse>(
     }
 }
 
-/// `Error` はトークンを持たないので、文をそのまま画面に出してよい
+/// `Error` の文をそのまま画面に出す。トークンそのものは持たないが、cloudflared の stderr に
+/// ログイン用の転送 URL（`token=` を含む）が載ることがある。`access.rs` で `token=<伏せた>` に
+/// 置き換えてあり、表示先も Cookie で守った本人の画面だけ
 fn map_error(e: &Error) -> Response {
     match e {
         Error::AccessLogin { app } => (
@@ -89,6 +96,16 @@ fn map_error(e: &Error) -> Response {
             Json(serde_json::json!({
                 "error": "access_login",
                 "app": app,
+                "message": e.to_string(),
+            })),
+        )
+            .into_response(),
+        Error::AccessToolMissing { app, .. } => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "access_login",
+                "app": app,
+                "tool_missing": true,
                 "message": e.to_string(),
             })),
         )
@@ -107,15 +124,26 @@ fn map_error(e: &Error) -> Response {
 /// `GET /api/local/catalog`: 手元の目録（無ければ `fetched_at: null`・空）
 pub async fn catalog(State(s): State<Arc<UiState>>) -> Response {
     let res = tokio::task::spawn_blocking(move || -> Result<Outcome<Json<CatalogBody>>> {
-        Ok(Outcome::Done(Json(match s.catalog.load()? {
-            Some(c) => CatalogBody {
+        Ok(Outcome::Done(Json(match s.catalog.load() {
+            Ok(Some(c)) => CatalogBody {
                 fetched_at: Some(c.fetched_at),
                 albums: c.catalog.albums,
+                unreadable: false,
             },
-            None => CatalogBody {
+            Ok(None) => CatalogBody {
                 fetched_at: None,
                 albums: Vec::new(),
+                unreadable: false,
             },
+            Err(Error::State(m)) => {
+                eprintln!("警告: {m}");
+                CatalogBody {
+                    fetched_at: None,
+                    albums: Vec::new(),
+                    unreadable: true,
+                }
+            }
+            Err(e) => return Err(e),
         })))
     })
     .await;
@@ -139,7 +167,15 @@ pub async fn artwork(State(s): State<Arc<UiState>>, Path(hash): Path<String>) ->
         }
     };
     match read {
-        Ok(bytes) => ([(header::CONTENT_TYPE, "image/webp")], bytes).into_response(),
+        // 名前が中身のハッシュなので変わらない
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "image/webp"),
+                (header::CACHE_CONTROL, ARTWORK_CACHE_CONTROL),
+            ],
+            bytes,
+        )
+            .into_response(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             error(StatusCode::NOT_FOUND, "not_found", None)
         }

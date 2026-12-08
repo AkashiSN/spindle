@@ -67,6 +67,28 @@ pub fn program_from_env() -> PathBuf {
         .map_or_else(|| PathBuf::from("cloudflared"), PathBuf::from)
 }
 
+/// stderr に載りうるログイン用の転送 URL の `token=<値>` を `token=<伏せた>` に置き換える
+/// （値は空白・`&`・引用符・括弧・`#` まで）
+pub fn redact_tokens(s: &str) -> String {
+    const KEY: &str = "token=";
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(KEY) {
+        let end = i + KEY.len();
+        out.push_str(&rest[..end]);
+        let tail = &rest[end..];
+        let stop = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ')' | '>' | '#'))
+            .unwrap_or(tail.len());
+        if stop > 0 {
+            out.push_str("<伏せた>");
+        }
+        rest = &tail[stop..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Access のトークンの取得元
 pub trait AccessTokens: Send + Sync {
     /// `app` のトークン。ログイン済みでなければ `None`
@@ -100,10 +122,10 @@ impl AccessTokens for Cloudflared {
             .spawn()
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
-                    Error::Stop(format!(
-                        "spindle は Cloudflare Access の後ろにありますが、cloudflared が見つかりません（{}）。cloudflared を入れてから cloudflared access login {app} を実行してください",
-                        self.program.display()
-                    ))
+                    Error::AccessToolMissing {
+                        app: app.to_owned(),
+                        program: self.program.display().to_string(),
+                    }
                 } else {
                     Error::Stop(format!(
                         "cloudflared を起動できない（{}）: {e}",
@@ -121,7 +143,7 @@ impl AccessTokens for Cloudflared {
                 let _ = child.wait();
                 return Err(Error::Stop(with_stderr(
                     format!("cloudflared が応答しない（{} 秒）", self.timeout.as_secs()),
-                    &snapshot(&err),
+                    &redact_tokens(&snapshot(&err)),
                 )));
             }
             Err(e) => {
@@ -129,13 +151,13 @@ impl AccessTokens for Cloudflared {
                 let _ = child.wait();
                 return Err(Error::Stop(with_stderr(
                     format!("cloudflared の終了を待てない: {e}"),
-                    &snapshot(&err),
+                    &redact_tokens(&snapshot(&err)),
                 )));
             }
         };
         let stdout = join_output(out);
         let _ = err_reader.join();
-        let stderr = snapshot(&err);
+        let stderr = redact_tokens(&snapshot(&err));
         if status.success() {
             let token = stdout.trim();
             if !token.is_empty() {
@@ -176,7 +198,7 @@ pub fn login(program: &Path, app: &str, timeout: Duration) -> Result<()> {
                     "cloudflared access login が {} 秒で終わらない",
                     timeout.as_secs()
                 ),
-                &snapshot(&err),
+                &redact_tokens(&snapshot(&err)),
             )));
         }
         Err(e) => {
@@ -186,7 +208,7 @@ pub fn login(program: &Path, app: &str, timeout: Duration) -> Result<()> {
         }
     };
     let _ = err_reader.join();
-    let stderr = snapshot(&err);
+    let stderr = redact_tokens(&snapshot(&err));
     if !stderr.is_empty() {
         eprintln!("cloudflared の stderr: {stderr}");
     }

@@ -11,7 +11,7 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// active なアルバムと active なトラックの目録。並びはカテゴリの `sort_key`、アルバムアーティスト、
+/// active なアルバムと active なトラックの目録（active なトラックが 1 本も無いアルバムは出さない）。並びはカテゴリの `sort_key`、アルバムアーティスト、
 /// アルバム、ディスク番号、トラック番号
 pub fn catalog(conn: &Connection) -> Result<Vec<CatalogAlbum>> {
     let mut albums: Vec<CatalogAlbum> = Vec::new();
@@ -23,6 +23,8 @@ pub fn catalog(conn: &Connection) -> Result<Vec<CatalogAlbum>> {
              LEFT JOIN categories c ON c.id = a.category_id
              LEFT JOIN artwork w ON w.id = a.artwork_id
              WHERE a.missing_since IS NULL
+               AND EXISTS (SELECT 1 FROM tracks t
+                           WHERE t.album_id = a.id AND t.missing_since IS NULL)
              ORDER BY COALESCE(c.sort_key, c.name, ''), COALESCE(a.albumartist, ''),
                       COALESCE(a.album, ''), a.id",
         )?;
@@ -153,5 +155,21 @@ mod tests {
             vec![Some(1), Some(2)]
         );
         assert_eq!(v[0].artwork, None);
+    }
+
+    #[test]
+    fn omits_albums_without_active_tracks() {
+        let c = open_memory_connection().unwrap();
+        seed(&c);
+        // トラックが全部 missing のアルバムと、トラックが 1 本も無いアルバム
+        c.execute_batch(
+            "INSERT INTO albums(id,rel_dir,rel_dir_key,category_id,albumartist,album)
+               VALUES (4,'D','d',1,'W','AllMissing'),(5,'E','e',1,'V','Empty');
+             INSERT INTO tracks(id,album_id,rel_path,rel_path_key,size,mtime_ns,ctime_ns,codec,lossless,seen_at,title,missing_since)
+               VALUES (9,4,'p9','p9',1,0,0,'flac',1,0,'t9',7);",
+        )
+        .unwrap();
+        let v = catalog(&c).unwrap();
+        assert_eq!(v.iter().map(|a| a.id).collect::<Vec<_>>(), vec![2, 1]);
     }
 }

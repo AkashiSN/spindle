@@ -103,9 +103,13 @@ fn norm_hash(hash: &str) -> Option<String> {
 
 /// 目録を取り直す。手元の etag と同じなら `fetched_at` だけ更新する。
 /// どちらの場合も、目録が参照する画像のうち手元に無いものだけ取る（前の失敗の取り直しも兼ねる）。
-/// 目録の取得に失敗したら前の `catalog.json` を残して `Err`。画像の失敗は数えて続ける
+/// 手元の `catalog.json` が読めなければ捨てて取り直す。目録の取得に失敗したら前の `catalog.json` を残して `Err`。画像の失敗は数えて続ける
 pub fn refresh(store: &CatalogStore, server: &dyn Server, now: i64) -> Result<RefreshSummary> {
-    let prev = store.load()?;
+    // 読めない catalog.json は前が無いものとして、etag なしで全体を取り直して上書きする
+    let prev = store.load().unwrap_or_else(|e| {
+        eprintln!("警告: {e}。目録を最初から取り直します");
+        None
+    });
     let prev_etag = prev.as_ref().and_then(|p| p.etag.as_deref());
     let (changed, stored) = match server.catalog(prev_etag)? {
         CatalogFetch::NotModified => {
