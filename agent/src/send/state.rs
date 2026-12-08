@@ -134,8 +134,8 @@ pub fn status_order(s: &RipStatus) -> (u32, u64, u8) {
 /// サーバの答えを反映する。反映したら true（遅れて届いた古い応答は捨てて false）。
 ///
 /// - `Unknown`（受信記録が無い）: 最後の状態が承認済み・配置済みならそれを保って `record_gone_at` を入れる
-///   （記録の整理の後に「送り直す」を出さない）。それ以外は反映し、`last_order` を消す（受信記録が
-///   作り直されると世代と seq は 1 から数え直す）
+///   （記録の整理の後に「送り直す」を出さない）。それ以外は反映する（`last_order` は保つ。受信記録が
+///   作り直された後の世代と seq は 1 から数え直すが、begin の答えは [`apply_begin`] が控えを消してから反映する）
 /// - それ以外: `status_order(s) < last_order` なら捨てる。同じ seq の中で段が下がる正規の遷移（配置の
 ///   失敗で approved → failed）も捨てられるが、残るのは送れない側（Approved）なので安全側
 pub fn apply_status(st: &mut SendState, s: &RipStatus, now: i64) -> bool {
@@ -148,7 +148,6 @@ pub fn apply_status(st: &mut SendState, s: &RipStatus, now: i64) -> bool {
             return false;
         }
         st.last_status = Some(s.clone());
-        st.last_order = None;
         st.checked_at = Some(now);
         st.record_gone_at = None;
         return true;
@@ -233,7 +232,7 @@ mod tests {
         let mut st = SendState::new("r", false);
         apply_status(&mut st, &status(ServerRipState::PendingApproval, 2, 5), 1);
         assert!(apply_status(&mut st, &u, 9));
-        assert_eq!(st.last_order, None);
+        assert_eq!(st.last_order, Some((2, 5, 1)));
         assert_eq!(st.record_gone_at, None);
     }
 }

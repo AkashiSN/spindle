@@ -290,7 +290,13 @@ async fn resume_after_cut_continues_from_server_offset() {
     assert_eq!(f.kind, FailureKind::Network);
     assert_eq!(f.message, NETWORK_MESSAGE);
 
+    // 失敗した盤は「すべて続きから」には入らない（選んで続ける）
     t.queue.resume(None).unwrap();
+    t.idle().await;
+    assert_eq!(t.send_of(&id).phase, SendPhase::Failed);
+    assert_eq!(t.server.rip_begin_calls(), 1);
+
+    t.queue.resume(Some(std::slice::from_ref(&id))).unwrap();
     t.idle().await;
     assert_eq!(t.send_of(&id).phase, SendPhase::Sent);
     t.assert_received_all(&id);
@@ -331,6 +337,9 @@ async fn access_expiry_mid_send_pauses_queue() {
     assert_eq!(v.blocked, Some(FailureKind::AccessLogin));
     assert_eq!(v.queued, [a.clone(), b.clone()]);
     assert!(v.active.is_none());
+    // 1 枚目の 01・02 の分だけ送った
+    assert_eq!((v.bytes_sent, v.bytes_total), (3000, 12000));
+    assert_eq!((v.done_in_run, v.total_in_run), (0, 2));
 
     t.server.restore_access();
     t.queue.resume(None).unwrap();
@@ -350,7 +359,11 @@ async fn access_expiry_mid_send_pauses_queue() {
         .map(|c| c.1)
         .collect();
     assert_eq!(names, NAMES);
-    assert_eq!(t.queue.view().blocked, None);
+    let v = t.queue.view();
+    assert_eq!(v.blocked, None);
+    // 続きからの begin が返す受け取り済みを二重に数えない
+    assert_eq!((v.bytes_sent, v.bytes_total), (12000, 12000));
+    assert_eq!((v.done_in_run, v.total_in_run), (2, 2));
 }
 
 #[tokio::test]
@@ -443,7 +456,7 @@ async fn lost_publish_response_keeps_later_edit_dirty() {
     assert_eq!(st.confirmed_draft, None);
 
     let sha_b = t.set_title(&id, "B");
-    t.queue.resume(None).unwrap();
+    t.queue.resume(Some(std::slice::from_ref(&id))).unwrap();
     t.idle().await;
     let st = t.send_of(&id);
     assert_eq!(st.phase, SendPhase::Sent);
@@ -957,4 +970,154 @@ async fn ripped_disc_is_sent_with_redrawn_companions() {
     assert!(!std::fs::read_to_string(dir.join("disc.toc"))
         .unwrap()
         .contains("アルバム"));
+}
+
+/// 送り直しの後、受信記録が整理（GC）されて世代 1 で作り直されても、前の下書きの控えを持ち越さない
+#[tokio::test]
+async fn gc_recreated_receipt_resets_confirmed_draft() {
+    let t = env(vec![]);
+    let id = done_disc(&t.store, SMALL);
+    let sha_a = t.set_title(&id, "A");
+    t.start();
+    t.queue.enqueue(std::slice::from_ref(&id), false).unwrap();
+    t.idle().await;
+    let rip = t.rip_id(&id);
+    // 世代 1 の rev 5 まで A が届いた後で破棄された
+    t.server.set_draft(&rip, 5, &sha_a);
+    t.server.set_rip_state(&rip, ServerRipState::Discarded);
+    t.queue.enqueue(std::slice::from_ref(&id), false).unwrap();
+    t.idle().await;
+    let st = t.send_of(&id);
+    assert_eq!(
+        st.last_status.as_ref().unwrap().state,
+        ServerRipState::Discarded
+    );
+    assert_eq!(
+        st.confirmed_draft,
+        Some(ConfirmedDraft {
+            generation: 1,
+            rev: 5,
+            sha256: sha_a.clone(),
+        })
+    );
+    // サーバが受信記録を整理した → B で送り直す（世代 1・rev 1 から数え直す）
+    t.server.forget_rip(&rip);
+    let sha_b = t.set_title(&id, "B");
+    t.queue.enqueue(std::slice::from_ref(&id), true).unwrap();
+    t.idle().await;
+    let st = t.send_of(&id);
+    assert_eq!(st.phase, SendPhase::Sent);
+    assert_eq!(st.generation, Some(1));
+    assert_eq!(
+        st.confirmed_draft,
+        Some(ConfirmedDraft {
+            generation: 1,
+            rev: 1,
+            sha256: sha_b.clone(),
+        })
+    );
+    assert_eq!(st.publish_draft_sha256.as_deref(), Some(sha_b.as_str()));
+    assert!(!st.resend);
+}
+
+/// 送り直しの公開の応答を失っても、続きは既存（承認待ち）を返させて Sent にする（resend を持ち越さない）
+#[tokio::test]
+async fn lost_publish_after_resend_resumes_as_sent() {
+    let t = env(vec![]);
+    let id = done_disc(&t.store, SMALL);
+    t.start();
+    t.queue.enqueue(std::slice::from_ref(&id), false).unwrap();
+    t.idle().await;
+    let rip = t.rip_id(&id);
+    t.server.set_rip_state(&rip, ServerRipState::Discarded);
+    t.server.lose_publish_response();
+    t.queue.enqueue(std::slice::from_ref(&id), true).unwrap();
+    t.idle().await;
+    let st = t.send_of(&id);
+    assert_eq!(st.phase, SendPhase::Failed);
+    assert_eq!(st.failure.unwrap().kind, FailureKind::Network);
+    assert_eq!(st.generation, Some(2));
+    assert!(!st.resend);
+    assert_eq!(t.server.rip_publish_count(), 2);
+
+    t.queue.resume(Some(std::slice::from_ref(&id))).unwrap();
+    t.idle().await;
+    let st = t.send_of(&id);
+    assert_eq!(st.phase, SendPhase::Sent);
+    assert_eq!(
+        st.last_status.as_ref().unwrap().state,
+        ServerRipState::PendingApproval
+    );
+    assert_eq!(st.confirmed_draft.as_ref().unwrap().generation, 2);
+    // 世代 2 の公開は 1 回だけ（合計は世代 1 と 2 の 2 回）
+    assert_eq!(t.server.rip_publish_count(), 2);
+}
+
+/// サーバはチャンクを受け取ったが応答が失われた: やり直しで 409 offset を受け、その位置から続ける
+#[tokio::test]
+async fn lost_chunk_response_continues_from_reported_offset() {
+    let t = env(vec![Duration::from_millis(1)]);
+    let id = done_disc(&t.store, [AGENT_CHUNK + 500, 600, 700]);
+    // 2 回目（01.flac の 8 MiB から）を受け取ってから応答を失う
+    t.server.lose_chunk_response_at(2);
+    t.start();
+    t.queue.enqueue(std::slice::from_ref(&id), false).unwrap();
+    t.idle().await;
+    assert_eq!(t.send_of(&id).phase, SendPhase::Sent);
+    t.assert_received_all(&id);
+    // 受け取りは 01.flac の 0・8M、02、03 の 4 回だけ（やり直しは 409 で断られ、何も足さない）
+    let log = t.server.rip_chunk_log();
+    assert_eq!(log.len(), 4, "{log:?}");
+    assert_eq!(t.server.rip_chunk_calls(), 5);
+    let v = t.queue.view();
+    assert_eq!(v.bytes_sent, v.bytes_total);
+}
+
+/// 受け取り済みの位置が進まないまま 409 offset が続くと、上限で Failed(Server) にする
+#[tokio::test]
+async fn offset_refusals_are_bounded() {
+    let t = env(vec![]);
+    let id = done_disc(&t.store, SMALL);
+    t.server.refuse_offset(3);
+    t.start();
+    t.queue.enqueue(std::slice::from_ref(&id), false).unwrap();
+    t.idle().await;
+    assert_eq!(t.send_of(&id).phase, SendPhase::Sent);
+    t.assert_received_all(&id);
+
+    let t = env(vec![]);
+    let id = done_disc(&t.store, SMALL);
+    t.server.refuse_offset(4);
+    t.start();
+    t.queue.enqueue(std::slice::from_ref(&id), false).unwrap();
+    t.idle().await;
+    let st = t.send_of(&id);
+    assert_eq!(st.phase, SendPhase::Failed);
+    let f = st.failure.unwrap();
+    assert_eq!(f.kind, FailureKind::Server);
+    assert!(f.message.contains("01.flac"), "{}", f.message);
+    assert_eq!(t.server.rip_chunk_calls(), 4);
+}
+
+/// 照合を待っている間にサーバの受信記録が無くなった → Sent ではなく Failed(Server)
+#[tokio::test]
+async fn record_gone_while_verifying_fails() {
+    let t = env(vec![]);
+    let id = done_disc(&t.store, SMALL);
+    t.server.verify_delay("01.flac", 100);
+    t.start();
+    t.queue.enqueue(std::slice::from_ref(&id), false).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while t.server.rip_chunk_calls() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    t.server.forget_rip(&t.rip_id(&id));
+    t.idle().await;
+    let st = t.send_of(&id);
+    assert_eq!(st.phase, SendPhase::Failed);
+    assert_eq!(st.failure.unwrap().kind, FailureKind::Server);
+    assert_eq!(t.server.rip_publish_count(), 0);
 }

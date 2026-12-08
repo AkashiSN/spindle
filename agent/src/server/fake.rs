@@ -98,6 +98,10 @@ struct RipWorld {
     begin_calls: u32,
     /// 受け取ったチャンク（rip_id, ファイル名, offset, 長さ）。断ったものは入れない
     chunk_log: Vec<(String, String, u64, usize)>,
+    /// この番号（1 始まり）のチャンクは受け取ってから応答だけ失う（`Error::Network`。1 回だけ）
+    lose_chunk_response_at: Option<u32>,
+    /// 次のこの回数のチャンクを、受け取らずに今の受け取り済みの位置の 409 offset で断る
+    refuse_offset: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -733,6 +737,21 @@ impl FakeServer {
         self.w().rips.expire_access_all = true;
     }
 
+    /// n 回目（1 始まり）の `rip_chunk` は受け取ってから応答だけ `Error::Network` にする（1 回だけ）
+    pub fn lose_chunk_response_at(&self, n: u32) {
+        self.w().rips.lose_chunk_response_at = Some(n);
+    }
+
+    /// 次の `times` 回のチャンクを、受け取らずに今の受け取り済みの位置の 409 offset で断る
+    pub fn refuse_offset(&self, times: u32) {
+        self.w().rips.refuse_offset = times;
+    }
+
+    /// 受信記録を消す（サーバの整理（GC）の模擬。以後の問い合わせは Unknown）
+    pub fn forget_rip(&self, rip_id: &str) {
+        self.w().rips.rips.remove(rip_id);
+    }
+
     /// `rip_begin` を呼ばれた回数
     pub fn rip_begin_calls(&self) -> u32 {
         self.w().rips.begin_calls
@@ -1131,6 +1150,10 @@ impl Server for FakeServer {
             }
             FakeFileState::Receiving | FakeFileState::Failed(_) => {}
         }
+        if rips.refuse_offset > 0 {
+            rips.refuse_offset -= 1;
+            return Err(offset_err(f.bytes.len() as u64));
+        }
         if offset == 0 {
             // 0 からの送り直しは .part を作り直す（空の本文でも）
             f.bytes.clear();
@@ -1146,6 +1169,10 @@ impl Server for FakeServer {
             FakeFileState::Receiving
         };
         rip.seq += 1;
+        if rips.lose_chunk_response_at == Some(n) {
+            rips.lose_chunk_response_at = None;
+            return Err(Error::Network("チャンクの応答が失われた（偽）".to_owned()));
+        }
         Ok(ChunkResponse {
             received: f.bytes.len() as u64,
             complete: f.state == FakeFileState::Complete,

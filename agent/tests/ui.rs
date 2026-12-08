@@ -443,7 +443,7 @@ fn album(id: i64, art: Option<String>) -> CatalogAlbum {
     }
 }
 
-/// 呼ばれるたびに偽のサーバを作る（`FakeServer` は Send でないので、設計図だけを持ち歩く）
+/// 呼ばれるたびに偽のサーバを作る（呼び出しごとに新しい状態から始める）
 #[cfg(feature = "fake")]
 fn fake_factory(albums: Vec<CatalogAlbum>, arts: Vec<(String, Vec<u8>)>) -> Factory {
     Box::new(move || {

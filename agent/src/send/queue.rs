@@ -116,6 +116,8 @@ struct Inner {
     total_in_run: usize,
     bytes_sent: u64,
     bytes_total: u64,
+    /// この実行で盤ごとに送った分に数えたバイト数（サーバの受け取り済みの合計。同じ分を二重に数えない）
+    credited: HashMap<DiscId, u64>,
     /// （終わった時刻, バイト数, かかった時間）
     samples: VecDeque<(Instant, u64, Duration)>,
     last_emit: Option<Instant>,
@@ -137,6 +139,7 @@ impl Inner {
             self.total_in_run = 0;
             self.bytes_sent = 0;
             self.bytes_total = 0;
+            self.credited.clear();
             self.samples.clear();
         }
         self.queue.push_back(id);
@@ -414,7 +417,7 @@ impl SendQueue {
         self.changed();
     }
 
-    /// 続きから送る。`None` は止まった・失敗した盤のすべて（送れない盤は飛ばす）、`Some` は選んだ盤
+    /// 続きから送る。`None` は止まった待ち行列と止めた（Paused）盤のすべて（送れない盤は飛ばす）、`Some` は選んだ盤
     /// （1 枚でも送れない盤があれば何もしない）
     pub fn resume(&self, ids: Option<&[DiscId]>) -> std::result::Result<(), SendError> {
         let picked: Vec<(DiscId, u64)> = match ids {
@@ -453,7 +456,7 @@ impl SendQueue {
         Ok(())
     }
 
-    /// 止まった・失敗した盤（古い順）のうち、今送れるもの
+    /// 止めた盤（Paused。古い順）のうち、今送れるもの。失敗した盤は選んで続ける（`resume(Some)`）
     fn resumable(&self) -> Vec<(DiscId, u64)> {
         let listed = match self.cfg.store.list() {
             Ok(l) => l,
@@ -465,8 +468,7 @@ impl SendQueue {
         let mut out = Vec::new();
         for l in listed.into_iter().rev() {
             let Listed::Ok(r) = l else { continue };
-            let stopped = current_send(&r)
-                .is_some_and(|s| matches!(s.phase, SendPhase::Paused | SendPhase::Failed));
+            let stopped = current_send(&r).is_some_and(|s| s.phase == SendPhase::Paused);
             if !stopped {
                 continue;
             }
@@ -639,9 +641,16 @@ impl SendQueue {
         shutdown.is_cancelled() || self.lock().stopping.as_ref() == Some(id)
     }
 
-    fn credit(&self, bytes: u64) {
+    /// 盤の送った分を `bytes`（サーバの受け取り済みの合計）にする。差分だけを実行の合計へ足し引きする
+    fn set_credit(&self, id: &DiscId, bytes: u64) {
         let mut g = self.lock();
-        g.bytes_sent = g.bytes_sent.saturating_add(bytes);
+        let old = g.credited.insert(id.clone(), bytes).unwrap_or(0);
+        g.bytes_sent = g.bytes_sent.saturating_sub(old).saturating_add(bytes);
+    }
+
+    /// ファイルごとの受け取り済みの位置から、盤の送った分を数え直す
+    fn report(&self, id: &DiscId, received: &HashMap<String, u64>) {
+        self.set_credit(id, received.values().sum());
     }
 
     /// 送信の状態に変更を当てて書く（盤の取り込みが `rip_id` のままのときだけ）
@@ -652,11 +661,14 @@ impl SendQueue {
         f: impl FnOnce(&mut SendState),
     ) -> std::result::Result<SendState, Halt> {
         let mut out = None;
+        let mut gone = false;
         let res = self.cfg.store.update(id, |r| {
             if r.rip_id != rip_id {
+                gone = true;
                 return Err(Error::State(format!("盤 {id} の取り込みが変わりました")));
             }
             let Some(st) = r.send.as_mut().filter(|s| s.rip_id == rip_id) else {
+                gone = true;
                 return Err(Error::State(format!("盤 {id} の送信の状態がありません")));
             };
             f(st);
@@ -668,9 +680,18 @@ impl SendQueue {
                 self.send_changed(id);
                 Ok(st)
             }
+            // 送っている間に取り込みが変わった: この送信の状態はもう無いので書かずに打ち切る
+            (Err(e), _) if gone => {
+                eprintln!("警告: 盤 {id} の送信を打ち切ります（{e}）");
+                Err(Halt::Abandoned)
+            }
+            // 書けなかった（I/O など）: 失敗として上へ返す（呼び出し側がもう一度 Failed を書いてみる）
             (Err(e), _) => {
                 eprintln!("警告: 盤 {id} の送信の状態を書けません（{e}）");
-                Err(Halt::Abandoned)
+                Err(failure(
+                    FailureKind::Server,
+                    format!("送信の状態を書けません: {e}"),
+                ))
             }
             (Ok(_), None) => Err(Halt::Abandoned),
         }
@@ -777,15 +798,18 @@ impl SendQueue {
         let s = self.retry(id, shutdown, || server.rip_begin(&begin))?;
         let now = now_epoch();
         st = self.mutate(id, &rip_id, |st| {
-            if s.generation != st.generation {
-                // 新しい世代（破棄の後の送り直し・受信記録の作り直し）: 前の世代の下書きの控えは使わない
-                st.generation = s.generation;
+            // 新しい世代（破棄の後の送り直し）・受け取り中の世代（まだ何も公開していない。受信記録が
+            // 整理されて作り直されると世代番号は前と同じ 1 になりうる）: 前の下書きの控えは使わない
+            if s.generation != st.generation || s.state == ServerRipState::Receiving {
                 st.confirmed_draft = None;
                 st.publish_draft_sha256 = None;
             }
+            st.generation = s.generation;
+            // 送り直しの指示は begin に答えが返った時点で使い終わる（応答を失った後の続きは既存を返させる）
+            st.resend = false;
             apply_begin(st, &s, now);
         })?;
-        let mut credited = 0u64;
+        let mut received: HashMap<String, u64> = HashMap::new();
         let status = match s.state {
             ServerRipState::Receiving => {
                 let Some(generation) = st.generation else {
@@ -803,7 +827,7 @@ impl SendQueue {
                     shutdown,
                     server: &*server,
                 };
-                self.transfer(&job, s, &mut credited)?
+                self.transfer(&job, s, &mut received)?
             }
             ServerRipState::Unknown => {
                 return Err(failure(
@@ -815,7 +839,7 @@ impl SendQueue {
             _ => s,
         };
         self.finish_sent(id, &rip_id, &status)?;
-        self.credit(disc_total.saturating_sub(credited));
+        self.set_credit(id, disc_total);
         Ok(())
     }
 
@@ -824,19 +848,21 @@ impl SendQueue {
         &self,
         job: &Job<'_>,
         begun: RipStatus,
-        credited: &mut u64,
+        received: &mut HashMap<String, u64>,
     ) -> std::result::Result<RipStatus, Halt> {
         let mut status = begun;
-        // 受け取り済みの分は送った分に数える
-        let already: u64 = status.files.iter().map(|f| f.received.min(f.total)).sum();
-        *credited += already;
-        self.credit(already);
         for _ in 0..TRANSFER_ROUNDS {
+            // 受け取り済みの分は送った分に数える（前に数えた分とは差分だけ）
+            received.clear();
+            for f in &status.files {
+                received.insert(f.name.clone(), f.received.min(f.total));
+            }
+            self.report(job.id, received);
             for mf in &job.manifest.files {
                 let p = status.files.iter().find(|f| f.name == mf.name);
-                let received = p.map_or(0, |f| f.received);
+                let at = p.map_or(0, |f| f.received);
                 let verify = p.map_or(FileVerify::Pending, |f| f.verify.clone());
-                self.upload_file(job, mf, received, &verify, credited)?;
+                self.upload_file(job, mf, at, &verify, received)?;
             }
             match self.wait_verified(job)? {
                 Verified::All(s) => return self.publish(job, s),
@@ -856,7 +882,7 @@ impl SendQueue {
         mf: &ManifestFile,
         received: u64,
         verify: &FileVerify,
-        credited: &mut u64,
+        progress: &mut HashMap<String, u64>,
     ) -> std::result::Result<(), Halt> {
         let id = job.id;
         if mf.size == 0 {
@@ -934,12 +960,9 @@ impl SendQueue {
                     at
                 }
             };
-            if next > pos {
-                let d = next - pos;
-                *credited += d;
-                self.credit(d);
-            }
             pos = next;
+            progress.insert(mf.name.clone(), pos.min(mf.size));
+            self.report(id, progress);
             self.emit_view(false);
         }
         Ok(())
@@ -960,6 +983,12 @@ impl SendQueue {
             self.mutate(job.id, job.rip_id, |st| {
                 apply_status(st, &s, now);
             })?;
+            if s.state == ServerRipState::Unknown {
+                return Err(failure(
+                    FailureKind::Server,
+                    "送っている間にサーバの受信記録が無くなりました。もう一度送ってください",
+                ));
+            }
             if s.state != ServerRipState::Receiving {
                 return Ok(Verified::Published(s));
             }
