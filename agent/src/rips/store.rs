@@ -621,25 +621,39 @@ impl StagingStore {
         Ok(fixed)
     }
 
+    /// 確定していない世代 `a<M>/`（M > artifacts）を外す（recover と同じ規則。消さない）。
+    /// 取り込みが失敗・取り消しで終わったときに呼ぶ。外したら true
+    pub fn abandon_uncommitted(&self, id: &DiscId) -> Result<bool> {
+        let lock = file_lock(&self.record_path(id));
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let r = self.load(id)?;
+        self.abandon_above(id, r.artifacts)
+    }
+
+    /// `artifacts` より新しい世代を外す。1 つ外せなくても残りは試みる。鍵を持って呼ぶこと
+    fn abandon_above(&self, id: &DiscId, artifacts: u32) -> Result<bool> {
+        let mut changed = false;
+        for g in self.generations(id)?.into_iter().filter(|&g| g > artifacts) {
+            match self.abandon(id, g) {
+                Ok(()) => changed = true,
+                Err(e) => eprintln!("警告: 盤 {id} の確定していない a{g} を外せません（{e}）"),
+            }
+        }
+        Ok(changed)
+    }
+
     /// 1 枚の回復。世代を外せなくても状態の直しは試みる。直したら true
     fn recover_disc(&self, id: &DiscId) -> Result<bool> {
         let lock = file_lock(&self.record_path(id));
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut r = self.load(id)?;
-        let mut changed = false;
-        match self.generations(id) {
-            Ok(gs) => {
-                for g in gs.into_iter().filter(|&g| g > r.artifacts) {
-                    match self.abandon(id, g) {
-                        Ok(()) => changed = true,
-                        Err(e) => {
-                            eprintln!("警告: 盤 {id} の確定していない a{g} を外せません（{e}）")
-                        }
-                    }
-                }
+        let mut changed = match self.abandon_above(id, r.artifacts) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("警告: 盤 {id} の成果物の世代を数えられません（{e}）");
+                false
             }
-            Err(e) => eprintln!("警告: 盤 {id} の成果物の世代を数えられません（{e}）"),
-        }
+        };
         if matches!(r.state, RipState::Reading | RipState::Encoding) {
             r.state = RipState::Interrupted;
             r.error = Some(INTERRUPTED_MESSAGE.into());
