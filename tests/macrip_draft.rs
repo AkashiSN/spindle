@@ -353,6 +353,7 @@ impl Env {
                 resend: false,
             },
             &|_| Ok(Placement::Discarded),
+            &|_| Ok(false),
             NOW,
             &|| Ok(u64::MAX),
         )
@@ -381,8 +382,17 @@ impl Env {
             Ok(())
         })
         .unwrap();
-        let out =
-            publish_generation(&self.inbox, &self.locks, RIP, DEV, req, NOW, &|_| false).unwrap();
+        let out = publish_generation(
+            &self.inbox,
+            &self.locks,
+            RIP,
+            DEV,
+            req,
+            NOW,
+            &|_| Ok(false),
+            &|_| false,
+        )
+        .unwrap();
         assert_eq!(
             out,
             PublishOutcome::Published {

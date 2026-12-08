@@ -18,6 +18,8 @@ use sha2::{Digest, Sha256};
 use spindle::cd::metadata::{DiscMetadata, DiscTrackMetadata, MetadataSource};
 use spindle::cd::riplog::{OffsetSource, RipOrigin, RipReport, TrackCrcs, TrackRead};
 use spindle::cd::toc::Toc;
+use spindle::db::inbox as dbinbox;
+use spindle::domain::relpath::canonical_key;
 use spindle::fsroot::RootDir;
 use spindle::import::macrip::{
     read_receipt, receive_chunk, FileState, MacRipLocks, VerifyFailure, VerifyFn,
@@ -885,4 +887,110 @@ async fn draft_route_maps_outcomes() {
     assert_eq!(v["draft"]["rev"], 2, "{v}");
     assert_eq!(v["draft"]["sha256"], draft_sha256(&d));
     assert_eq!(v["draft"]["server_edited"], false);
+}
+
+/// 送った盤の公開先の名前（`draft()` と TOC から決まる）
+const DIR: &str = "CD/アーティスト - アルバム [Pmj4hPdkGckCxpSFFMoexmR6r1s-]";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn publish_avoids_name_of_remaining_placed_row() {
+    require_flac!();
+    let app = App::with_macrip(sha_verify()).await;
+    let token = device(&app, "Mac").await;
+    // 前の件（別の rip_id）は配置済み: ディレクトリは消え、行だけが 24 時間残っている
+    let old = app
+        .db
+        .write(|c| {
+            let id = dbinbox::insert_item(c, DIR, &canonical_key(DIR), NOW)?;
+            dbinbox::set_state(c, id, dbinbox::ItemState::Placed, None, NOW)?;
+            Ok(id)
+        })
+        .await
+        .unwrap();
+    assert!(!app.inbox_path(DIR).exists());
+
+    // 同じ盤の名前の新しい rip は、行の残る名前を避けて ` (2)` に置かれ、承認待ちと答える
+    let rel_dir = app.send_all(&token, RIP).await;
+    assert_eq!(rel_dir, format!("{DIR} (2)"));
+    assert!(!app.inbox_path(DIR).exists());
+    let (st, v) = app.status(&token, RIP).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["state"], "pending_approval", "{v}");
+    assert_eq!(v["inbox"]["rel_dir"], rel_dir.as_str());
+    assert_eq!(v["inbox"]["item_id"], Value::Null, "走査の前は行が無い");
+
+    // 走査の後も同じ件（新しい行）を答え、前の件の行は配置済みのまま
+    let inbox = Arc::new(RootDir::open(app.inbox.as_ref().unwrap()).unwrap());
+    spindle::import::inbox::scan_inbox(&app.db, &inbox, NOW + 10)
+        .await
+        .unwrap();
+    let (st, v) = app.status(&token, RIP).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["state"], "pending_approval", "{v}");
+    assert_eq!(v["inbox"]["rel_dir"], rel_dir.as_str());
+    assert_eq!(v["inbox"]["item_state"], "pending");
+    assert_ne!(v["inbox"]["item_id"], json!(old));
+    let state = app
+        .db
+        .read(move |c| Ok(dbinbox::get(c, old)?.map(|i| i.state)))
+        .await
+        .unwrap();
+    assert_eq!(state, Some(dbinbox::ItemState::Placed));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn begin_without_receipt_is_refused_when_library_has_the_audio() {
+    let app = App::with_macrip(sha_verify()).await;
+    let token = device(&app, "Mac").await;
+    // Library に盤の全トラックの PCM の MD5 が active で揃っている（受信記録は GC で消えた・無い）
+    let m = manifest(RIP, &fake_bytes());
+    let md5s: Vec<Vec<u8>> = m
+        .files
+        .iter()
+        .map(|f| {
+            (0..16)
+                .map(|i| u8::from_str_radix(&f.pcm_md5[i * 2..i * 2 + 2], 16).unwrap())
+                .collect()
+        })
+        .collect();
+    let insert = |md5s: Vec<Vec<u8>>, missing: Option<i64>| {
+        app.db.write(move |c| {
+            c.execute("DELETE FROM tracks", [])?;
+            for (n, md5) in md5s.iter().enumerate() {
+                let rel = format!("A/B/{n:02}.flac");
+                c.execute(
+                    "INSERT INTO tracks (rel_path, rel_path_key, size, mtime_ns, ctime_ns, codec, lossless, seen_at, audio_md5, missing_since)
+                     VALUES (?1, ?2, 1, 0, 0, 'flac', 1, ?3, ?4, ?5)",
+                    rusqlite::params![rel, canonical_key(&rel), NOW, md5, missing.filter(|_| n == 0)],
+                )?;
+            }
+            Ok(())
+        })
+    };
+    insert(md5s.clone(), None).await.unwrap();
+
+    let begin = |resend: bool| {
+        let body = serde_json::to_value(BeginRequest {
+            manifest: m.clone(),
+            resend,
+        })
+        .unwrap();
+        app.agent_call(Some(&token), Method::POST, "/api/agent/rips", Some(body))
+    };
+    for resend in [false, true] {
+        let (st, v) = begin(resend).await;
+        assert_eq!(st, StatusCode::CONFLICT, "resend={resend}: {v}");
+        assert_eq!(v["error"], "already_placed", "{v}");
+        assert!(v["message"].is_string());
+        assert!(
+            !app.inbox_path(&format!(".spindle-macrip-{RIP}")).exists(),
+            "何も作らない"
+        );
+    }
+
+    // 1 トラックが Library から消えて（論理削除）揃っていなければ受ける
+    insert(md5s, Some(NOW)).await.unwrap();
+    let (st, v) = begin(false).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["state"], "receiving", "{v}");
 }

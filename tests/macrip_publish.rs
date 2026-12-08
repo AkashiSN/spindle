@@ -263,6 +263,7 @@ impl Env {
                 resend: false,
             },
             &move |_| Ok(placement),
+            &|_| Ok(false),
             NOW,
             &|| Ok(u64::MAX),
         )
@@ -280,7 +281,16 @@ impl Env {
         req: &PublishRequest,
         fault: &dyn Fn(PublishStep) -> bool,
     ) -> Result<PublishOutcome, MacRipError> {
-        publish_generation(&self.inbox, &self.locks, RIP, DEV, req, NOW, fault)
+        publish_generation(
+            &self.inbox,
+            &self.locks,
+            RIP,
+            DEV,
+            req,
+            NOW,
+            &|_| Ok(false),
+            fault,
+        )
     }
 
     fn cd_entries(&self) -> Vec<String> {
@@ -503,6 +513,39 @@ fn publish_name_collision_gets_suffix() {
 }
 
 #[test]
+fn publish_skips_name_with_remaining_inbox_row() {
+    require_flac!();
+    let e = env();
+    e.receive(flacs(), true);
+    // DIR はディレクトリが無いが Inbox の行が残っている（配置済みで 24 時間残る行など）
+    let asked = std::sync::Mutex::new(Vec::new());
+    let occupied = |to: &RelPath| {
+        asked.lock().unwrap().push(to.as_str().to_string());
+        Ok(to.as_str() == DIR)
+    };
+    let out = publish_generation(
+        &e.inbox,
+        &e.locks,
+        RIP,
+        DEV,
+        &request(),
+        NOW,
+        &occupied,
+        &|_| false,
+    )
+    .unwrap();
+    let want = format!("{DIR} (2)");
+    assert_eq!(
+        out,
+        PublishOutcome::Published {
+            rel_dir: RelPath::parse(&want).unwrap()
+        }
+    );
+    assert!(!e.path(DIR).exists(), "行の残る名前は使わない");
+    assert_eq!(*asked.lock().unwrap(), vec![DIR.to_string(), want]);
+}
+
+#[test]
 fn publish_gives_up_after_nine_collisions() {
     require_flac!();
     let e = env();
@@ -596,6 +639,7 @@ fn publish_rejects_files_not_matching_manifest() {
             "device-b",
             &request(),
             NOW,
+            &|_| Ok(false),
             &|_| false
         ),
         Err(MacRipError::Owner)

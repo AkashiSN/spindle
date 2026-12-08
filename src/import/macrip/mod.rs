@@ -32,8 +32,8 @@ pub use receive::{
     ChunkStep, SPACE_MARGIN,
 };
 pub use status::{
-    note_rejection, note_rejection_locked, published_state, query_status, rip_status,
-    status_with_backfill, transition_with_rejection, with_rejection_lock,
+    library_has_manifest, note_rejection, note_rejection_locked, published_state, query_status,
+    rip_status, status_with_backfill, transition_with_rejection, with_rejection_lock,
 };
 pub use verifier::{MacRipVerifier, ResetStep, VerifyFn, VerifyTicket, MAX_STRIKES};
 pub use verify::{verify_file, VerifyFailure};

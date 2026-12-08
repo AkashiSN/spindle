@@ -19,7 +19,7 @@
 
 use std::collections::BTreeSet;
 
-use spindle_cd::sendproto::{DraftState, InboxRef, RipStatus, ServerRipState};
+use spindle_cd::sendproto::{DraftState, InboxRef, RipManifest, RipStatus, ServerRipState};
 
 use super::begin::Placement;
 use super::receipt::{
@@ -71,9 +71,9 @@ fn own_mac(inbox: &RootDir, rel_dir: &RelPath, g: &Generation) -> Option<MacEntr
 }
 
 /// マニフェストの PCM の MD5（重複は 1 つにまとめる。バインドする値の列。比べる数はファイル数）
-fn manifest_md5s(g: &Generation) -> Result<Vec<[u8; 16]>, MacRipError> {
+fn manifest_md5s(m: &RipManifest) -> Result<Vec<[u8; 16]>, MacRipError> {
     let mut set = BTreeSet::new();
-    for f in &g.manifest.files {
+    for f in &m.files {
         let s = f.pcm_md5.as_bytes();
         if s.len() != 32 {
             return Err(bad(format!("{} の pcm_md5 が不正", f.name)));
@@ -94,12 +94,18 @@ fn manifest_md5s(g: &Generation) -> Result<Vec<[u8; 16]>, MacRipError> {
 
 /// Library の active なトラックに、マニフェストのファイル数と同じ数の異なる `audio_md5` があるか。
 /// 同じ PCM のトラックを含む盤は数が足りず、ここでは決めない（Unconfirmed。送り直しも断る安全側）
-fn library_has_all(conn: &rusqlite::Connection, g: &Generation) -> Result<bool, MacRipError> {
-    let md5s = manifest_md5s(g)?;
+///
+/// begin も受信記録が無い（世代が無い）ときにこれで二重の送信を断る（受信記録の GC の後・SMB でのリネームの後に
+/// 同じ盤をもう一度 Inbox に入れない。D-124）
+pub fn library_has_manifest(
+    conn: &rusqlite::Connection,
+    m: &RipManifest,
+) -> Result<bool, MacRipError> {
+    let md5s = manifest_md5s(m)?;
     if md5s.is_empty() {
         return Ok(false);
     }
-    Ok(dbinbox::active_md5_count(conn, &md5s)? == g.manifest.files.len())
+    Ok(dbinbox::active_md5_count(conn, &md5s)? == m.files.len())
 }
 
 pub(super) fn resolve(
@@ -135,7 +141,7 @@ pub(super) fn resolve(
         None if dir => Placement::Pending,
         // 行もディレクトリも無い: Library の証拠を rejected_at より先に見る（DB を失った後の走査で
         // 作り直された行が承認・配置され、行が期限で消えた盤を破棄と読まない）
-        None if library_has_all(conn, g)? => Placement::Placed,
+        None if library_has_manifest(conn, &g.manifest)? => Placement::Placed,
         None if rejected => Placement::Discarded,
         None => Placement::Unconfirmed,
     };

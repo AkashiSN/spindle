@@ -13,7 +13,8 @@
 //!     RipEntry の形、TOC・ファイル名・ログの名前がマニフェストと合う、Mac 由来、下書きの検証とハッシュ
 //!  2. g<N> の中で: タグ（tmp に複写して書いてから置き換える）→ 前の組み立ての同梱ファイルで今の名前と違う
 //!     もの（disc_no・disc_count が変わった）を消す → 同梱ファイル → サイドカー → fsync
-//!  3. CD を作る → attempt = 1..=9: publishing_to を書く → rename_noreplace（Exists なら次）→
+//!  3. CD を作る → attempt = 1..=9: その名前の Inbox の DB の行が残っていれば次（`occupied`）→
+//!     publishing_to を書く → rename_noreplace（Exists なら次）→
 //!     親・受信記録のディレクトリ・Inbox 直下の fsync → published を記録
 //! ```
 //!
@@ -307,7 +308,13 @@ fn is_own_publication(inbox: &RootDir, rel_dir: &RelPath, rip_id: &str, generati
 /// 照合を通った世代を公開する（モジュールの説明を見よ）。`device_uuid` は鍵の中で受信記録と照合し、
 /// 違えば [`MacRipError::Owner`]。受信記録が無い・世代が最新でない・破棄扱い（`abandoned_at`。公開の途中でも）
 /// なら [`MacRipError::Generation`]。全部が照合を通っていなければ [`MacRipError::NotComplete`]
-/// （そのときも復旧の結果は書く。積むべき照合の札は次の状態の問い合わせで積み直る）
+/// （そのときも復旧の結果は書く。積むべき照合の札は次の状態の問い合わせで積み直る）。
+///
+/// `occupied` は公開先の候補に Inbox の DB の行（状態を問わない。配置済みで 24 時間残る行を含む）があるかを
+/// 答える（API 層は鍵の中で DB を引く。鍵 → DB の順）。行が残る名前はディレクトリが無くても使わず
+/// ` (n)` へ進む。状態の問い合わせは公開先の `rel_dir_key` で行を引くので、前の件の行を新しい rip の状態として
+/// 読まないため（D-124）
+#[allow(clippy::too_many_arguments)]
 pub fn publish_generation(
     inbox: &RootDir,
     locks: &MacRipLocks,
@@ -315,6 +322,7 @@ pub fn publish_generation(
     device_uuid: &str,
     req: &PublishRequest,
     now: i64,
+    occupied: &dyn Fn(&RelPath) -> Result<bool, MacRipError>,
     fault: &dyn Fn(PublishStep) -> bool,
 ) -> Result<PublishOutcome, MacRipError> {
     let inner = with_receipt_staged(inbox, locks, rip_id, |cur, saver| {
@@ -389,6 +397,9 @@ pub fn publish_generation(
         let mut published_to = None;
         for attempt in 1..=MAX_ATTEMPTS {
             let to = mac_inbox_dir(&toc, &meta, attempt)?;
+            if occupied(&to)? {
+                continue;
+            }
             r.generations[gi].publishing_to = Some(to.as_str().to_string());
             r.updated_at = now;
             saver.save(r)?;

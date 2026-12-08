@@ -31,12 +31,14 @@ use super::agent::AgentDevice;
 use super::error::{error_response, error_response_with_message, ApiError};
 use super::state::MacRipState;
 use super::AppState;
+use crate::db::inbox as dbinbox;
 use crate::db::now_epoch;
+use crate::domain::relpath::{canonical_key, RelPath};
 use crate::fsroot::RootDir;
 use crate::import::macrip::{
-    begin as begin_rip, publish_generation, published_state, receive_chunk, repair_files,
-    rip_status, status_with_backfill, update_mac_draft, with_receipt_guard, with_rejection_lock,
-    DraftOutcome, MacRipError, Receipt, VerifyTicket,
+    begin as begin_rip, library_has_manifest, publish_generation, published_state, receive_chunk,
+    repair_files, rip_status, status_with_backfill, update_mac_draft, with_receipt_guard,
+    with_rejection_lock, DraftOutcome, MacRipError, Receipt, VerifyTicket,
 };
 use crate::jobs::handlers::inbox::new_inbox_job;
 
@@ -254,6 +256,11 @@ pub async fn begin(
             let (db, inbox, g) = (Arc::clone(&st.db), Arc::clone(inbox), g.clone());
             h.block_on(db.read(move |conn| Ok(published_state(conn, &inbox, &g))))?
         };
+        // 受信記録が無い（世代 1 を作る）ときの、Library に同じ音声が揃っているかも鍵の中で引く
+        let library = |m: &spindle_cd::sendproto::RipManifest| {
+            let (db, m) = (Arc::clone(&st.db), m.clone());
+            h.block_on(db.read(move |conn| Ok(library_has_manifest(conn, &m))))?
+        };
         begin_rip(
             inbox,
             &c.mr.locks,
@@ -261,6 +268,7 @@ pub async fn begin(
             &uuid,
             &req,
             &placement,
+            &library,
             now_epoch(),
         )
     })
@@ -319,8 +327,14 @@ pub async fn publish(
     let cx = ctx(&state)?;
     let rip_id = path_of(rip_id)?;
     let req = json_body(req)?;
-    let (c, uuid, id) = (cx.clone(), dev.uuid.clone(), rip_id.clone());
-    let res = blocking(move |_| {
+    let (st, c, uuid, id) = (state.clone(), cx.clone(), dev.uuid.clone(), rip_id.clone());
+    let res = blocking(move |h| {
+        // 公開先の候補に Inbox の行（配置済みで残る行を含む）があるかを鍵の中で引く（鍵 → DB）
+        let occupied = |to: &RelPath| {
+            let (db, key) = (Arc::clone(&st.db), canonical_key(to.as_str()));
+            h.block_on(db.read(move |conn| Ok(dbinbox::find_by_dir_key(conn, &key)?.is_some())))
+                .map_err(MacRipError::from)
+        };
         // NotComplete は内側の Result で受ける（その後の一巡で照合の札を積み直す）
         match publish_generation(
             &c.inbox,
@@ -329,6 +343,7 @@ pub async fn publish(
             &uuid,
             &req,
             now_epoch(),
+            &occupied,
             &|_| false,
         ) {
             Ok(out) => Ok(Ok(out)),
@@ -442,6 +457,9 @@ pub async fn draft(
                 return Ok(DraftOutcome::NotPublished);
             };
             let (db, inbox) = (Arc::clone(&st.db), Arc::clone(&c.inbox));
+            // update_mac_draft は受信記録の seq を上げない（サイドカーの mac の版だけを進める）。agent は
+            // apply_status の seq の比較が厳密な `<`（同じ seq の応答も受け入れる）であることに頼って、
+            // 同じ seq のままの状態の問い合わせから下書きの版の更新を取り込む
             h.block_on(
                 db.transaction(move |conn| Ok(update_mac_draft(conn, &inbox, &dev.uuid, &r, &upd))),
             )?

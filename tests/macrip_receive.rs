@@ -94,6 +94,7 @@ impl Env {
                 resend: false,
             },
             &|_| Ok(Placement::Discarded),
+            &|_| Ok(false),
             NOW,
             &|| Ok(u64::MAX),
         )
@@ -872,6 +873,7 @@ fn other_device_cannot_write_chunks() {
             resend: false,
         },
         &|_| panic!("別の端末の要求で placement を呼ばない"),
+        &|_| Ok(false),
         NOW,
         &|| Ok(u64::MAX),
     );
@@ -894,6 +896,7 @@ fn begin_refuses_when_inbox_lacks_space() {
             DEV,
             &req,
             &|_| Ok(Placement::Discarded),
+            &|_| Ok(false),
             NOW,
             &move || Ok(free),
         )
@@ -930,6 +933,7 @@ fn begin_refuses_when_inbox_lacks_space() {
         DEV,
         &req,
         &|_| Ok(Placement::Discarded),
+        &|_| Ok(false),
         NOW,
     );
     if e.inbox.free_bytes().unwrap() >= 2000 + SPACE_MARGIN {
@@ -963,6 +967,7 @@ fn begin_evaluates_placement_inside_lock() {
                 DEV,
                 &req,
                 p,
+                &|_| Ok(false),
                 NOW,
                 &|| Ok(u64::MAX),
             )
@@ -1283,4 +1288,72 @@ async fn third_aborted_attempt_does_not_fail_replaced_file() {
     assert_eq!(std::fs::read(e.fin(RIP, "01.flac")).unwrap(), new01);
     assert_eq!(v.strikes(&ticket01()), 0);
     assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn begin_first_generation_refused_when_library_has_all_audio() {
+    let e = env();
+    let (m, _) = fake(RIP, [1000, 1500]);
+    let asked = AtomicUsize::new(0);
+    let call = |resend: bool, has: bool| {
+        begin_with(
+            &e.inbox,
+            &e.locks,
+            &UploadConfig::default(),
+            DEV,
+            &BeginRequest {
+                manifest: m.clone(),
+                resend,
+            },
+            &|_| panic!("公開済みの世代が無いので placement を呼ばない"),
+            &|got: &RipManifest| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(got.content_sha256, m.content_sha256);
+                Ok(has)
+            },
+            NOW,
+            &|| Ok(u64::MAX),
+        )
+    };
+    // 受信記録が無い: Library に揃っていれば resend を問わず AlreadyPlaced、何も作らない
+    for resend in [false, true] {
+        assert!(matches!(
+            call(resend, true),
+            Err(MacRipError::AlreadyPlaced)
+        ));
+        assert!(read_receipt(&e.inbox, RIP).unwrap().is_none());
+    }
+    // 世代の無い受信記録（作りかけ）も同じ
+    with_receipt(&e.inbox, &e.locks, RIP, |cur| {
+        *cur = Some(spindle::import::macrip::Receipt {
+            version: spindle::import::macrip::RECEIPT_VERSION,
+            rip_id: RIP.into(),
+            device_uuid: DEV.into(),
+            content_sha256: m.content_sha256.clone(),
+            created_at: NOW,
+            updated_at: NOW,
+            generations: Vec::new(),
+            gone_at: None,
+            seq: 0,
+        });
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(call(false, true), Err(MacRipError::AlreadyPlaced)));
+    assert!(read_receipt(&e.inbox, RIP)
+        .unwrap()
+        .unwrap()
+        .generations
+        .is_empty());
+    // 揃っていなければ世代 1 を作る。受信中の世代の続きでは Library を見ない
+    assert_eq!(
+        call(false, false).unwrap(),
+        BeginOutcome::Receiving { generation: 1 }
+    );
+    let n = asked.load(Ordering::SeqCst);
+    assert_eq!(
+        call(false, true).unwrap(),
+        BeginOutcome::Receiving { generation: 1 }
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), n);
 }

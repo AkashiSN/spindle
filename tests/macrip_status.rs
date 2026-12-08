@@ -695,6 +695,7 @@ fn reopen_and_status_backfill_do_not_interleave() {
             resend: true,
         },
         &|g| published_state(&conn, &e.inbox, g),
+        &|_| Ok(false),
         NOW + 3,
         &|| Ok(u64::MAX),
     );
@@ -716,6 +717,7 @@ async fn rejected_dir_kept_survives_db_loss_before_and_after_scan() {
         DEV,
         &publish_request(1),
         NOW,
+        &|_| Ok(false),
         &|_| false,
     )
     .unwrap();
@@ -799,6 +801,7 @@ async fn rejected_dir_kept_survives_db_loss_before_and_after_scan() {
                     .block_on(db.read(move |c| Ok(published_state(c, &inbox, &g))))
                     .map_err(MacRipError::from)?
             },
+            &|_| Ok(false),
             NOW + 20,
             &|| Ok(u64::MAX),
         )
@@ -815,6 +818,7 @@ async fn rejected_dir_kept_survives_db_loss_before_and_after_scan() {
         DEV,
         &publish_request(2),
         NOW + 30,
+        &|_| Ok(false),
         &|_| false,
     )
     .unwrap();
@@ -844,6 +848,7 @@ fn receive_all(e: &Env, bytes: &[Vec<u8>], generation: u32, begun: bool) {
                 resend: false,
             },
             &|_| Ok(Placement::Discarded),
+            &|_| Ok(false),
             NOW,
             &|| Ok(u64::MAX),
         )

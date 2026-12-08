@@ -345,12 +345,16 @@ fn new_generation(generation: u32, manifest: &RipManifest, now: i64) -> Generati
 ///
 /// - 最新の世代が公開済みのときだけ、鍵の中で `placement` を呼ぶ（API 層は `db.read` を待つ閉包を渡す。
 ///   鍵 → DB の順序）。別の端末の受信記録なら `placement` を呼ばずに [`MacRipError::Owner`]
+/// - 受信記録が無い・世代が無い（世代 1 を作る）とき、`library` がマニフェストの PCM の MD5 が全部 Library に
+///   あると答えたら [`MacRipError::AlreadyPlaced`]（何も作らない。受信記録の GC の後・SMB でのリネームの後の
+///   二重の送信を断る。`resend` に関わらない。D-124）。API 層は鍵の中で DB を引く閉包を渡す
 /// - `Create` / `Resume` / `NewGeneration` のときは空き容量を見る（「残りのバイト数 + [`SPACE_MARGIN`]」未満なら
 ///   [`MacRipError::NoSpace`]。何も作らない）
 /// - `Resume` で、要求のマニフェストのファイルの `sha256` / `size` が受信記録のものと違えば（`content_sha256` は
 ///   それらを含まないので同じ件と判定される。Mac がエンコードし直したなど）、そのファイルのマニフェストを
 ///   要求のものに置き換え、受け取り済みのものは空の `.part` へ戻して Receiving にする（古い `.part` に
 ///   新しいバイト列を継ぎ足さない。照合中の結果は状態が Verifying でなくなるので捨てられる）
+#[allow(clippy::too_many_arguments)]
 pub fn begin(
     inbox: &RootDir,
     locks: &MacRipLocks,
@@ -358,11 +362,20 @@ pub fn begin(
     device_uuid: &str,
     req: &BeginRequest,
     placement: &dyn Fn(&Generation) -> Result<Placement, MacRipError>,
+    library: &dyn Fn(&RipManifest) -> Result<bool, MacRipError>,
     now: i64,
 ) -> Result<BeginOutcome, MacRipError> {
-    begin_with(inbox, locks, cfg, device_uuid, req, placement, now, &|| {
-        inbox.free_bytes()
-    })
+    begin_with(
+        inbox,
+        locks,
+        cfg,
+        device_uuid,
+        req,
+        placement,
+        library,
+        now,
+        &|| inbox.free_bytes(),
+    )
 }
 
 /// [`begin`] の、空き容量の取り方を差し替えられる版（試験用）
@@ -374,6 +387,7 @@ pub fn begin_with(
     device_uuid: &str,
     req: &BeginRequest,
     placement: &dyn Fn(&Generation) -> Result<Placement, MacRipError>,
+    library: &dyn Fn(&RipManifest) -> Result<bool, MacRipError>,
     now: i64,
     free_bytes: &dyn Fn() -> Result<u64, FsError>,
 ) -> Result<BeginOutcome, MacRipError> {
@@ -389,7 +403,19 @@ pub fn begin_with(
             Some(g) if g.published.is_some() => Some(placement(g)?),
             _ => None,
         };
-        match decide_begin(cur.as_ref(), req, device_uuid, p)? {
+        let decision = decide_begin(cur.as_ref(), req, device_uuid, p)?;
+        // 世代 1 を作る（受信記録が無い・作りかけ）ときだけ Library を見る。前の世代がある件は再送の状態機械が決める
+        let first = match decision {
+            BeginDecision::Create => true,
+            BeginDecision::NewGeneration { .. } => {
+                cur.as_ref().is_some_and(|r| r.latest().is_none())
+            }
+            _ => false,
+        };
+        if first && library(&req.manifest)? {
+            return Err(MacRipError::AlreadyPlaced);
+        }
+        match decision {
             BeginDecision::Existing => Ok(BeginOutcome::Existing),
             BeginDecision::Create => {
                 check_space(free_bytes, total_size(&req.manifest))?;
