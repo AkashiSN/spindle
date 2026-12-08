@@ -1944,6 +1944,7 @@ dependencies = [
  "crc32fast",
  "quick-xml",
  "reqwest",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

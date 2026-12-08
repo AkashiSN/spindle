@@ -15,9 +15,11 @@ pub mod metadata;
 pub mod musicbrainz;
 pub mod net;
 pub mod offset;
+pub mod process;
 pub mod record;
 pub mod repair;
 pub mod riplog;
+pub mod temp;
 pub mod time;
 pub mod toc;
 pub mod verify;
@@ -27,6 +29,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::net::AddressFamily;
+
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 /// 照会（AccurateRip / CTDB）の失敗。応答が無い・壊れている・サーバが拒んだ
 #[derive(Debug, thiserror::Error)]

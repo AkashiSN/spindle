@@ -1,6 +1,6 @@
 //! ハンドラに渡す実行文脈: 進捗の永続化と配信、協調キャンセル、track_locks、tmp の後始末
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -8,6 +8,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::jobs as dbjobs;
 use crate::db::{now_epoch, Db, Result};
+
+pub use spindle_cd::temp::TempGuard;
 
 use super::{Event, Job, JobError, JobEvent, JobState, Jobs};
 
@@ -188,47 +190,5 @@ impl JobContext {
     /// drop 時に消える一時ファイルのガード。成果物として残すなら [`TempGuard::keep`]
     pub fn temp_file(&self, path: impl AsRef<Path>) -> TempGuard {
         TempGuard::new(path)
-    }
-}
-
-/// drop されると対象パスを削除する。キャンセル・失敗・panic のどれでも tmp を残さないための道具
-#[must_use = "束縛しないと即座に削除される"]
-#[derive(Debug)]
-pub struct TempGuard {
-    path: PathBuf,
-    keep: bool,
-}
-
-impl TempGuard {
-    pub fn new(path: impl AsRef<Path>) -> Self {
-        Self {
-            path: path.as_ref().to_path_buf(),
-            keep: false,
-        }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// 成果物として確定したので削除しない
-    pub fn keep(mut self) -> PathBuf {
-        self.keep = true;
-        std::mem::take(&mut self.path)
-    }
-}
-
-impl Drop for TempGuard {
-    fn drop(&mut self) {
-        if self.keep {
-            return;
-        }
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                tracing::warn!(path = %self.path.display(), error = %e, "一時ファイルを消せない")
-            }
-        }
     }
 }
