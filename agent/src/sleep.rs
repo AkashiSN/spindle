@@ -92,6 +92,6 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn hold_is_noop() {
-        drop(super::hold("x").unwrap());
+        assert!(super::hold("x").is_ok());
     }
 }
