@@ -18,7 +18,10 @@ use sha2::{Digest, Sha256};
 use spindle::cd::metadata::{DiscMetadata, DiscTrackMetadata, MetadataSource};
 use spindle::cd::riplog::{OffsetSource, RipOrigin, RipReport, TrackCrcs, TrackRead};
 use spindle::cd::toc::Toc;
-use spindle::import::macrip::{VerifyFailure, VerifyFn};
+use spindle::fsroot::RootDir;
+use spindle::import::macrip::{
+    read_receipt, receive_chunk, FileState, MacRipLocks, VerifyFailure, VerifyFn,
+};
 use spindle::import::sidecar::{RipEntry, SIDECAR_NAME};
 use spindle_cd::sendproto::{
     content_sha256, draft_sha256, BeginRequest, Companions, ManifestFile, PublishRequest,
@@ -268,9 +271,22 @@ impl App {
 
     /// 本文をバイト列で PUT する（チャンク）
     async fn put_bytes(&self, token: &str, uri: &str, bytes: Vec<u8>) -> (StatusCode, Value) {
-        let r = req(Method::PUT, uri)
+        self.send_raw(token, Method::PUT, uri, "application/octet-stream", bytes)
+            .await
+    }
+
+    /// 任意の本文と Content-Type で送る（壊れた JSON など）
+    async fn send_raw(
+        &self,
+        token: &str,
+        method: Method,
+        uri: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> (StatusCode, Value) {
+        let r = req(method, uri)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_TYPE, content_type)
             .body(Body::from(bytes))
             .unwrap();
         let res = self.router.clone().oneshot(r).await.unwrap();
@@ -684,10 +700,135 @@ async fn chunk_body_over_limit_is_413() {
     assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{v}");
     assert_eq!(v["error"], "too_large");
     // 本文の上限（40 MiB）を超えるものは読む前に 413
-    let (st, _) = app
+    let (st, v) = app
         .chunk(&token, RIP, "01.flac", 0, vec![0u8; (40 << 20) + 1])
         .await;
     assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(v["error"], "too_large", "本文の上限の 413 も JSON: {v}");
+    assert!(v["message"].is_string());
     let part = app.inbox_path(&format!(".spindle-macrip-{RIP}/g1/01.flac.part"));
     assert!(std::fs::metadata(&part).map_or(0, |m| m.len()) == 0);
+}
+
+/// 取り出しの失敗（壊れた JSON・世代が数でない・offset が無い・不正な rip_id）も `{ error, message }` の 400
+#[tokio::test(flavor = "multi_thread")]
+async fn extractor_rejections_are_json() {
+    let app = App::with_macrip(sha_verify()).await;
+    let token = device(&app, "Mac").await;
+    app.begin_rip(&token, RIP, &fake_bytes()).await;
+    let bad = |st: StatusCode, v: &Value, what: &str| {
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{what}: {v}");
+        assert_eq!(v["error"], "bad_request", "{what}: {v}");
+        assert!(v["message"].is_string(), "{what}: {v}");
+    };
+    let broken = b"{not json".to_vec();
+    for (method, uri) in [
+        (Method::POST, "/api/agent/rips".to_string()),
+        (Method::POST, "/api/agent/rips/status".to_string()),
+        (Method::POST, format!("/api/agent/rips/{RIP}/publish")),
+        (Method::PUT, format!("/api/agent/rips/{RIP}/draft")),
+    ] {
+        let (st, v) = app
+            .send_raw(&token, method, &uri, "application/json", broken.clone())
+            .await;
+        bad(st, &v, &uri);
+    }
+    let (st, v) = app
+        .put_bytes(
+            &token,
+            &format!("/api/agent/rips/{RIP}/g/x/files/01.flac?offset=0"),
+            vec![1],
+        )
+        .await;
+    bad(st, &v, "世代が数でない");
+    let (st, v) = app
+        .put_bytes(
+            &token,
+            &format!("/api/agent/rips/{RIP}/g/1/files/01.flac"),
+            vec![1],
+        )
+        .await;
+    bad(st, &v, "offset が無い");
+    let (st, v) = app.status(&token, "not-a-rip-id").await;
+    bad(st, &v, "不正な rip_id");
+}
+
+/// 公開の本文の上限（8 MiB）を超えたら JSON の 413 too_large
+#[tokio::test(flavor = "multi_thread")]
+async fn publish_body_over_limit_is_413() {
+    let app = App::with_macrip(sha_verify()).await;
+    let token = device(&app, "Mac").await;
+    let mut body = publish_body();
+    body["companions"]["log"] = Value::String("x".repeat((8 << 20) + 1));
+    let (st, v) = app
+        .agent_call(
+            Some(&token),
+            Method::POST,
+            &format!("/api/agent/rips/{RIP}/publish"),
+            Some(body),
+        )
+        .await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{v}");
+    assert_eq!(v["error"], "too_large");
+    assert!(v["message"].is_string());
+}
+
+/// 照合係に積まれないまま Complete で残ったファイル（積んだ札が失われた）は、公開の not_complete の後の一巡で
+/// 積み直され、照合を通る（問い合わせを挟まずに確かめる）
+#[tokio::test(flavor = "multi_thread")]
+async fn complete_file_is_resubmitted_after_publish_not_complete() {
+    let app = App::with_macrip(sha_verify()).await;
+    let token = device(&app, "Mac").await;
+    let bytes = fake_bytes();
+    app.begin_rip(&token, RIP, &bytes).await;
+    // API を通さずに受け取る（札を照合係に渡さない）。要求は並ばないので別の鍵の表でよい
+    let inbox = RootDir::open(app.inbox.as_ref().unwrap()).unwrap();
+    let locks = MacRipLocks::default();
+    let dev = read_receipt(&inbox, RIP).unwrap().unwrap().device_uuid;
+    for (i, b) in bytes.iter().enumerate() {
+        let (resp, ticket) = receive_chunk(
+            &inbox,
+            &locks,
+            &dev,
+            RIP,
+            1,
+            &format!("{:02}.flac", i + 1),
+            0,
+            b,
+            NOW,
+            &|_| false,
+        )
+        .unwrap();
+        assert!(resp.complete && ticket.is_some());
+    }
+    app.idle().await;
+    let states = || {
+        read_receipt(&inbox, RIP)
+            .unwrap()
+            .unwrap()
+            .latest()
+            .unwrap()
+            .files
+            .iter()
+            .map(|f| f.state.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        states(),
+        [FileState::Complete, FileState::Complete],
+        "まだ誰も積んでいない"
+    );
+
+    let (st, v) = app
+        .agent_call(
+            Some(&token),
+            Method::POST,
+            &format!("/api/agent/rips/{RIP}/publish"),
+            Some(publish_body()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"], "not_complete");
+    app.idle().await;
+    assert_eq!(states(), [FileState::Verified, FileState::Verified]);
 }

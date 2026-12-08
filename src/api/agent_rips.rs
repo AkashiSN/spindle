@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -40,6 +41,9 @@ use crate::jobs::handlers::inbox::new_inbox_job;
 
 /// `POST /api/agent/rips/status` の 1 回の要求で問い合わせられる件数の上限
 pub const STATUS_BATCH_MAX: usize = 200;
+
+/// `POST /api/agent/rips/{rip_id}/publish` の本文の上限（ログ・CUE・TOC の本文と下書きを含む）
+pub const PUBLISH_BODY_LIMIT: usize = 8 << 20;
 
 /// 受け口の失敗の応答（`Response` は大きいので箱に入れて `?` で返す）
 pub struct Fail(Box<Response>);
@@ -206,14 +210,40 @@ async fn status_of(
     Ok(s)
 }
 
+/// 取り出しの失敗も `{ error, message }` で答える（agent はどの誤りの本文も JSON として読む）。
+/// 本文の上限を超えたものは 413 `too_large`、それ以外は 400 `bad_request`
+fn rejection(status: StatusCode, text: String) -> Fail {
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        error_response_with_message(StatusCode::PAYLOAD_TOO_LARGE, "too_large", text).into()
+    } else {
+        error_response_with_message(StatusCode::BAD_REQUEST, "bad_request", text).into()
+    }
+}
+
+fn json_body<T>(r: Result<Json<T>, JsonRejection>) -> Result<T, Fail> {
+    r.map(|Json(v)| v)
+        .map_err(|e| rejection(e.status(), e.body_text()))
+}
+
+fn path_of<T>(r: Result<Path<T>, PathRejection>) -> Result<T, Fail> {
+    r.map(|Path(v)| v)
+        .map_err(|e| rejection(StatusCode::BAD_REQUEST, e.body_text()))
+}
+
+fn query_of<T>(r: Result<Query<T>, QueryRejection>) -> Result<T, Fail> {
+    r.map(|Query(v)| v)
+        .map_err(|e| rejection(StatusCode::BAD_REQUEST, e.body_text()))
+}
+
 /// `POST /api/agent/rips`: 送信を始める・続ける（世代を作る・続きの世代を返す・公開済みの件を返す）。
 /// 応答は状態の問い合わせと同じ（`receiving` か既存の状態）
 pub async fn begin(
     State(state): State<AppState>,
     Extension(dev): Extension<AgentDevice>,
-    Json(req): Json<BeginRequest>,
+    req: Result<Json<BeginRequest>, JsonRejection>,
 ) -> Result<Response, Fail> {
     let cx = ctx(&state)?;
+    let req = json_body(req)?;
     let rip_id = req.manifest.rip_id.clone();
     let (st, c, uuid) = (state.clone(), cx.clone(), dev.uuid.clone());
     blocking(move |h| {
@@ -248,11 +278,14 @@ pub struct ChunkQuery {
 pub async fn chunk(
     State(state): State<AppState>,
     Extension(dev): Extension<AgentDevice>,
-    Path((rip_id, generation, name)): Path<(String, u32, String)>,
-    Query(q): Query<ChunkQuery>,
-    body: Bytes,
+    path: Result<Path<(String, u32, String)>, PathRejection>,
+    q: Result<Query<ChunkQuery>, QueryRejection>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Fail> {
     let cx = ctx(&state)?;
+    let (rip_id, generation, name) = path_of(path)?;
+    let q = query_of(q)?;
+    let body = body.map_err(|e| rejection(e.status(), e.body_text()))?;
     let c = cx.clone();
     let (resp, ticket) = blocking(move |_| {
         receive_chunk(
@@ -279,10 +312,12 @@ pub async fn chunk(
 pub async fn publish(
     State(state): State<AppState>,
     Extension(dev): Extension<AgentDevice>,
-    Path(rip_id): Path<String>,
-    Json(req): Json<PublishRequest>,
+    rip_id: Result<Path<String>, PathRejection>,
+    req: Result<Json<PublishRequest>, JsonRejection>,
 ) -> Result<Response, Fail> {
     let cx = ctx(&state)?;
+    let rip_id = path_of(rip_id)?;
+    let req = json_body(req)?;
     let (c, uuid, id) = (cx.clone(), dev.uuid.clone(), rip_id.clone());
     let res = blocking(move |_| {
         // NotComplete は内側の Result で受ける（その後の一巡で照合の札を積み直す）
@@ -330,9 +365,10 @@ pub async fn publish(
 pub async fn status_one(
     State(state): State<AppState>,
     Extension(dev): Extension<AgentDevice>,
-    Path(rip_id): Path<String>,
+    rip_id: Result<Path<String>, PathRejection>,
 ) -> Result<Response, Fail> {
     let cx = ctx(&state)?;
+    let rip_id = path_of(rip_id)?;
     let s = status_of(&state, &cx, dev.uuid, rip_id).await?;
     Ok(Json(s).into_response())
 }
@@ -342,9 +378,10 @@ pub async fn status_one(
 pub async fn status_batch(
     State(state): State<AppState>,
     Extension(dev): Extension<AgentDevice>,
-    Json(req): Json<StatusBatchRequest>,
+    req: Result<Json<StatusBatchRequest>, JsonRejection>,
 ) -> Result<Response, Fail> {
     let cx = ctx(&state)?;
+    let req = json_body(req)?;
     if req.rip_ids.len() > STATUS_BATCH_MAX {
         return Err(MacRipError::BadRequest(format!(
             "一度に問い合わせられるのは {STATUS_BATCH_MAX} 件まで"
@@ -380,10 +417,12 @@ pub async fn status_batch(
 pub async fn draft(
     State(state): State<AppState>,
     Extension(dev): Extension<AgentDevice>,
-    Path(rip_id): Path<String>,
-    Json(_upd): Json<DraftUpdate>,
+    rip_id: Result<Path<String>, PathRejection>,
+    upd: Result<Json<DraftUpdate>, JsonRejection>,
 ) -> Result<Response, Fail> {
     let cx = ctx(&state)?;
+    let rip_id = path_of(rip_id)?;
+    let _upd = json_body(upd)?;
     let c = cx.clone();
     blocking(move |_| {
         with_receipt_guard(&c.mr.locks, &rip_id, |guard| {

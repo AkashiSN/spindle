@@ -89,7 +89,10 @@ pub fn router(state: AppState) -> Router<AppState> {
             "/rips/{rip_id}/g/{generation}/files/{name}",
             put(agent_rips::chunk).layer(DefaultBodyLimit::max(super::upload::CHUNK_LIMIT)),
         )
-        .route("/rips/{rip_id}/publish", post(agent_rips::publish))
+        .route(
+            "/rips/{rip_id}/publish",
+            post(agent_rips::publish).layer(DefaultBodyLimit::max(agent_rips::PUBLISH_BODY_LIMIT)),
+        )
         .route("/rips/{rip_id}/draft", put(agent_rips::draft))
         .fallback(not_found)
         .route_layer(middleware::from_fn_with_state(state, guard))
