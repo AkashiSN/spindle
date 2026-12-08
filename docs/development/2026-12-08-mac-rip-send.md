@@ -1,0 +1,613 @@
+# 計画 5: Mac の取り込みの送信とサーバの受け口 Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Mac のステージングに溜まった盤を、利用者が選んで「選んだものを送信」を押したときだけ、1 枚ずつ・途切れても続きから、LAN でも Cloudflare Access の向こうでもサーバへ送り、サーバでは全部デコードして照合してから、サーバで吸った盤と同じ形の「CD 由来の取り込み」として Inbox に入れる。Mac で直した下書きはその件の下書きとして最初から入り、承認前なら送り直せ、サーバで人が直した後は上書きしない。Mac の画面は盤ごとにサーバでの状態（受信中／Inbox で承認待ち／Library に配置済み／破棄）を出す。
+
+**この計画に入れないもの（計画 6）:** 配置後の Mac のステージングの削除、「Mac からも消す」（論理削除 + 7 日）、Library に残る配置の証跡の記録。この計画の状態の問い合わせは画面に出すためだけのもので、**Mac のファイルは何も消さない**。
+
+**Architecture:** サーバは `/api/agent/rips/...`（Bearer。既存の `agent::guard` は `transport = 'agent'`（iPhone（Mac 経由））の端末のトークンしか通さない）を足す。状態の正は Inbox 直下の隠しディレクトリ `.spindle-macrip-<rip_id>/` の受信記録 `rip.json`（ファイル）で、DB に表を作らない（不変条件 1。アップロード D-116 と同じ考え方）。チャンクは `.part` の実際の大きさが正（アップロードと同じ）。ファイルが揃うたびに sha256 と全デコード（PCM の MD5・サンプル数・形式・TOC の長さ）で照合し、全部が通ったら世代のディレクトリでタグとサイドカーを書いてから `CD/…` へ 1 回の rename で公開し、`inbox` ジョブを投入する。Mac の下書きはサイドカーの `mac` に版つきで持ち、提案を作るときに重ねる。承認画面の承認はその版を確かめる。agent は送信の待ち行列（1 枚ずつ）と、盤ごとの送信の状態（`disc.json` の `send`）を持ち、画面に進み具合・速度・残り時間・失敗の理由と次の操作を出す。
+
+**Tech Stack:** Rust（本体・`spindle-cd`・`spindle-agent`）、axum、rusqlite（既存の `Db::read` / `Db::transaction`）、symphonia（本体の `decode_s16`）、`sha2`、reqwest blocking（agent の既存の `HttpServer`）、React + TypeScript、vitest。
+
+**Spec:** `docs/development/2026-12-08-mac-rip-design.md`（「利用者が決めたこと」「画面」の送信、§3 下書き、§5 送信、§6 の状態の問い合わせ、「設計者の判断で決めたこと」）。前提: 計画 4（`docs/development/2026-12-08-mac-rip-local.md`。`StagingStore` / `DiscRecord` / `DraftFile` / `RipSidecar` / `RipEntry` / `RipOrigin` / `track_file_names` / `EventBus`）、[D-116](../decisions/D-116.md)、[D-119](../decisions/D-119.md)、[D-121](../decisions/D-121.md)。この計画が作る判断の記録は **D-124**（送信と受け口）と **D-125**（実効の下書きと版）。
+
+## 利用者に確認したいこと
+
+設計者の判断（利用者の確認待ち）のうち、この計画で採ったもの:
+
+1. **Mac の下書きのサーバ側の置き場はサイドカー**（`spindle-inbox.json` の `mac`）。提案を作るときに重ね、DB の保存済みの下書き（承認で入る `inbox_items.draft`）があればそちらが勝つ。送り直しの 409 は版とハッシュで判定し、下書きのトラックは `NN.flac` で結びつける
+2. **届いた FLAC は送信のマニフェストの期待値（トラックごとの PCM の MD5・サンプル数）に対して全部デコードして照合する**
+3. **rip を送れるトークンは Mac 経由の端末の pair で得たものに限る**。既存の `agent::guard` が `transport = 'agent'` の端末しか通さないので、それで満たす（追加の検査は置かない）
+4. **「Library に配置済み」の判定は Inbox の行に頼らない**。この計画では「受信記録の公開先 → Inbox の行 → 無ければ Library の active なトラックの `audio_md5` が全トラック分あるか」で出す。表示のためだけで、何も消さない。消す判断に使う確かな証跡は計画 6 で作る
+
+設計が触れていない・計画で決めた、利用者に見える振る舞い:
+
+5. **サーバの承認画面にも 1 つだけ変化が入る**: 承認画面を開いている間に Mac から下書きが届いたら、承認は 409 で止まり「Mac から新しい下書きが届きました。画面を読み込み直してから承認してください」と出る（設計 §3 の「承認画面の保存も版を見る」を満たすため。設計の「Mac で取り込み」の表示のほかは変えない、の例外）
+6. **公開先の名前がぶつかったら ` (2)`〜` (9)` を付ける**（同じ盤をサーバでも吸った・破棄待ちの前の世代が残っている、など）
+7. **送った後の下書きの修正は「下書きを送り直す」を押したときに送る**（自動では送らない。出先で不意に Cloudflare のログインを求めないため）
+8. **送った後は MusicBrainz の候補を選び直せない**（トラックの MusicBrainz ID は最初の送信でタグに入り、承認画面でも直せない鍵のため。文字の修正だけ）
+9. **却下（破棄の要求をしていない）も「サーバで破棄」として扱い、「送り直す」で新しい件を作れる**。前の却下の件はサーバの既存の規則（D-90）のまま残る
+10. **サーバの受信記録の保持**: 公開した件が Inbox から消えてから `[gc].retention_days`（既定 7 日）で消す。受信途中のまま `[upload].stale_days`（既定 30 日）動きが無いものは破棄扱いにし、さらに `[gc].retention_days` 後に消す（サーバ側の途中のファイルだけ。Mac の取り込みは残る）。消えた後の問い合わせは「サーバに記録がありません」
+11. **1 チャンクは 8 MiB**（32 MiB 以下の範囲で、弱い回線での 1 要求の時間を短くする）。回線の失敗は 1 チャンクにつき 2・5・10 秒おいて 3 回まで自動でやり直し、それでも駄目なら止めて「続きから送る」を出す
+12. **画面を開いたときの状態の問い合わせは黙って行う**（Access のログインが要っても小窓を出さず「状態を確かめるにはログインが必要です」とだけ出す）。「状態を更新」ボタンでも問い合わせる
+
+## Global Constraints
+
+- CLAUDE.md の規約（計画 4 と同じ）: `unwrap` / `expect` / `panic!` を非テストで使わない。外部プロセスはタイムアウト・終了コード・stderr。ファイルは root の dirfd から（本体は `RootDir` の `open_*` / `rename_noreplace` / `create_dir_all`）。`String` で結合しない。時刻は epoch 秒。ユーザ向けの文は日本語
+- 不変条件 1: 受信の状態の正は `.spindle-macrip-<rip_id>/rip.json` と `.part` の実際の大きさ。DB を消しても、受信記録・Inbox・Library のファイルから状態の問い合わせが同じ答えを返すこと。DB のスキーマは変えない（`db/migrations` は触らない）
+- 不変条件 5: ファイルを排他ロックしない。直列化はプロセス内の鍵（rip_id ごと）と DB の単一の書き込みコネクション
+- 不変条件 6 / 冪等: begin・チャンク・公開・下書きの更新は、同じ要求の再送で同じ結果になること。共通層は冪等でない要求を無条件に再実行しない（D-119）
+- 禁止事項: Mac のファイルを消さない（この計画の agent のコードは staging のファイルを unlink しない）。サーバは受信記録のディレクトリの中の自分のファイル以外を消さない（公開済みの件・Library に触らない）
+- 生 SQL を組み立てない（`audio_md5 IN (…)` もバインドパラメータの個数を作って渡す）
+- 受信の検証（設計 §5）: ヘッダの比較だけで済ませない。sha256（転送の破損）と、全デコードした PCM の MD5・サンプル数・44.1kHz / 16bit / 2ch・TOC のトラック長（音声の同一性）を両方見る
+- 送信は必ず利用者の操作から始める。1 枚ずつ順に送る。送信中も取り込みと編集は続けられる。取り込み中・送信中はスリープを抑止（計画 4 の `sleep::hold`）
+- Cloudflare Access（D-119）: `cf-access-token` は pair した https の origin にだけ付け、ログ・画面に出さない。リダイレクトは追わない。チャンクの途中で切れたら受け取り済みの位置を問い合わせてから続ける
+- 画面の文言（設計で固定）: 「選んだものを送信」「Cloudflare へのログインが必要です」「Cloudflare にログイン」「送信を止める」「続きから送る」「ログインして続ける」「送り直す」「サーバで編集済み」、サーバの Inbox の「Mac で取り込み（<ホスト名> / <ドライブ>）」
+- 本文の上限: チャンクの経路だけ `DefaultBodyLimit::max(40 << 20)`（サーバの既存のアップロードと同じ `upload::CHUNK_LIMIT`）。サーバは 1 チャンク 32 MiB を超えたら 413
+- 検証: macOS で `cargo clippy -p spindle-cd -p spindle-agent --all-targets --features spindle-agent/fake,spindle-cd/fake -- -D warnings`、`cargo test -p spindle-cd --features fake`、`cargo test -p spindle-agent --features fake`、`cd web && npx vitest run && npm run lint && npm run build`。本体は Linux の Docker で `cargo clippy --workspace --all-targets -- -D warnings` と該当の `cargo test --test …`（コントローラが実行）。`flac` が要る試験は `require_flac!` で skip
+- コミットは `git -c commit.gpgsign=false commit`。`https://claude.ai/` の URL を書かない
+
+## Review Focus
+
+1. 公開の rename の後で応答が失われ、Mac が同じ id・同じ中身で送り直す → Inbox に 2 件できず、既存の件を返す（Task 4 `publish_retry_after_crash_returns_existing`、Task 2 `begin_same_content_after_publish_returns_existing`）
+2. チャンクの途中で回線が切れる・同じチャンクが二重に届く → サーバの `.part` の大きさが正で、agent はサーバの返す位置から続け、バイトが重複も欠落もしない（Task 3 `chunk_offset_mismatch_reports_received`、Task 11 `resume_after_cut_continues_from_server_offset`）
+3. 転送中に壊れた・違う音声のファイル → 公開されず 422 で止まり、そのファイルだけ 0 から送り直せる（Task 3 `corrupt_file_is_rejected_before_publish`）
+4. 下書きの行き違い: サーバで承認した後の Mac の送り直し・古い承認画面での承認 → どちらも上書きせず 409（Task 7 `mac_draft_after_server_edit_is_conflict`・`approve_with_stale_draft_rev_is_conflict`）
+5. 送っている途中で Access のログインが切れる → その盤で止まって「ログインして続ける」、後ろの盤は待ち行列に残り、ログインの後は続きから進む（Task 11 `access_expiry_mid_send_pauses_queue`）
+
+---
+
+### Task 1: 送信の型（`spindle-cd::sendproto`）
+
+**Files:**
+- Create: `spindle-cd/src/sendproto.rs`
+- Modify: `spindle-cd/src/lib.rs`、`spindle-cd/Cargo.toml`（`cargo add -p spindle-cd sha2`）
+- Test: `spindle-cd/src/sendproto.rs` の tests
+
+**Interfaces:**
+- Produces（serde は snake_case。サーバと agent が同じ型を使う）:
+  - `pub const SERVER_CHUNK_MAX: usize = 32 << 20`、`pub const AGENT_CHUNK: usize = 8 << 20`
+  - `pub fn is_rip_id(s: &str) -> bool`（32 桁の小文字 16 進）
+  - `pub struct ManifestFile { pub name: String, pub size: u64, pub sha256: String, pub pcm_md5: String, pub samples: u64 }`
+  - `pub struct RipManifest { pub rip_id: String, pub toc: String, pub content_sha256: String, pub files: Vec<ManifestFile> }`
+  - `pub fn content_sha256(toc: &str, files: &[ManifestFile]) -> String`（`toc` + 改行 + ファイルごとに `<name>:<pcm_md5>:<samples>` + 改行 の sha256。sha256・size は含めない: 中身の同一性は音声で決める）
+  - `pub struct BeginRequest { pub manifest: RipManifest, #[serde(default)] pub resend: bool }`
+  - `pub enum ServerRipState { Receiving, PendingApproval, Approved, Placed, Discarded, Unknown }`
+  - `pub struct FileProgress { pub name: String, pub total: u64, pub received: u64, pub verified: bool }`
+  - `pub struct InboxRef { pub rel_dir: String, pub item_id: Option<i64>, pub item_state: Option<String>, pub discard_requested_at: Option<i64> }`
+  - `pub struct DraftState { pub rev: u64, pub server_edited: bool }`
+  - `pub struct RipStatus { pub rip_id: String, pub state: ServerRipState, pub generation: Option<u32>, pub files: Vec<FileProgress>, pub inbox: Option<InboxRef>, pub draft: Option<DraftState>, pub can_resend: bool }`
+  - `pub struct ChunkResponse { pub received: u64, pub complete: bool, pub verified: bool }`
+  - `pub struct Companions { pub log: String, pub cue: String, pub toc: String }`（本文）
+  - `pub struct PublishRequest { pub generation: u32, pub rip: RipEntry, pub category: Option<String>, pub draft: DiscMetadata, pub draft_sha256: String, pub companions: Companions }`
+  - `pub struct DraftUpdate { pub base_rev: u64, pub draft: DiscMetadata, pub draft_sha256: String }`、`pub struct DraftUpdated { pub rev: u64 }`
+  - `pub struct StatusBatchRequest { pub rip_ids: Vec<String> }`（200 件まで）、`pub struct StatusBatchResponse { pub rips: Vec<RipStatus> }`
+  - `pub fn draft_sha256(d: &DiscMetadata) -> String`（`serde_json::to_vec` の sha256。欄の順は構造体で決まる）
+
+- [ ] **Step 1: 失敗するテストを書く** — `content_hash_ignores_sha256_and_size`（sha256・size だけ違う 2 つで同じ値）、`content_hash_changes_with_pcm_md5`、`is_rip_id_accepts_only_32_lower_hex`（`"../x"`・大文字・31 桁は偽）、`rip_status_roundtrips_json`（`"state":"pending_approval"`）
+- [ ] **Step 2: 落ちることを確かめる** — `cargo test -p spindle-cd sendproto`
+- [ ] **Step 3: 実装する**
+- [ ] **Step 4: 通す**（同じコマンド）
+- [ ] **Step 5: コミット** — `git -c commit.gpgsign=false commit -m "spindle-cd: Mac の取り込みの送信の型"`
+
+---
+
+### Task 2: 受信記録と再送の状態機械（サーバ）
+
+**Files:**
+- Create: `src/import/macrip/mod.rs`、`src/import/macrip/receipt.rs`、`src/import/macrip/begin.rs`
+- Modify: `src/import/mod.rs`（`pub mod macrip;`）
+- Test: `src/import/macrip/begin.rs` の tests（状態機械は純粋関数で全部の行を見る）、`tests/macrip_receipt.rs`
+
+**受信記録の形:**
+
+```text
+<Inbox>/.spindle-macrip-<rip_id>/
+  rip.json          Receipt（正）
+  g<N>/             世代 N の受け取り中のファイル（NN.flac.part → 揃ったら NN.flac）。公開でこのディレクトリごと CD/… へ rename
+```
+
+**Interfaces:**
+- Produces:
+  - `pub const RECEIPT_PREFIX: &str = ".spindle-macrip-"`、`pub const RECEIPT_NAME: &str = "rip.json"`
+  - `pub struct Receipt { pub version: u32, pub rip_id: String, pub device_uuid: String, pub content_sha256: String, pub created_at: i64, pub updated_at: i64, pub generations: Vec<Generation>, pub gone_at: Option<i64> }`
+  - `pub struct Generation { pub generation: u32, pub created_at: i64, pub updated_at: i64, pub manifest: RipManifest, pub verified: Vec<String>, pub publishing_to: Option<String>, pub published: Option<Published>, pub abandoned_at: Option<i64> }`、`pub struct Published { pub rel_dir: String, pub published_at: i64 }`
+  - `#[derive(Clone, Default)] pub struct MacRipLocks`（rip_id ごとの `Arc<Mutex<()>>` の表。`UploadLocks` と同じ作り。std の Mutex なので `spawn_blocking` の中で取る）
+  - `pub fn receipt_dir(rip_id: &str) -> Result<RelPath, MacRipError>`（`is_rip_id` を通したものだけ）、`pub fn generation_dir(rip_id: &str, g: u32) -> Result<RelPath, MacRipError>`
+  - `pub fn read_receipt(inbox: &RootDir, rip_id: &str) -> Result<Option<Receipt>, MacRipError>`、`pub fn with_receipt<T>(inbox: &RootDir, locks: &MacRipLocks, rip_id: &str, f: impl FnOnce(&mut Option<Receipt>) -> Result<T, MacRipError>) -> Result<T, MacRipError>`（鍵の中で読み、変われば tmp + rename + fsync で書く）
+  - `pub enum MacRipError`（thiserror。`BadRequest(String)`・`Owner`・`ContentMismatch`・`StillInInbox`・`AlreadyPlaced`・`Generation`・`Offset { received: u64 }`・`TooLarge(String)`・`NoSpace`・`NotComplete`・`VerifyFailed { file: String, reason: String }`・`NotPublished`・`Fs(FsError)`・`Io`・`Json`）。API の写像は Task 6
+  - `pub enum Placement { Pending, Approved, Placed, Discarded }`（最新の公開済みの世代の今の状態。Task 5 の `published_state` が作る）
+  - `pub fn validate_manifest(m: &RipManifest, cfg: &UploadConfig) -> Result<Toc, MacRipError>`（`is_rip_id`、TOC が読める、ファイル数 = 音声トラック数、名前 = `track_file_names`、`samples[i]` = TOC のトラック長、`content_sha256` を計算し直して一致、1 ファイル ≤ `max_file_bytes`、合計 ≤ `max_upload_bytes`、sha256 / pcm_md5 が 16 進）
+  - `pub enum BeginDecision { Create, Resume { generation: u32 }, Existing, NewGeneration { generation: u32 } }`
+  - `pub fn decide_begin(existing: Option<&Receipt>, req: &BeginRequest, device_uuid: &str, placement: Option<Placement>) -> Result<BeginDecision, MacRipError>`
+
+再送の状態機械（`decide_begin`。設計 §5 codex 指摘 5）:
+
+| 受信記録 | 要求 | 結果 |
+|---|---|---|
+| 無い（初回・受信記録の GC の後） | どれでも | `Create`（世代 1） |
+| `device_uuid` が違う | どれでも | `Err(Owner)`（403） |
+| `content_sha256` が違う | どれでも | `Err(ContentMismatch)`（409） |
+| 最新の世代が受信中（未公開・破棄扱いでない） | どれでも | `Resume` |
+| 最新の世代が受信中で破棄扱い（`abandoned_at`） | どれでも | `NewGeneration`（途中のファイルは GC が消す） |
+| 公開済み・`Pending` / `Approved` | `resend: false` / `true` | `Existing` / `Err(StillInInbox)` |
+| 公開済み・`Placed` | `false` / `true` | `Existing` / `Err(AlreadyPlaced)` |
+| 公開済み・`Discarded` | `false` / `true` | `Existing`（`can_resend: true`）/ `NewGeneration` |
+
+Inbox の行の 24 時間後の消滅・DB の全損では `placement` が Task 5 の規則（Inbox のディレクトリと Library のファイル）で決まるので、同じ表に乗る。破棄待ち（猶予中でファイルがある）は `Discarded`。
+
+- [ ] **Step 1: 失敗するテストを書く** — 表の各行に 1 つ（`begin_without_receipt_creates_generation_1`・`begin_from_other_device_is_owner_error`・`begin_with_different_content_is_rejected`・`begin_while_receiving_resumes`・`begin_same_content_after_publish_returns_existing`・`resend_while_pending_is_still_in_inbox`・`resend_after_placed_is_rejected`・`resend_after_discard_starts_new_generation`・`begin_after_abandoned_receiving_starts_new_generation`）と、`validate_manifest_rejects_samples_not_matching_toc`・`validate_manifest_rejects_wrong_content_hash`・`validate_manifest_rejects_names_not_track_file_names`。`tests/macrip_receipt.rs::with_receipt_writes_atomically_and_survives_reread`
+- [ ] **Step 2: 落ちることを確かめる** — Linux（Docker）: `cargo test --lib import::macrip` と `cargo test --test macrip_receipt`
+- [ ] **Step 3: 実装する**
+- [ ] **Step 4: 通す**（同じコマンド）
+- [ ] **Step 5: コミット** — `git -c commit.gpgsign=false commit -m "macrip: 受信記録と再送の状態機械"`
+
+---
+
+### Task 3: チャンクの受け取りと、揃ったファイルの全デコード照合（サーバ）
+
+**Files:**
+- Create: `src/import/macrip/receive.rs`、`src/import/macrip/verify.rs`
+- Test: `tests/macrip_receive.rs`
+
+**Interfaces:**
+- Consumes: Task 2、`crate::media::fingerprint::{decode_s16, flac_streaminfo}`、`RootDir::{create_truncate, open_append, rename_noreplace, free_bytes}`
+- Produces:
+  - `pub fn begin(inbox: &RootDir, locks: &MacRipLocks, cfg: &UploadConfig, device_uuid: &str, req: &BeginRequest, placement: Option<Placement>, now: i64) -> Result<BeginOutcome, MacRipError>`（`validate_manifest` → 鍵の中で `decide_begin` → 世代を作る。`Create` / `Resume` / `NewGeneration` のときは空き容量を見る: `free_bytes` が「残りのバイト数 + 256 MiB」未満なら `NoSpace`）。`pub enum BeginOutcome { Receiving { generation: u32 }, Existing }`
+  - `pub fn receive_chunk(inbox: &RootDir, locks: &MacRipLocks, rip_id: &str, generation: u32, name: &str, offset: u64, bytes: &[u8], now: i64, fault: &dyn Fn(ChunkStep) -> bool) -> Result<ChunkResponse, MacRipError>`
+  - `pub fn file_progress(inbox: &RootDir, r: &Receipt, g: &Generation) -> Result<Vec<FileProgress>, MacRipError>`（`.part` / 完成の実際の大きさから）
+  - `pub enum ChunkStep { AfterAppend, AfterRename }`（障害注入。本番は `&|_| false`）
+  - `verify.rs`: `pub fn verify_file(file: std::fs::File, expect: &ManifestFile) -> Result<(), VerifyFailure>`、`pub enum VerifyFailure { Sha256, Format(String), Samples { expected: u64, got: u64 }, PcmMd5, Decode(String) }`（文は日本語。例「PCM の MD5 が Mac の取り込みと一致しません」）
+
+受け取りの規則（アップロードの `receive_chunk` と同じ考え方）:
+
+```text
+世代が最新でない・公開済み → Generation（409）。名前がマニフェストに無い → BadRequest
+bytes.len() > SERVER_CHUNK_MAX → TooLarge（413）。offset + len > size → BadRequest
+.part の実際の大きさが正: offset == 0 なら create_truncate、それ以外は open_append して大きさ != offset なら Offset { received: 大きさ }
+追記 → sync_all。大きさ == size なら NN.flac.part → NN.flac（rename_noreplace + 親の fsync）→ verify_file
+  通れば Generation.verified に名前を足す（ChunkResponse.verified = true）
+  通らなければ NN.flac を NN.flac.part に戻して長さ 0 に切り詰め、VerifyFailed { file, reason }（422。Mac はそのファイルを 0 から送り直す）
+完成済みへの offset == size の空の要求は { received: size, complete: true, verified } を返す（確かめ）。中身のある要求は Offset { received: size }
+verified に入ったファイルは大きさを見ずに received = size・complete・verified と答える（公開の手順でタグを書くと大きさが変わるため）
+追記の後・rename の前に落ちた .part（大きさ == size）は、次にそのファイルに触れたとき（チャンク・状態の問い合わせ）に rename と照合を進める
+verify_file: sha256（ストリームで）→ flac_streaminfo が 44100 Hz・2 ch・16 bit・total_samples == expect.samples →
+  decode_s16 で全部デコードし、LE の i16 バイト列の MD5 == expect.pcm_md5、フレーム数 == expect.samples
+空き容量・クォータの不足は NoSpace（507）
+```
+
+- [ ] **Step 1: 失敗するテストを書く**（FLAC は `require_flac!` で擬似 PCM から作る。期待値は `spindle_cd::encode::pcm_md5s`）
+
+```rust
+#[test] fn chunks_complete_and_verify() { /* 2 ファイルを 3 チャンクずつ → 最後に verified = true、Generation.verified に 2 つ */ }
+#[test]
+fn chunk_offset_mismatch_reports_received() {
+    // 1 MiB 受け取った後、offset 0 以外のずれた位置（2 MiB）で送る → Offset { received: 1 MiB }、.part は 1 MiB のまま
+    // 同じ 1 MiB 目からのチャンクを 2 回送る → 2 回目は Offset { received: 2 MiB }（重複しない）
+}
+#[test]
+fn corrupt_file_is_rejected_before_publish() {
+    // 最後のチャンクの 1 バイトを変える → VerifyFailed { file: "01.flac", reason } で sha256 の理由、file_progress の received == 0
+    // sha256 は合うが中身が別の音声（マニフェストの pcm_md5 を別の値で作る）→ PcmMd5
+}
+#[test] fn wrong_format_is_rejected() { /* 48kHz で作った FLAC → Format */ }
+#[test] fn crash_after_append_before_rename_is_completed_on_next_touch() { /* fault(AfterAppend) → 状態の問い合わせで complete・verified */ }
+#[test] fn begin_refuses_when_inbox_lacks_space() { /* free_bytes を差し替えられる形の begin_with で NoSpace */ }
+#[test] fn oversized_chunk_is_too_large() { }
+```
+
+- [ ] **Step 2: 落ちることを確かめる** — Linux（Docker）: `cargo test --test macrip_receive`
+- [ ] **Step 3: 実装する**（空き容量は試験で差し替えられるよう `begin_with(.., free_bytes: &dyn Fn() -> Result<u64, FsError>)` を中に持ち、`begin` は `inbox.free_bytes()` で呼ぶ）
+- [ ] **Step 4: 通す**（同じコマンド）
+- [ ] **Step 5: コミット** — `git -c commit.gpgsign=false commit -m "macrip: チャンクを受け取り、揃ったファイルを全部デコードして照合する"`
+
+---
+
+### Task 4: 公開（Inbox の `CD/…` へ、サーバの取り込みと同じ形で）
+
+**Files:**
+- Create: `src/import/macrip/publish.rs`
+- Modify: `src/import/sidecar.rs`（`Sidecar` に `#[serde(default, skip_serializing_if = "Option::is_none")] pub mac: Option<MacEntry>`）
+- Test: `tests/macrip_publish.rs`
+
+**Interfaces:**
+- Consumes: Task 2・3、`crate::cd::place::{inbox_dir, track_file_names}`、`crate::domain::tags::{write_flac_tags, TransferTags}`、`spindle_cd::riplog::companion_names`、`RipEntryExt::check`、`new_inbox_job`
+- Produces:
+  - `pub struct MacEntry { pub rip_id: String, pub generation: u32, pub device_uuid: String, pub draft: DiscMetadata, pub draft_rev: u64, pub draft_sha256: String }`
+  - `pub fn mac_inbox_dir(toc: &Toc, meta: &DiscMetadata, attempt: u32) -> Result<RelPath, MacRipError>`（`attempt == 1` は `inbox_dir` のまま、2〜9 は最後の要素に ` (<attempt>)`）
+  - `pub fn publish_generation(inbox: &RootDir, locks: &MacRipLocks, rip_id: &str, device_uuid: &str, req: &PublishRequest, now: i64, fault: &dyn Fn(PublishStep) -> bool) -> Result<PublishOutcome, MacRipError>`、`pub enum PublishOutcome { Published { rel_dir: RelPath }, AlreadyPublished { rel_dir: RelPath } }`、`pub enum PublishStep { AfterTags, AfterRename }`
+  - API 層が `PublishOutcome` の後に `jobs.enqueue(new_inbox_job())` を呼ぶ（`Duplicate` も成功）
+
+公開の手順（`place_disc` の「隠しディレクトリで組み立ててから 1 回の rename」と同じ考え方）:
+
+```text
+鍵の中で:
+ 0. 世代が公開済みなら AlreadyPublished（冪等）。publishing_to があり g<N> が無く、その場所のサイドカーの mac.rip_id と generation が
+    自分なら published を記録して AlreadyPublished（rename の後・記録の前に落ちた再実行）
+ 1. 検査: 世代 == req.generation、全ファイルが verified（でなければ NotComplete）、req.rip.check() が通る、req.rip.toc == manifest.toc、
+    req.rip.files == マニフェストの名前、req.rip.log == companion_names(draft.disc_no, draft.disc_count).log、
+    req.rip.report.origin が Some(RipOrigin::Mac)、req.draft.validate(toc)、draft_sha256(req.draft) == req.draft_sha256
+ 2. g<N> の中で: 各 NN.flac に draft.with_placeholder_titles().tags_for(toc, i) を write_flac_tags（同じ値を書き直しても同じ）→ sync
+    同梱ファイル（companion_names の名前で cue / toc / log の本文）→ サイドカー Sidecar { category, rip: Some(req.rip),
+    mac: Some(MacEntry { draft: req.draft, draft_rev: 1, draft_sha256, .. }) }（Sidecar::write）→ fsync_dir
+ 3. attempt = 1..=9: publishing_to = mac_inbox_dir(.., attempt) を rip.json に書く → rename_noreplace(g<N>, それ)。Exists なら次の attempt
+    （9 まで駄目なら BadRequest「Inbox に同じ名前の取り込みが 9 件あります」）→ 親と Inbox 直下の fsync → published を記録
+```
+
+- [ ] **Step 1: 失敗するテストを書く**
+
+```rust
+#[test]
+fn publish_places_like_server_rip() {
+    require_flac!();
+    let rel = publish_ok();  // Task 3 の受け取りまで済ませた世代 1
+    assert_eq!(rel.as_str(), "CD/アーティスト - アルバム [Pmj4hPdkGckCxpSFFMoexmR6r1s-]");
+    let side = Sidecar::read(&inbox, &rel).unwrap().unwrap();
+    assert_eq!(side.mac.as_ref().unwrap().draft_rev, 1);
+    assert!(side.rip.unwrap().check().is_ok());
+    assert_eq!(tag(&inbox, &rel, "01.flac", "TITLE"), "曲 1");
+    assert!(inbox.stat(&rel.join("rip.log").unwrap()).is_ok());
+    assert!(inbox.stat(&generation_dir(RIP, 1).unwrap()).is_err());       // g1 ごと移った
+}
+#[test]
+fn publish_retry_after_crash_returns_existing() {
+    require_flac!();
+    // fault(AfterRename) で rename の後・記録の前に落とす → 同じ要求でもう一度 → AlreadyPublished、CD/ の下は 1 件だけ
+}
+#[test] fn publish_before_all_verified_is_not_complete() { }
+#[test] fn publish_name_collision_gets_suffix() { require_flac!(); /* 同名の CD/… を先に作る → " (2)" */ }
+#[test] fn publish_rejects_entry_without_mac_origin() { }
+#[test] fn publish_rejects_files_not_matching_manifest() { }
+#[test] fn server_sidecar_without_mac_still_parses() { /* 既存のサイドカーの JSON → mac: None */ }
+```
+
+- [ ] **Step 2: 落ちることを確かめる** — Linux（Docker）: `cargo test --test macrip_publish`
+- [ ] **Step 3: 実装する**
+- [ ] **Step 4: 通す** — 同じコマンドと `cargo test --test cd_place --test inbox_sidecar`（サイドカーの既存の振る舞い）
+- [ ] **Step 5: コミット** — `git -c commit.gpgsign=false commit -m "macrip: 照合した盤をサーバの取り込みと同じ形で Inbox に公開する"`
+
+---
+
+### Task 5: 状態の問い合わせ（ファイルが正）
+
+**Files:**
+- Create: `src/import/macrip/status.rs`
+- Modify: `src/db/inbox.rs`（`pub fn active_md5_count(conn: &Connection, md5s: &[[u8; 16]]) -> Result<usize>`。`?` を個数分並べたバインドで、`missing_since IS NULL` の active なトラックの異なる `audio_md5` の数）
+- Test: `tests/macrip_status.rs`
+
+**Interfaces:**
+- Produces:
+  - `pub fn published_state(conn: &Connection, inbox: &RootDir, g: &Generation) -> Result<Placement, MacRipError>`
+  - `pub fn rip_status(conn: &Connection, inbox: &RootDir, rip_id: &str, receipt: Option<&Receipt>) -> Result<RipStatus, MacRipError>`
+
+規則:
+
+```text
+受信記録が無い                      → Unknown（can_resend: true。Mac は「サーバに記録がありません」）
+最新の世代が受信中                  → Receiving（files = file_progress、破棄扱いなら can_resend: true）
+最新の世代が公開済み: Inbox の行を find_by_dir_key(canonical_key(rel_dir)) で引く
+  pending / failed                  → PendingApproval（draft = { rev: サイドカーの mac.draft_rev, server_edited: 行の draft が Some }）
+  approved / placing                → Approved
+  placed                            → Placed
+  rejected（破棄待ちを含む）          → Discarded（inbox.discard_requested_at を載せる。can_resend: true）
+  行が無い: ディレクトリが Inbox にある → PendingApproval（走査の前。draft の rev はサイドカーから、server_edited: false）
+            無い: active_md5_count(マニフェストの pcm_md5) == ファイル数 → Placed、それ以外 → Discarded（can_resend: true）
+```
+
+- [ ] **Step 1: 失敗するテストを書く** — `status_unknown_without_receipt`、`status_pending_after_publish_before_scan`、`status_follows_inbox_row_states`（pending → approved → placed → rejected を行で作る）、`status_placed_after_row_expiry_uses_library_md5`（行を消し・ディレクトリを消し・tracks に同じ `audio_md5` の active 行 → Placed）、`status_survives_db_loss`（新しい `:memory:` DB にマイグレーションだけ → 公開済みでディレクトリがあれば PendingApproval、無く Library の行も無ければ Discarded。受信記録はそのまま）、`status_discard_pending_is_discarded_with_timestamp`、`server_edited_when_row_has_saved_draft`
+- [ ] **Step 2: 落ちることを確かめる** — Linux（Docker）: `cargo test --test macrip_status`
+- [ ] **Step 3: 実装する**
+- [ ] **Step 4: 通す**（同じコマンド）
+- [ ] **Step 5: コミット** — `git -c commit.gpgsign=false commit -m "macrip: 送った盤の状態をファイルと Inbox と Library から答える"`
+
+---
+
+### Task 6: `/api/agent/rips/...` の経路
+
+**Files:**
+- Create: `src/api/agent_rips.rs`
+- Modify: `src/api/agent.rs`（`router` にルートを足す）、`src/api/state.rs`（`AppState` に `macrip: Option<Arc<MacRipState>>`。`pub struct MacRipState { pub locks: MacRipLocks, pub cfg: UploadConfig }`。`inbox` が無ければ 503 `inbox_unavailable`）、`src/main.rs`（`MacRipLocks` を 1 つ作り API と GC（Task 8）で共有）
+- Test: `tests/agent_rips_api.rs`（`tests/agent_api.rs` の pair と Bearer の補助を使う）
+
+**Interfaces:**
+- Consumes: Task 2〜5、`Extension<AgentDevice>`（`uuid` で端末に結びつける）
+- Produces:
+
+```text
+POST /api/agent/rips                                    BeginRequest → 200 RipStatus（Receiving / 既存の状態）
+PUT  /api/agent/rips/{rip_id}/g/{generation}/files/{name}?offset=N   本文はバイト列 → 200 ChunkResponse
+                                                        （DefaultBodyLimit::max(upload::CHUNK_LIMIT)）
+POST /api/agent/rips/{rip_id}/publish                   PublishRequest → 200 RipStatus（PendingApproval）。公開の後に inbox ジョブを投入
+GET  /api/agent/rips/{rip_id}                           → 200 RipStatus（記録が無くても 200 Unknown）
+POST /api/agent/rips/status                             StatusBatchRequest → 200 StatusBatchResponse（読み取りだけ。201 件以上は 400）
+PUT  /api/agent/rips/{rip_id}/draft                     DraftUpdate → 200 DraftUpdated（Task 7）
+```
+
+  - 誤りの写像（本文は既存の `error_response_with_message` の形 `{ error, message }`）: `BadRequest` 400 `bad_request`・`Owner` 403 `rip_owner`・`ContentMismatch` 409 `rip_content_mismatch`・`StillInInbox` 409 `still_in_inbox`・`AlreadyPlaced` 409 `already_placed`・`Generation` 409 `generation`・`Offset` 409 `offset`（本文に `received`）・`NotComplete` 409 `not_complete`・`NotPublished` 409 `not_published`・`TooLarge` 413 `too_large`・`VerifyFailed` 422 `verify_failed`（本文に `file`）・`NoSpace` 507 `no_space`
+  - 公開・問い合わせは、受信記録の `device_uuid` が要求の端末と違えば 403 `rip_owner`（問い合わせも他の端末の取り込みを見せない）
+  - blocking の処理（鍵・ファイル・デコード）は `spawn_blocking`。状態の算出は `db.read` の中
+
+- [ ] **Step 1: 失敗するテストを書く** — `rips_require_bearer`（無しは 401）、`full_send_creates_inbox_item_and_enqueues_inbox_job`（begin → チャンク → publish → GET が PendingApproval、`jobs` に inbox が queued）、`other_device_cannot_read_or_publish`（別の端末の Bearer → 403 rip_owner）、`offset_error_carries_received`、`verify_failed_is_422_with_file`、`status_batch_rejects_more_than_200`、`chunk_body_over_limit_is_413`
+- [ ] **Step 2: 落ちることを確かめる** — Linux（Docker）: `cargo test --test agent_rips_api`
+- [ ] **Step 3: 実装する**
+- [ ] **Step 4: 通す** — 同じコマンドと `cargo test --test agent_api`
+- [ ] **Step 5: コミット** — `git -c commit.gpgsign=false commit -m "api: Mac の取り込みを受け取る /api/agent/rips を足す"`
+
+---
+
+### Task 7: 実効の下書きを 1 つにし、版で行き違いを止める（サーバ）
+
+**Files:**
+- Create: `src/import/macrip/draft.rs`
+- Modify: `src/import/inbox.rs`（`propose` で `apply_mac_draft` を重ねる）、`src/api/inbox.rs`（`approve` に `Query<ApproveQuery>`、`ItemView` に `mac_rip`）、`src/api/agent_rips.rs`（`PUT …/draft`）
+- Test: `tests/macrip_draft.rs`、既存の `tests/inbox_api.rs` 系（変更なしで通ること）
+
+**実効の下書きの規則**（設計 §3 codex 指摘 3。D-125）:
+
+```text
+件の実効の下書きは 1 つ: DB の保存済みの下書き（承認で入る inbox_items.draft）があればそれ（今の merge_saved のまま）、
+  無くサイドカーに mac があれば「提案 + mac.draft の重ね」、どちらも無ければ提案
+版 = サイドカーの mac.draft_rev（Mac 由来の件だけ）。DB の下書きがあるときは「サーバで編集済み」（Mac からは変えられない）
+Mac からの更新（PUT …/draft）は db.transaction の中で（承認と同じ直列化）:
+  受信記録の最新の世代が公開済みでない → NotPublished（409）
+  件の行が無い・state が pending でない・行の draft が Some → server_edited（409「サーバで編集済み」）
+  サイドカーの mac.draft_sha256 == 要求の draft_sha256 → 200 { rev: 今の版 }（応答が失われた後の同じ内容の再送。冪等）
+  mac.draft_rev != base_rev → 409 draft_conflict（本文に今の rev）
+  draft.validate(toc) が通らない → 400
+  それ以外 → サイドカーの mac を { draft, draft_rev: +1, draft_sha256 } にして Sidecar::write → 200 { rev }
+承認（POST /api/inbox/{id}/approve?draft_rev=N）: 同じトランザクションの中でサイドカーを読み、mac があって
+  draft_rev が無い・違えば 409 draft_conflict「Mac から新しい下書きが届きました。画面を読み込み直してから承認してください」。
+  mac の無い件は今のまま（draft_rev を見ない）
+```
+
+**Interfaces:**
+- Produces:
+  - `pub fn apply_mac_draft(draft: &mut InboxDraft, entry: &RipEntry, mac: &MacEntry, categories: &[(i64, String)], warnings: &mut Vec<String>)`（トラックは `entry.files[i]`（`NN.flac`）と basename で結ぶ。写す欄: `albumartist`・`album`・`date`・`release_id` / `release_group_id`（Some のとき）・`category`（語彙にあれば。無ければ警告「Mac の下書きの category が語彙に無い: <名前>」）・各トラックの `title`（空なら今の値のまま）・`artist`（アルバムアーティストと同じか空なら空 = アルバムアーティスト、`keep_artists = Some(false)`）・`disc_no`・`tags` の `LABEL` / `CATALOGNUMBER` / `BARCODE`（値があれば `Some(vec![値])`、無ければ `None`）。`picture` には触れない（CAA の画像を消さない））
+  - `pub enum DraftOutcome { Updated { rev: u64 }, Same { rev: u64 }, Conflict { rev: u64 }, ServerEdited, NotPublished }`
+  - `pub fn update_mac_draft(conn: &rusqlite::Connection, inbox: &RootDir, rel_dir: &RelPath, upd: &DraftUpdate) -> Result<DraftOutcome, MacRipError>`
+  - `ApproveQuery { #[serde(default)] draft_rev: Option<u64> }`、`Approve::DraftConflict` → 409 `draft_conflict`
+  - `ItemView.mac_rip: Option<MacRipView>`、`pub struct MacRipView { pub host: String, pub drive: Option<String>, pub draft_rev: u64 }`（サイドカーの `rip.report.origin` と `mac`。`GET /api/inbox`）
+
+- [ ] **Step 1: 失敗するテストを書く**
+
+```rust
+#[test] fn mac_draft_overlays_proposal() { /* 公開直後に mac.draft の曲名を変えたサイドカー → propose の draft のタイトルが mac の値、picture は CAA のまま */ }
+#[test] fn saved_db_draft_wins_over_mac_draft() { }
+#[test] fn mac_draft_update_bumps_rev() { /* base 1 → Updated { rev: 2 }、サイドカーの mac.draft_rev == 2 */ }
+#[test] fn same_draft_resend_is_idempotent() { /* 同じ sha256 で base 1 のまま再送 → Same { rev: 2 } */ }
+#[test] fn stale_base_rev_is_conflict() { }
+#[test]
+fn mac_draft_after_server_edit_is_conflict() {
+    // 承認（DB に draft が入り approved）の後に Mac が送る → ServerEdited。approved から pending に戻った件も DB の draft があるので ServerEdited
+}
+#[test]
+fn approve_with_stale_draft_rev_is_conflict() {
+    // 画面が rev 1 を見ている間に Mac が rev 2 を送る → approve?draft_rev=1 は 409 draft_conflict、件は pending のまま
+    // approve?draft_rev=2 は 202
+}
+#[test] fn approve_of_non_mac_item_ignores_draft_rev() { }
+#[test] fn inbox_list_shows_mac_origin() { /* GET /api/inbox の mac_rip = { host: "mbp", drive: "PIONEER BD-RW   BDR-UD02", draft_rev: 1 } */ }
+```
+
+- [ ] **Step 2: 落ちることを確かめる** — Linux（Docker）: `cargo test --test macrip_draft`
+- [ ] **Step 3: 実装する**
+- [ ] **Step 4: 通す** — 同じコマンドと Inbox の既存の試験 `cargo test --test inbox_api --test inbox_draft --test inbox_sidecar`
+- [ ] **Step 5: コミット** — `git -c commit.gpgsign=false commit -m "inbox: Mac の下書きを版つきで重ね、承認と行き違わないようにする"`
+
+---
+
+### Task 8: 受信記録の GC（サーバ）
+
+**Files:**
+- Create: `src/gc/macrip.rs`
+- Modify: `src/gc/mod.rs`（計画と実行に足す。アップロードの GC（`src/gc/upload.rs`）と同じく、計画時の根拠を持ち、消す直前に鍵を取って読み直し、変わっていれば何もしない）
+- Test: `tests/gc_macrip.rs`
+
+**Interfaces:**
+- Produces: `pub enum MacRipGcReason { MarkStale { generation: u32 }, Abandoned { generation: u32 }, MarkGone, Gone, Broken }`、`pub struct PlannedMacRip { pub dir: String, pub reason: MacRipGcReason, pub basis: MacRipBasis, pub bytes: u64 }`、`pub fn plan_macrips(inbox: &RootDir, cfg: &UploadConfig, retention_days: u32, now: i64) -> Result<Vec<PlannedMacRip>, GcError>`、実行は `pub fn apply_macrip(inbox: &RootDir, locks: &MacRipLocks, p: &PlannedMacRip, now: i64) -> Result<(), GcError>`
+
+規則:
+
+```text
+MarkStale   最新の世代が受信中で updated_at から [upload].stale_days → abandoned_at を入れるだけ
+Abandoned   abandoned_at から [gc].retention_days → g<N> を消して世代を外す（世代が残らなければ受信記録ごと消す）
+MarkGone    最新の世代が公開済みで、その rel_dir が Inbox に無い → gone_at を入れるだけ（戻ってきたら gone_at を消す）
+Gone        gone_at から [gc].retention_days → 受信記録のディレクトリを消す
+Broken      rip.json が無い・壊れている受信記録で、ディレクトリの mtime から [gc].retention_days → ディレクトリを消す
+消すのは .spindle-macrip-<rip_id>/ の下だけ
+```
+
+- [ ] **Step 1: 失敗するテストを書く** — 各理由に 1 つ（`stale_receiving_is_marked_then_removed_after_retention`・`published_receipt_removed_after_dir_gone_and_retention`・`returning_dir_clears_gone_at`・`broken_receipt_removed_after_retention`・`changed_receipt_between_plan_and_apply_is_skipped`）
+- [ ] **Step 2: 落ちることを確かめる** — Linux（Docker）: `cargo test --test gc_macrip`
+- [ ] **Step 3: 実装する**
+- [ ] **Step 4: 通す** — 同じコマンドと既存の `cargo test --test gc --test gc_upload`
+- [ ] **Step 5: コミット** — `git -c commit.gpgsign=false commit -m "gc: Mac の取り込みの受信記録を片付ける"`
+
+---
+
+### Task 9: サーバの Inbox の「Mac で取り込み」と、承認の版（Web）
+
+**Files:**
+- Modify: `web/src/lib/inbox.ts`（`InboxItem.mac_rip?: MacRipInfo | null`、`export type MacRipInfo = { host: string; drive: string | null; draft_rev: number }`、`export function macRipLabel(m: MacRipInfo | null | undefined): string | null`）、`web/src/lib/inbox.test.ts`、`web/src/hooks/useInbox.ts`（`approve(id, draft, draftRev?: number)` → `/api/inbox/${id}/approve?draft_rev=${draftRev}`）、`web/src/components/InboxView.tsx`（出どころの表示の横に `macRipLabel`。承認で `item.mac_rip?.draft_rev` を渡す。409 `draft_conflict` は既存の `submitError` に本文の message をそのまま出す）
+
+- [ ] **Step 1: 失敗するテストを書く** — `macRipLabel({ host: 'mbp', drive: 'PIONEER BD-RW   BDR-UD02', draft_rev: 1 }) === 'Mac で取り込み（mbp / PIONEER BD-RW   BDR-UD02）'`、drive が null なら `（mbp / 不明）`、null / undefined は null
+- [ ] **Step 2: 落ちることを確かめる** — `cd web && npx vitest run src/lib/inbox.test.ts`
+- [ ] **Step 3: 実装する**（ほかの表示は変えない）
+- [ ] **Step 4: 通す** — `cd web && npx vitest run && npm run lint && npm run build`
+- [ ] **Step 5: コミット** — `git -c commit.gpgsign=false commit -m "web: サーバの Inbox に「Mac で取り込み」を出し、承認で下書きの版を送る"`
+
+---
+
+### Task 10: agent の送信の通信（`Server` trait）
+
+**Files:**
+- Modify: `agent/src/lib.rs`（`Error::Network(String)`（文は今の `Error::Server` と同じ「spindle との通信に失敗: …」）と `Error::Rip { status: u16, code: String, message: Option<String>, received: Option<u64>, file: Option<String> }`）、`agent/src/server.rs`（`exchange` の送信の失敗を `Error::Network` に。既存で `Error::Server(_)` を見ている箇所（`exec.rs` の取得のやり直し、`ui/api.rs::map_error`）は `Error::Network(_)` も同じ扱いにする）、`agent/src/server/fake.rs`
+- Test: `agent/tests/server.rs`（既存の HTTP の偽物に足す）、`agent/tests/fake_rips.rs`
+
+**Interfaces:**
+- Produces（`trait Server` に追加。どれも既存の `send`（Access の 1 回だけの再送・401 の扱い）を通す）:
+  - `fn rip_begin(&self, r: &BeginRequest) -> Result<RipStatus>`
+  - `fn rip_chunk(&self, rip_id: &str, generation: u32, name: &str, offset: u64, bytes: &[u8]) -> Result<ChunkResponse>`（この要求だけ `timeout(Duration::from_secs(600))`）
+  - `fn rip_publish(&self, rip_id: &str, r: &PublishRequest) -> Result<RipStatus>`
+  - `fn rip_status(&self, rip_ids: &[String]) -> Result<Vec<RipStatus>>`（200 件ずつに分けて `POST /api/agent/rips/status`）
+  - `fn rip_draft(&self, rip_id: &str, u: &DraftUpdate) -> Result<DraftUpdated>`
+  - 4xx / 5xx のうち本文に `error` があるものは `Error::Rip`（`offset` の `received`・`verify_failed` の `file` を載せる）
+  - `FakeServer`: 上の 5 つを持つ受け手（受け取ったバイト・公開・状態・下書きの版を覚える）と、障害注入 `cut_chunk_after(n)`（n 回目のチャンクで `Error::Network`）・`expire_access_after_chunks(n)`（n 回目から `Error::AccessLogin`）・`verify_fail_once(name)`・`set_rip_state(rip_id, ServerRipState)`・`set_server_edited(rip_id)`
+
+- [ ] **Step 1: 失敗するテストを書く** — `rip_chunk_sends_offset_and_long_timeout`（偽の HTTP が `?offset=` と本文の長さを受ける）、`offset_conflict_maps_to_rip_error_with_received`、`connect_failure_is_network_error`（閉じたポート → `Error::Network`、文は「spindle との通信に失敗」で始まる）、`access_challenge_on_chunk_is_access_login`（既存の Access の偽物で）、`rip_status_splits_batches_of_200`
+- [ ] **Step 2: 落ちることを確かめる** — `cargo test -p spindle-agent --features fake --test server --test fake_rips`
+- [ ] **Step 3: 実装する**
+- [ ] **Step 4: 通す** — 同じコマンドと `cargo test -p spindle-agent --features fake`（既存の sync の試験が変わらず PASS）
+- [ ] **Step 5: コミット** — `git -c commit.gpgsign=false commit -m "agent: Mac の取り込みを送る通信と、回線の失敗の区別"`
+
+---
+
+### Task 11: 送信の待ち行列（agent）
+
+**Files:**
+- Create: `agent/src/send/mod.rs`、`agent/src/send/state.rs`、`agent/src/send/manifest.rs`、`agent/src/send/queue.rs`
+- Modify: `agent/src/rips/store.rs`（`DiscRecord` に `#[serde(default)] pub send: Option<SendState>`。`recover` は `Queued` / `Sending` / `Publishing` を `Paused` にする）
+- Test: `agent/tests/send_queue.rs`
+
+**Interfaces:**
+- Consumes: Task 10、計画 4 の `StagingStore` / `DiscRecord` / `DraftFile` / `EventBus` / `sleep::hold` / `RipSidecar`、`spindle_cd::riplog::{render_log, render_cue, render_toc, companion_names}`
+- Produces:
+  - `state.rs`: `pub enum SendPhase { Queued, Sending, Publishing, Sent, Paused, Failed }`、`pub enum FailureKind { Network, AccessLogin, VerifyMismatch, NoSpace, Conflict, Server, NotPaired }`、`pub struct SendFailure { pub kind: FailureKind, pub message: String }`、`pub struct FileHash { pub name: String, pub size: u64, pub mtime_ns: i64, pub sha256: String }`、`pub struct SendState { pub rip_id: String, pub generation: Option<u32>, pub phase: SendPhase, pub failure: Option<SendFailure>, pub resend: bool, pub last_status: Option<RipStatus>, pub checked_at: Option<i64>, pub draft_rev_sent: Option<u64>, pub draft_sha256_sent: Option<String>, pub hashes: Vec<FileHash> }`
+  - `manifest.rs`: `pub fn build_manifest(store: &StagingStore, r: &DiscRecord, cached: &[FileHash]) -> Result<(RipManifest, Vec<FileHash>)>`（sha256 は大きさと mtime が同じなら覚えた値を使う）、`pub fn build_publish(store: &StagingStore, r: &DiscRecord, d: &DraftFile, generation: u32) -> Result<PublishRequest>`（今の下書きで同梱ファイルを描き直してステージングの rip.log / disc.cue / disc.toc / spindle-inbox.json も同じ内容に書き直し（tmp + rename）、`RipEntry.metadata = d.metadata`、`log = companion_names(disc_no, disc_count).log`）
+  - `queue.rs`: `pub struct SendView { pub active: Option<DiscId>, pub queued: Vec<DiscId>, pub done_in_run: usize, pub total_in_run: usize, pub bytes_sent: u64, pub bytes_total: u64, pub bytes_per_sec: Option<f64>, pub eta_secs: Option<u64>, pub blocked: Option<FailureKind> }`、`pub struct SendQueue`、`impl SendQueue { pub fn new(cfg: SendConfig) -> Arc<Self>; pub fn spawn(self: &Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()>; pub fn enqueue(&self, ids: &[DiscId], resend: bool) -> Result<(), SendError>; pub fn stop(&self); pub fn resume(&self, ids: Option<&[DiscId]>) -> Result<(), SendError>; pub fn view(&self) -> SendView; pub async fn wait_idle(&self) }`、`pub struct SendConfig { pub store: Arc<StagingStore>, pub server: Arc<ServerFactory>, pub events: EventBus, pub retry_delays: Vec<Duration> }`（本番は 2・5・10 秒、試験は空。`Server` は blocking で `Send` とは限らないので、1 枚分の通信は `spawn_blocking` の中で factory から作って使う）
+  - `LocalEvent` に `Send(SendView)` を足す
+  - `pub enum SendError { NotDone, Busy, NotFound }`（取り込みが終わっていない盤・吸い出し / 再照合中の盤は送らない）
+
+1 枚の送り方:
+
+```text
+最初の 1 枚の前に rip_status（待ち行列の全 rip_id）で下見: AccessLogin なら blocked = AccessLogin で止まる（データを送る前に小窓を出せる）
+PowerAssertion を待ち行列が動いている間だけ持つ
+rip_begin(BeginRequest { manifest, resend }):
+  Receiving   → ファイルごとに received から AGENT_CHUNK ずつ rip_chunk。速度は直近 10 秒の移動平均、残り = 残りのバイト / 速度
+                Error::Rip(offset, received) → その位置から続ける
+                Error::Network → retry_delays の間隔でやり直し、尽きたら Failed(Network)「回線が切れました」
+                Error::AccessLogin → Paused + Failed(AccessLogin)、待ち行列全体を blocked = AccessLogin で止める（後ろの盤は Queued のまま）
+                Error::Rip(verify_failed, file) → Failed(VerifyMismatch)「サーバでの照合が一致しませんでした（<file>）」
+                Error::Rip(no_space) → Failed(NoSpace)
+  全ファイル verified → Publishing → rip_publish(build_publish) → Sent、draft_rev_sent = 1、draft_sha256_sent
+  既存（PendingApproval / Approved / Placed）→ Sent（応答が失われた後の再送）
+  Discarded（resend: false）→ Sent のまま last_status に Discarded（画面が「送り直す」を出す）
+止める（stop）: 今のチャンクが返ったところで Paused（「送信を止めました（続きから送れます）」）。Queued は Paused に
+各段で disc.json の send を書き、LocalEvent::Disc / Send を流す
+```
+
+- [ ] **Step 1: 失敗するテストを書く**（`FakeServer` と計画 4 の `rip_disc` で作った Done の盤。`flac` が要るものは `require_flac!`）
+
+```rust
+#[tokio::test] async fn sends_one_disc_at_a_time_in_order() { /* 2 枚 → FakeServer の受け取り順が盤ごとにまとまる */ }
+#[tokio::test]
+async fn resume_after_cut_continues_from_server_offset() {
+    // cut_chunk_after(2)・retry_delays 空 → Failed(Network)。resume → 受け取りのバイト列がファイルと完全に一致し、重複の送信が無い
+}
+#[tokio::test]
+async fn access_expiry_mid_send_pauses_queue() {
+    // 2 枚。1 枚目の 3 チャンク目から AccessLogin → 1 枚目 Paused + Failed(AccessLogin)、2 枚目 Queued、view.blocked == Some(AccessLogin)
+    // FakeServer の期限を戻して resume(None) → 1 枚目は続きから、2 枚目まで Sent
+}
+#[tokio::test] async fn preflight_access_login_blocks_before_any_bytes() { }
+#[tokio::test] async fn verify_mismatch_marks_failed_and_resend_restarts_file() { }
+#[tokio::test] async fn stop_pauses_and_resume_continues() { }
+#[tokio::test] async fn lost_publish_response_resend_marks_sent() { /* FakeServer は公開済みを返す → Sent、公開は 1 回 */ }
+#[tokio::test] async fn not_done_disc_cannot_be_enqueued() { }
+#[test] fn recover_turns_sending_into_paused() { }
+```
+
+- [ ] **Step 2: 落ちることを確かめる** — `cargo test -p spindle-agent --features fake --test send_queue`
+- [ ] **Step 3: 実装する**
+- [ ] **Step 4: 通す**（同じコマンド）
+- [ ] **Step 5: コミット** — `git -c commit.gpgsign=false commit -m "agent: 選んだ盤を 1 枚ずつ、途切れても続きから送る"`
+
+---
+
+### Task 12: 状態の問い合わせ・下書きの送り直し・ローカルの API（agent）
+
+**Files:**
+- Create: `agent/src/send/status.rs`、`agent/src/ui/send_api.rs`
+- Modify: `agent/src/ui/mod.rs`（`UiState` に `send: Arc<SendQueue>`、ルート）、`agent/src/ui/rips_api.rs`（`DiscSummary` / `DiscDetail` に送信の要約。下書きの PUT と再照合の制限）、`agent/src/rips/events.rs`（`DiscSummary.send: Option<SendSummary>`）
+- Test: `agent/tests/ui_send.rs`
+
+**Interfaces:**
+- Produces:
+  - `pub struct SendSummary { pub phase: SendPhase, pub failure: Option<SendFailure>, pub server_state: Option<ServerRipState>, pub bytes_sent: u64, pub bytes_total: u64, pub draft_dirty: bool, pub server_edited: bool, pub can_resend: bool }`（`draft_dirty` = 今の下書きの `draft_sha256` != `draft_sha256_sent`）
+  - `status.rs`: `pub fn refresh_status(store: &StagingStore, server: &dyn Server, now: i64) -> Result<RefreshOutcome>`（送ったことのある盤の `rip_id` をまとめて問い合わせ、`last_status` / `checked_at` を書く）、`pub enum RefreshOutcome { Updated(usize), AccessLogin }`、`pub fn send_draft(store: &StagingStore, server: &dyn Server, id: &DiscId) -> Result<DraftSent>`、`pub enum DraftSent { Sent { rev: u64 }, ServerEdited, NotPending }`（`base_rev` は `last_status.draft.rev`、無ければ `draft_rev_sent`。`draft_conflict` / `server_edited` の 409 は `ServerEdited`）
+  - 局所の経路（`guard` の内側）:
+
+```text
+POST /api/local/send                     { ids: DiscId[], resend?: bool } → 202。409 not_done / busy
+POST /api/local/send/stop                → 202
+POST /api/local/send/resume              { ids?: DiscId[] } → 202
+GET  /api/local/send                     → SendView
+POST /api/local/send/refresh             { quiet: bool } → 200 { updated } / 200 { access_login: true }（quiet のときは Access の
+                                         誤りを 409 にせず、この形で返す。quiet でなければ既存の map_error の access_login 409）
+POST /api/local/discs/{id}/draft/send    → 200 { rev } / 409 server_edited / not_pending / not_sent
+```
+
+  - 下書きの PUT（計画 4）の制限: `last_status.state` が `Approved` / `Placed` なら 409 `server_owned`（「サーバで承認済みのため Mac では直せません（Library の一括編集で直してください）」）。送信済みの盤で `base` を変える PUT（候補の選び直し）は 409 `sent`
+  - 再照合（計画 4 の Task 10）の制限: 送信の状態があり、`last_status` が `Discarded` / `Unknown` でなければ 409 `sent`（送ったものと中身が食い違わないため。修復で中身が変わったら `rip_id` が変わるので、破棄の後は新しい取り込みとして送れる）
+
+- [ ] **Step 1: 失敗するテストを書く** — `send_requires_csrf_and_session`、`send_refresh_quiet_reports_access_login_without_409`、`draft_send_after_server_edit_reports_server_edited`、`draft_put_refused_after_approval`、`candidate_change_refused_after_send`、`recheck_refused_after_send_unless_discarded`、`disc_summary_marks_draft_dirty_after_edit`
+- [ ] **Step 2: 落ちることを確かめる** — `cargo test -p spindle-agent --features fake --test ui_send`
+- [ ] **Step 3: 実装する**
+- [ ] **Step 4: 通す** — 同じコマンドと `--test ui_rips --test ui`
+- [ ] **Step 5: コミット** — `git -c commit.gpgsign=false commit -m "agent: 送った盤の状態の問い合わせと下書きの送り直し"`
+
+---
+
+### Task 13: 送信の画面（Web、ローカル）
+
+**Files:**
+- Create: `web/src/local/lib/send.ts`・`send.test.ts`、`web/src/local/AccessLoginDialog.tsx`、`web/src/local/SendPanel.tsx`
+- Modify: `web/src/local/api.ts`（Task 12 の呼び出しと型）、`web/src/local/lib/discs.ts`（`discSections` に `sent` を足す）、`web/src/local/DiscList.tsx`（未送信にチェックと「選んだものを送信」、送信済みの節）、`web/src/local/DiscDetail.tsx`（送信の状態・失敗の理由と次の操作・「下書きを送り直す」・「サーバで編集済み」・承認後は下書きを読み取りだけ・送信後は候補を隠す）、`web/src/local/App.tsx`（帯に送信の要約と「送信を止める」、画面を開いたときに `send/refresh { quiet: true }`、「状態を更新」）
+
+**Interfaces:**
+- Produces（`send.ts`）:
+  - `export function serverStateLabel(s: ServerRipState): string` — `receiving` 「サーバで受信中」、`pending_approval` 「サーバの Inbox で承認待ち」、`approved` 「サーバで承認済み（配置待ち）」、`placed` 「Library に配置済み」、`discarded` 「サーバで破棄」、`unknown` 「サーバに記録がありません」
+  - `export function failureView(f: SendFailure): { text: string; action: '続きから送る' | 'ログインして続ける' | '送り直す' | null }` — `network` → 「回線が切れました」/「続きから送る」、`access_login` → 「ログインの期限が切れました」/「ログインして続ける」、`verify_mismatch` → 「サーバでの照合が一致しませんでした」/「送り直す」、`no_space` → 「サーバの空き容量が足りません」/「続きから送る」、`server` / `conflict` → 本文の message /「続きから送る」、`not_paired` → 「spindle と pair していません」/ null
+  - `export function formatSpeed(bps: number | null): string`（例「1.2 MB/秒」。null は「—」）、`export function formatEta(secs: number | null): string`（「残り 約 3 分」「残り 1 分未満」）、`export function bandSendSummary(v: SendView): string | null`（例「送信中 2/5 枚 · 1.2 MB/秒 · 残り 約 3 分」。動いていなければ null）、`export function selectableForSend(d: DiscSummary): boolean`（Done で、送信の状態が無い・Paused・Failed・`can_resend`）
+
+画面の流れ（設計「画面」の送信）:
+
+- 一覧で未送信の盤にチェック →「選んだものを送信」→ 下見で Access が要れば小窓「Cloudflare へのログインが必要です」と「Cloudflare にログイン」（既存の `POST /api/local/access/login`。cloudflared が無ければ既存の入れ方の案内）→ ログインが済めば自動で `send/resume` を呼んで送信を始める。家の LAN では小窓は出ない
+- 帯と一覧に進み具合・速度・残り時間。「送信を止める」で止めても次は続きから。送信中も取り込みと編集は続けられる
+- 盤ごとの失敗は `failureView` の文とボタン（「続きから送る」→ `send/resume { ids: [id] }`、「ログインして続ける」→ 小窓 → resume、「送り直す」→ `send { ids: [id], resend: true }`）。Mac のファイルは消えない旨を小さく出す
+- 送信済みの節は `serverStateLabel`。「サーバで破棄」には「送り直す」。`draft_dirty` かつ承認待ちかつ `server_edited` でなければ「下書きを送り直す」。`server_edited` なら「サーバで編集済み」（Mac の下書きは送れない）
+
+- [ ] **Step 1: 失敗するテストを書く** — 各関数の文言と境界（`formatEta(59) === '残り 1 分未満'`、`bandSendSummary` が blocked のとき「ログインが必要です」を含む、`selectableForSend` が Reading の盤で偽、Discarded で `can_resend` なら真）
+- [ ] **Step 2: 落ちることを確かめる** — `cd web && npx vitest run src/local/lib/send.test.ts`
+- [ ] **Step 3: 実装する**
+- [ ] **Step 4: 通す** — `cd web && npx vitest run && npm run lint && npm run build`
+- [ ] **Step 5: コミット** — `git -c commit.gpgsign=false commit -m "web: Mac の画面から選んだ盤を送り、サーバでの状態を出す"`
+
+---
+
+### Task 14: 通しの試験（agent → 本物のサーバの経路）
+
+**Files:**
+- Create: `tests/agent_rip_e2e.rs`（`tests/agent_support` の pair の補助を使い、本体の Router を 127.0.0.1 の TCP で立て、agent の `HttpServer`（`--insecure-http` 相当）で送る。`flac` が要るので `require_flac!`）
+
+- [ ] **Step 1: 試験を書く** — `mac_rip_round_trip`: agent の `StagingStore` に計画 4 の `rip_disc`（フェイクのドライブと照会）で Done の盤を作る → `SendQueue` で送る → サーバの `GET /api/inbox` に `mac_rip` つきの件が 1 件、タグの TITLE が下書きの値 → Mac で曲名を直して `send_draft` → `GET /api/inbox` の提案の曲名が変わる → サーバで承認（`draft_rev` つき）→ `refresh_status` が `Approved` → Mac の下書きの PUT が 409 `server_owned`。途中で 1 回チャンクを落とす（サーバの前に置く小さな中継で 1 回だけ接続を切る）
+- [ ] **Step 2: 通す** — Linux（Docker）: `cargo test --test agent_rip_e2e`
+- [ ] **Step 3: コミット** — `git -c commit.gpgsign=false commit -m "test: Mac の取り込みの送信を本物のサーバの経路で通す"`
+
+---
+
+### Task 15: 仕様と判断の記録へ移す
+
+**Files:**
+- Create: `docs/decisions/D-124.md`、`docs/decisions/D-125.md`
+- Modify: `docs/decisions/README.md`、`docs/spec/07-pipeline/11-device-delivery.md`（送信: 待ち行列・状態・Access・失敗と次の操作）、`docs/spec/07-pipeline/08-inbox.md`（Mac 由来の件: サイドカーの `mac`・下書きの重ね方・版・承認の `draft_rev`・「Mac で取り込み」の表示）、`docs/spec/09-http-api.md`（`/api/agent/rips/*`・`POST /api/inbox/:id/approve?draft_rev`・`GET /api/inbox` の `mac_rip`）、`docs/spec/12-ui/06-other-screens.md` の Inbox の節（出どころの表示と承認の 409）、`docs/spec/15-rust-modules.md`（`import/macrip/`・`gc/macrip.rs`・`spindle-cd::sendproto`・agent の `send/`）、`docs/spec/13-config.md`（受信が `[upload]` の上限と `[gc].retention_days` を使うこと）、`agent/README.md`（送信の操作）
+- Delete: `docs/development/2026-12-08-mac-rip-send.md`（設計書は計画 6 が済むまで残す）
+
+D-124 の要点: 受け口はアップロードの「タグで件に分ける」経路に乗せず 1 盤 = 1 件で公開／状態の正は受信記録のファイル（DB に表を作らない）／再送の状態機械の表／中身の id は音声（PCM の MD5・サンプル数）と TOC で決め、端末の uuid に結ぶ／sha256 と全デコードの役割分担／公開はタグ・サイドカーまで組み立ててから 1 回の rename・名前の衝突は ` (n)`／チャンク 8 MiB・自動のやり直し 3 回／受信記録の GC の規則／「Library に配置済み」の表示の判定（計画 6 の証跡までは表示だけ）／却下: アップロードのマニフェストへの相乗り・DB の表・公開時の一括照合（Cloudflare の 100 秒の上限）。
+D-125 の要点: 実効の下書きは 1 つ（DB の保存済み > サイドカーの mac > 提案）、版はサイドカーの `mac.draft_rev`、Mac の更新と承認は同じトランザクションの直列化の中で版を確かめる、同じ内容の再送は成功、承認画面の 409 の文言、送信後は候補を選び直さない理由／却下: DB の列での版（DB を消すと失われ、ファイルが正の原則に反する）・承認画面での自動マージ。
+
+- [ ] **Step 1: 書く**
+- [ ] **Step 2: 確かめる** — 文書のリンクが実在するファイルを指すこと
+- [ ] **Step 3: コミット** — `git -c commit.gpgsign=false commit -m "D-124・D-125: Mac の取り込みの送信と下書きの版を仕様と判断の記録へ移す"`
