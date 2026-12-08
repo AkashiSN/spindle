@@ -90,7 +90,14 @@ pub struct MacRipState {
     /// main が作った 1 つの鍵の表の clone（GC と同じ表を指す。別に作らない）
     pub locks: MacRipLocks,
     pub cfg: UploadConfig,
+    /// 試験用: Inbox の却下・再開・破棄の要求が、鍵の前の読み（件と mac）を終えて rip_id の鍵を取りに行く直前に
+    /// 呼ぶ。本番は None
+    #[doc(hidden)]
+    pub before_lock: Option<BeforeLockHook>,
 }
+
+/// [`MacRipState::before_lock`] の型
+pub type BeforeLockHook = Arc<dyn Fn() + Send + Sync>;
 
 /// ドライブとその監視状態の組
 #[derive(Clone)]
@@ -136,7 +143,24 @@ impl AppState {
 
     /// Mac の取り込みの受け口を有効にする。`locks` は GC と共有する 1 つの表の clone を渡す
     pub fn with_macrip(mut self, locks: MacRipLocks, cfg: UploadConfig) -> Self {
-        self.macrip = Some(Arc::new(MacRipState { locks, cfg }));
+        self.macrip = Some(Arc::new(MacRipState {
+            locks,
+            cfg,
+            before_lock: None,
+        }));
+        self
+    }
+
+    /// 試験用: [`MacRipState::before_lock`] を差す（[`AppState::with_macrip`] の後に呼ぶ。無ければ何もしない）
+    #[doc(hidden)]
+    pub fn with_macrip_before_lock(mut self, hook: BeforeLockHook) -> Self {
+        if let Some(m) = self.macrip.take() {
+            self.macrip = Some(Arc::new(MacRipState {
+                locks: m.locks.clone(),
+                cfg: m.cfg.clone(),
+                before_lock: Some(hook),
+            }));
+        }
         self
     }
 

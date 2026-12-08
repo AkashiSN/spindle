@@ -886,6 +886,11 @@ struct App {
 
 impl App {
     async fn new() -> Self {
+        Self::with_hook(None).await
+    }
+
+    /// `hook` があれば、Inbox の却下・再開・破棄の要求が鍵の前の読みを終えた所で呼ばせる
+    async fn with_hook(hook: Option<spindle::api::BeforeLockHook>) -> Self {
         let env = env();
         let db = Arc::new(Db::open(&env.dir.path().join("spindle.db")).unwrap());
         let config = Arc::new(Config::parse(EXAMPLE).unwrap());
@@ -895,6 +900,10 @@ impl App {
         let state = AppState::new(config, db.clone(), mode)
             .with_inbox(env.inbox.clone())
             .with_macrip(env.locks.clone(), UploadConfig::default());
+        let state = match hook {
+            Some(h) => state.with_macrip_before_lock(h),
+            None => state,
+        };
         let mut app = Self {
             router: api::router(state),
             db,
@@ -1167,7 +1176,12 @@ fn failed_reopen_restores_rejected_at() {
 /// rejected → pending に遷移し、受信記録の rejected_at を消して seq を上げる（DB と受信記録が食い違わない）
 #[tokio::test(flavor = "multi_thread")]
 async fn reopen_racing_with_reject_stays_consistent() {
-    let app = Arc::new(App::new().await);
+    let pre_read = Arc::new(tokio::sync::Notify::new());
+    let hook = {
+        let n = pre_read.clone();
+        Arc::new(move || n.notify_one()) as spindle::api::BeforeLockHook
+    };
+    let app = Arc::new(App::with_hook(Some(hook)).await);
     let id = app.seed(ItemState::Pending).await;
     let handle = tokio::runtime::Handle::current();
     let (locked_tx, locked_rx) = mpsc::channel::<()>();
@@ -1206,8 +1220,8 @@ async fn reopen_racing_with_reject_stays_consistent() {
         let app = app.clone();
         tokio::spawn(async move { app.post(&format!("/api/inbox/{id}/reopen")).await })
     };
-    // A は鍵の前の読み（件は pending）を終えて鍵を待つ
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A が鍵の前の読み（件は pending）を終え、鍵を取りに行く所まで進んだのを待つ（鍵は B が持っている）
+    pre_read.notified().await;
     assert!(!a.is_finished(), "再開は鍵を待つ");
     go_tx.send(()).unwrap();
     let rejected_seq = tokio::task::spawn_blocking(move || b.join().unwrap())

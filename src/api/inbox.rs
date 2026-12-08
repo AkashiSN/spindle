@@ -533,6 +533,9 @@ where
     else {
         return Ok(cas().await?);
     };
+    if let Some(hook) = &mr.before_lock {
+        hook();
+    }
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         transition_with_rejection(

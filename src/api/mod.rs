@@ -45,7 +45,7 @@ use axum::response::Response;
 use axum::routing::{get, patch, post, put};
 use axum::{middleware, Router};
 
-pub use state::AppState;
+pub use state::{AppState, BeforeLockHook};
 
 /// ルータを組み立てる
 pub fn router(state: AppState) -> Router {
