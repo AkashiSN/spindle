@@ -4,7 +4,8 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use agent_proto::*;
 use sha2::{Digest, Sha256};
@@ -102,6 +103,43 @@ struct RipWorld {
     lose_chunk_response_at: Option<u32>,
     /// 次のこの回数のチャンクを、受け取らずに今の受け取り済みの位置の 409 offset で断る
     refuse_offset: u32,
+    /// 次の `rip_status` の応答を、処理を終えてから止める（`FakePause::release` まで）
+    pause_status: Option<FakePause>,
+    /// 次の `rip_draft` の応答を、処理を終えてから止める（`FakePause::release` まで）
+    pause_draft: Option<FakePause>,
+}
+
+/// 応答を遅らせる関門（試験用）。サーバ側の処理は済ませ、世界の鍵を離してから止まる
+#[derive(Clone, Default)]
+pub struct FakePause(Arc<(Mutex<(bool, bool)>, Condvar)>);
+
+impl FakePause {
+    /// 応答がここに届くまで待つ（`timeout` で諦めたら false）
+    pub fn wait_reached(&self, timeout: Duration) -> bool {
+        let (m, cv) = &*self.0;
+        let g = m.lock().unwrap_or_else(PoisonError::into_inner);
+        let (g, _) = cv
+            .wait_timeout_while(g, timeout, |(reached, _)| !*reached)
+            .unwrap_or_else(PoisonError::into_inner);
+        g.0
+    }
+
+    /// 止めた応答を返させる
+    pub fn release(&self) {
+        let (m, cv) = &*self.0;
+        m.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+        cv.notify_all();
+    }
+
+    fn arrive_and_wait(&self) {
+        let (m, cv) = &*self.0;
+        let mut g = m.lock().unwrap_or_else(PoisonError::into_inner);
+        g.0 = true;
+        cv.notify_all();
+        while !g.1 {
+            g = cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -752,6 +790,25 @@ impl FakeServer {
         self.w().rips.rips.remove(rip_id);
     }
 
+    /// 次の `rip_status` の応答を止める（処理は済ませてから止まる）
+    pub fn pause_next_status(&self) -> FakePause {
+        let p = FakePause::default();
+        self.w().rips.pause_status = Some(p.clone());
+        p
+    }
+
+    /// 次の `rip_draft` の応答を止める（処理は済ませてから止まる）
+    pub fn pause_next_draft(&self) -> FakePause {
+        let p = FakePause::default();
+        self.w().rips.pause_draft = Some(p.clone());
+        p
+    }
+
+    /// サーバが持っている Mac の下書きの版とハッシュ
+    pub fn rip_draft_state(&self, rip_id: &str) -> Option<(u64, String)> {
+        self.w().rips.rips.get(rip_id)?.draft.clone()
+    }
+
     /// `rip_begin` を呼ばれた回数
     pub fn rip_begin_calls(&self) -> u32 {
         self.w().rips.begin_calls
@@ -1228,12 +1285,29 @@ impl Server for FakeServer {
                 out.push(w.rips.status(id));
             }
         }
+        let pause = w.rips.pause_status.take();
+        drop(w);
+        if let Some(p) = pause {
+            p.arrive_and_wait();
+        }
         Ok(out)
     }
 
     fn rip_draft(&self, rip_id: &str, u: &DraftUpdate) -> Result<DraftUpdated> {
         let mut w = self.w();
         w.rips.access()?;
+        let res = Self::draft_locked(&mut w, rip_id, u);
+        let pause = w.rips.pause_draft.take();
+        drop(w);
+        if let Some(p) = pause {
+            p.arrive_and_wait();
+        }
+        res
+    }
+}
+
+impl FakeServer {
+    fn draft_locked(w: &mut World, rip_id: &str, u: &DraftUpdate) -> Result<DraftUpdated> {
         let Some(rip) = w
             .rips
             .rips

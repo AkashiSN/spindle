@@ -8,6 +8,7 @@ pub mod assets;
 pub mod events;
 pub mod guard;
 pub mod rips_api;
+pub mod send_api;
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,7 @@ use crate::rips::events::{DriveView, EventBus};
 use crate::rips::manager::RipManager;
 use crate::rips::settings::RipSettingsStore;
 use crate::rips::store::{RipState, StagingStore};
+use crate::send::queue::{SendConfig, SendQueue};
 use crate::server::Server;
 use crate::state::StateFile;
 use crate::sync::Paths;
@@ -40,6 +42,13 @@ use crate::{Error, Result};
 
 /// ブラウザを開く `open` の上限
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 送信の回線の失敗のやり直しの間隔（1 チャンクにつき 3 回まで）
+pub const SEND_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
 
 /// spindle へ繋ぐ `Server` を作る。呼ばれるたびに作り直す（Access のトークンの控えを持ち越さない）。
 /// 試験は偽のサーバを返す
@@ -70,6 +79,32 @@ pub struct UiState {
     pub settings: Arc<RipSettingsStore>,
     /// 盤ごとの最後の進捗（`run_ui` が出来事から更新する）
     pub progress: Arc<events::ProgressBoard>,
+    /// 送信の待ち行列（`run_ui` がタスクを回す）
+    pub send: Arc<SendQueue>,
+}
+
+/// 送信の待ち行列を作る。吸い出し中・再照合中の盤は `rips` があれば `busy_disc`、無ければ常に無し
+pub fn new_send_queue(
+    store: &Arc<StagingStore>,
+    server: Arc<ServerFactory>,
+    events: &EventBus,
+    rips: Option<&Arc<RipManager>>,
+    retry_delays: Vec<Duration>,
+) -> Arc<SendQueue> {
+    let busy: Arc<dyn Fn() -> Option<crate::rips::store::DiscId> + Send + Sync> = match rips {
+        Some(m) => {
+            let m = Arc::clone(m);
+            Arc::new(move || m.busy_disc())
+        }
+        None => Arc::new(|| None),
+    };
+    SendQueue::new(SendConfig {
+        store: Arc::clone(store),
+        server,
+        events: events.clone(),
+        busy,
+        retry_delays,
+    })
 }
 
 /// `run_ui` に渡す取り込み・照会の部品（`main` が OS に合わせて作る）
@@ -98,6 +133,14 @@ pub fn router(state: Arc<UiState>) -> Router {
         .route("/api/local/discs", get(rips_api::discs))
         .route("/api/local/discs/{id}", get(rips_api::disc))
         .route("/api/local/discs/{id}/draft", put(rips_api::put_draft))
+        .route(
+            "/api/local/discs/{id}/draft/send",
+            post(send_api::draft_send),
+        )
+        .route("/api/local/send", get(send_api::view).post(send_api::send))
+        .route("/api/local/send/stop", post(send_api::stop))
+        .route("/api/local/send/resume", post(send_api::resume))
+        .route("/api/local/send/refresh", post(send_api::refresh))
         .route("/api/local/discs/{id}/rerip", post(rips_api::rerip))
         .route("/api/local/discs/{id}/recheck", post(rips_api::recheck))
         .route("/api/local/discs/{id}/cancel", post(rips_api::cancel))
@@ -371,6 +414,17 @@ pub fn run_ui(
             )
         });
         let _watcher = services.rips.as_ref().map(|m| m.spawn(shutdown.clone()));
+        // 送信の待ち行列と画面の要求は同じ作り方のサーバを使う（呼ぶたびに作り直す）
+        let shared = Arc::new(server_factory);
+        let send = new_send_queue(
+            &services.store,
+            Arc::clone(&shared),
+            &services.events,
+            services.rips.as_ref(),
+            SEND_RETRY_DELAYS.to_vec(),
+        );
+        let _sender = send.spawn(shutdown.clone());
+        let server_factory: ServerFactory = Box::new(move || shared());
         let state = Arc::new(UiState {
             port,
             session,
@@ -388,6 +442,7 @@ pub fn run_ui(
             tools: services.tools,
             settings: services.settings,
             progress,
+            send,
         });
         if open {
             let u = url.clone();

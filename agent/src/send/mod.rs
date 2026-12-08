@@ -2,3 +2,4 @@
 pub mod manifest;
 pub mod queue;
 pub mod state;
+pub mod status;

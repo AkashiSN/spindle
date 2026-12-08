@@ -6,11 +6,13 @@ use spindle_cd::device::DriveState;
 use spindle_cd::lookupapi::TocTrackInfo;
 use spindle_cd::rip::RipProgress;
 use spindle_cd::riplog::OffsetSource;
+use spindle_cd::sendproto::{draft_sha256, ServerRipState};
 use spindle_cd::verdict::DiscVerdict;
 use tokio::sync::broadcast;
 
 use super::store::{DiscId, DiscRecord, DraftFile, RipState};
 use crate::send::queue::SendView;
+use crate::send::state::{current_send, SendFailure, SendPhase};
 
 /// 配る出来事の容量（受け手ごとに溜められる数）
 const CAPACITY: usize = 256;
@@ -47,6 +49,46 @@ pub struct DiscSummary {
     pub track_count: usize,
     /// 完成した FLAC の合計バイト数
     pub bytes: u64,
+    /// サーバへの送信の状態（今の取り込みを送ったことが無ければ null）
+    pub send: Option<SendSummary>,
+}
+
+/// 盤の送信の要約（disc.json の `send` から作る。送信中の盤の刻々の値は `SendView`）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SendSummary {
+    pub phase: SendPhase,
+    pub failure: Option<SendFailure>,
+    /// 最後に反映したサーバでの状態
+    pub server_state: Option<ServerRipState>,
+    /// サーバが受け取り済みと最後に答えたバイト数
+    pub bytes_sent: u64,
+    pub bytes_total: u64,
+    /// 今の下書きがサーバの持っている下書きと違う（サーバが持っていると答えた下書きが無ければ真）
+    pub draft_dirty: bool,
+    pub server_edited: bool,
+    pub can_resend: bool,
+    /// 最後に確かめた状態が承認済み・配置済みの後でサーバの受信記録が整理された
+    pub record_gone: bool,
+}
+
+fn send_summary_of(r: &DiscRecord, d: &DraftFile) -> Option<SendSummary> {
+    let st = current_send(r)?;
+    let last = st.last_status.as_ref();
+    let record_gone = st.record_gone_at.is_some();
+    let sha = draft_sha256(&d.metadata);
+    Some(SendSummary {
+        phase: st.phase,
+        failure: st.failure.clone(),
+        server_state: last.map(|s| s.state),
+        bytes_sent: last.map_or(0, |s| s.files.iter().map(|f| f.received).sum()),
+        bytes_total: r.tracks.iter().map(|t| t.size).sum(),
+        draft_dirty: st.confirmed_draft.as_ref().is_none_or(|c| c.sha256 != sha),
+        server_edited: last
+            .and_then(|s| s.draft.as_ref())
+            .is_some_and(|d| d.server_edited),
+        can_resend: !record_gone && last.is_some_and(|s| s.can_resend),
+        record_gone,
+    })
 }
 
 pub fn summary_of(r: &DiscRecord, d: &DraftFile) -> DiscSummary {
@@ -61,6 +103,7 @@ pub fn summary_of(r: &DiscRecord, d: &DraftFile) -> DiscSummary {
         album_artist: d.metadata.album_artist.clone(),
         track_count: d.metadata.tracks.len(),
         bytes: r.tracks.iter().map(|t| t.size).sum(),
+        send: send_summary_of(r, d),
     }
 }
 
@@ -179,6 +222,7 @@ mod tests {
             album_artist: "B".into(),
             track_count: 3,
             bytes: 10,
+            send: None,
         }
     }
 }

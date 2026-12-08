@@ -91,7 +91,7 @@ fn finish<T: IntoResponse>(
 /// `Error` の文をそのまま画面に出す。トークンそのものは持たないが、cloudflared の stderr に
 /// ログイン用の転送 URL（`token=` を含む）が載ることがある。`access.rs` で `token=<伏せ字>` に
 /// 置き換えてあり、表示先も Cookie で守った本人の画面だけ
-fn map_error(e: &Error) -> Response {
+pub(crate) fn map_error(e: &Error) -> Response {
     match e {
         Error::AccessLogin { app } => (
             StatusCode::CONFLICT,
@@ -112,6 +112,26 @@ fn map_error(e: &Error) -> Response {
             })),
         )
             .into_response(),
+        // Mac の取り込みの受け口の断り: 409（版・状態の食い違い）は画面が扱えるよう状態・code・文を
+        // そのまま返す。それ以外（400・413・5xx など）は上流の失敗として 502 にし、code と文は渡す
+        // （上流の 401 / 403 / 404 を画面のセッション切れ・経路なしと取り違えさせない）
+        Error::Rip {
+            status,
+            code,
+            message,
+            ..
+        } => {
+            let st = if *status == 409 {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            error(
+                st,
+                code,
+                Some(message.clone().unwrap_or_else(|| e.to_string())),
+            )
+        }
         Error::Server(_) | Error::Network(_) | Error::Stop(_) => {
             error(StatusCode::BAD_GATEWAY, "server", Some(e.to_string()))
         }

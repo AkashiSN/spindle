@@ -39,13 +39,18 @@ fn env_with(server_factory: Factory, cloudflared: std::path::PathBuf) -> Env {
     let root = dir.path().join("root");
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::create_dir_all(&root).unwrap();
+    let store = Arc::new(spindle_agent::rips::store::StagingStore::new(&state_dir));
+    let events = spindle_agent::rips::events::EventBus::new();
+    let send =
+        spindle_agent::ui::new_send_queue(&store, Arc::new(no_server()), &events, None, Vec::new());
     let state = Arc::new(UiState {
         port: PORT,
         session: "ab".repeat(32),
         catalog: CatalogStore::new(&state_dir),
-        store: Arc::new(spindle_agent::rips::store::StagingStore::new(&state_dir)),
+        store,
         rips: None,
-        events: spindle_agent::rips::events::EventBus::new(),
+        events,
+        send,
         musicbrainz: None,
         coverart: None,
         tools: spindle_agent::tools::detect(),

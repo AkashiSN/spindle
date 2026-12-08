@@ -14,7 +14,7 @@ use spindle_agent::rips::store::{DiscId, NewDisc, StagingStore};
 use spindle_agent::server::Server;
 use spindle_agent::sync::Paths;
 use spindle_agent::tools::{Tool, ToolInfo, ToolReport};
-use spindle_agent::ui::{router, UiState};
+use spindle_agent::ui::{new_send_queue, router, ServerFactory, UiState};
 use spindle_agent::Error;
 use spindle_cd::coverart::CoverArtClient;
 use spindle_cd::device::DiscIds;
@@ -55,6 +55,12 @@ fn tools(paranoia: bool, flac: bool) -> ToolReport {
     }
 }
 
+fn no_server() -> ServerFactory {
+    Box::new(|| -> spindle_agent::Result<Box<dyn Server>> {
+        Err(Error::Stop("サーバに繋がない試験".to_owned()))
+    })
+}
+
 fn opts() -> Opts {
     Opts {
         tools: tools(true, true),
@@ -78,6 +84,15 @@ fn env_with(o: Opts) -> Env {
         state_dir: state_dir.clone(),
         root,
     };
+    let store = Arc::new(StagingStore::new(&state_dir));
+    let events = EventBus::new();
+    let send = new_send_queue(
+        &store,
+        Arc::new(no_server()),
+        &events,
+        o.rips.as_ref(),
+        Vec::new(),
+    );
     let state = Arc::new(UiState {
         port: PORT,
         session: "cd".repeat(32),
@@ -89,14 +104,15 @@ fn env_with(o: Opts) -> Env {
             Err(Error::Stop("サーバに繋がない試験".to_owned()))
         }),
         cloudflared: "cloudflared".into(),
-        store: Arc::new(StagingStore::new(&state_dir)),
+        store,
         rips: o.rips,
-        events: EventBus::new(),
+        events,
         musicbrainz: o.musicbrainz,
         coverart: o.coverart,
         tools: o.tools,
         settings: Arc::new(RipSettingsStore::new(&state_dir)),
         progress: Arc::default(),
+        send,
     });
     Env { _dir: dir, state }
 }
@@ -606,6 +622,7 @@ async fn cancel_without_rip_is_409_not_ripping() {
         tools: tools(true, true),
         settings: Arc::new(RipSettingsStore::new(&e.state.paths.state_dir)),
         progress: Arc::default(),
+        send: Arc::clone(&e.state.send),
     });
     let e = Env {
         _dir: e._dir,
@@ -651,6 +668,7 @@ fn env_with_manager(reader: Arc<dyn spindle_cd::rip::DiscReader>) -> (Env, Arc<R
         tools: tools(true, true),
         settings: Arc::new(RipSettingsStore::new(&e.state.paths.state_dir)),
         progress: Arc::default(),
+        send: Arc::clone(&e.state.send),
     });
     (
         Env {

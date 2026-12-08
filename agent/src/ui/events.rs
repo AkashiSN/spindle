@@ -154,6 +154,7 @@ mod tests {
             album_artist: String::new(),
             track_count: 1,
             bytes: 0,
+            send: None,
         }
     }
 

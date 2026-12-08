@@ -19,6 +19,7 @@ use spindle_cd::metadata::DiscMetadata;
 use spindle_cd::musicbrainz::is_mbid;
 use spindle_cd::rip::RipProgress;
 use spindle_cd::riplog::{LookupFailure, OffsetSource, RipReport};
+use spindle_cd::sendproto::ServerRipState;
 use spindle_cd::sidecar::{RipSidecar, SIDECAR_NAME};
 use spindle_cd::time::now_epoch;
 use spindle_cd::toc::Toc;
@@ -29,6 +30,7 @@ use super::{error, UiState};
 use crate::rips::events::{summary_of, DiscSummary, EventBus, LocalEvent};
 use crate::rips::manager::{ManagerError, RipManager};
 use crate::rips::store::{DiscId, DiscRecord, DraftFile, Listed, RipState, StagingStore, TypedIds};
+use crate::send::state::current_send;
 
 /// 取り込みの機能が無い（Mac 以外・ドライブを扱えない）ときの 503
 fn cd_unavailable(s: &UiState) -> Response {
@@ -242,9 +244,34 @@ enum SaveOutcome {
     Saved(Box<DraftFile>),
     /// `base_rev` が今の rev と違う（ほかの画面が先に保存した）。下書きは変えていない
     Conflict,
+    /// 送った盤で `base`（候補）を変えようとした。下書きは変えていない
+    BaseChanged,
 }
 
 const DRAFT_CONFLICT_MESSAGE: &str = "ほかの画面で下書きが保存されました。読み込み直しました";
+const SERVER_OWNED_MESSAGE: &str =
+    "サーバで承認済みのため Mac では直せません（Library の一括編集で直してください）";
+const SENT_CANDIDATE_MESSAGE: &str =
+    "サーバへ送った盤は MusicBrainz の候補を選び直せません（文字の修正だけできます）";
+const SENT_RECHECK_MESSAGE: &str =
+    "サーバへ送った盤は照合し直せません（サーバで破棄された後なら照合し直せます）";
+
+/// 最後に確かめたサーバでの状態が承認済み・配置済み（Mac の下書きはもう効かない）
+fn server_owned(r: &DiscRecord) -> bool {
+    current_send(r)
+        .and_then(|s| s.last_status.as_ref())
+        .is_some_and(|s| matches!(s.state, ServerRipState::Approved | ServerRipState::Placed))
+}
+
+/// 送ったものと中身が食い違わないよう、照合し直しを断る盤（送信の状態があり、サーバで破棄されたか
+/// 記録が無いと確かめていない）
+fn recheck_refused(r: &DiscRecord) -> bool {
+    current_send(r).is_some_and(|s| {
+        !s.last_status
+            .as_ref()
+            .is_some_and(|l| matches!(l.state, ServerRipState::Discarded | ServerRipState::Unknown))
+    })
+}
 
 /// `PUT /api/local/discs/{id}/draft`: 盤の TOC と合う下書きだけを受け、rev を 1 つ上げて保存する
 /// （disc.json には触れない）。保存したら一覧の 1 件を流す
@@ -272,12 +299,26 @@ pub async fn put_draft(
         if let Err(e) = body.metadata.validate(&toc) {
             return bad_request(e.to_string());
         }
-        match save_draft(&s.store, &s.events, &id, body, &|| {}) {
+        // disc.json で見る（下書きの鍵の前）
+        if server_owned(&record) {
+            return error(
+                StatusCode::CONFLICT,
+                "server_owned",
+                Some(SERVER_OWNED_MESSAGE.to_owned()),
+            );
+        }
+        let sent = current_send(&record).is_some();
+        match save_draft(&s.store, &s.events, &id, body, sent, &|| {}) {
             Ok(SaveOutcome::Saved(d)) => Json(*d).into_response(),
             Ok(SaveOutcome::Conflict) => error(
                 StatusCode::CONFLICT,
                 "draft_conflict",
                 Some(DRAFT_CONFLICT_MESSAGE.to_owned()),
+            ),
+            Ok(SaveOutcome::BaseChanged) => error(
+                StatusCode::CONFLICT,
+                "sent",
+                Some(SENT_CANDIDATE_MESSAGE.to_owned()),
             ),
             Err(e) => internal(e.to_string()),
         }
@@ -288,20 +329,27 @@ pub async fn put_draft(
 /// 下書きを rev+1 で保存し、状態を持たない `DraftSaved` を流す。`base_rev` の照合は下書きのロックの内側で行う
 /// （食い違えば書かずに `Conflict`）。一覧の 1 件（`Disc`）は流さない
 /// （保存側で作ると吸い出しの Done 通知と順序が逆転しうる。受け手が取り直す）。
+/// `sent`（送信の状態がある盤）なら、今の `base` と違う `base` は書かずに `BaseChanged`（同じ `base` は通す）。
 /// `after_save` は保存と通知の間の試験用の差し込み口（本番は何もしない）
 fn save_draft(
     store: &StagingStore,
     events: &EventBus,
     id: &DiscId,
     body: DraftBody,
+    sent: bool,
     after_save: &dyn Fn(),
 ) -> crate::Result<SaveOutcome> {
     let mut conflict = false;
+    let mut base_changed = false;
     let res = store.update_draft(id, |d| {
         if body.base_rev.is_some_and(|b| b != d.rev) {
             conflict = true;
             // update_draft は f が Err を返すと書かずに戻る
             return Err(crate::Error::Io(std::io::Error::other("draft_conflict")));
+        }
+        if sent && body.base.as_ref().is_some_and(|b| *b != d.base) {
+            base_changed = true;
+            return Err(crate::Error::Io(std::io::Error::other("sent")));
         }
         d.metadata = body.metadata;
         if let Some(base) = body.base {
@@ -314,6 +362,9 @@ fn save_draft(
     });
     if conflict {
         return Ok(SaveOutcome::Conflict);
+    }
+    if base_changed {
+        return Ok(SaveOutcome::BaseChanged);
     }
     let d = res?;
     after_save();
@@ -417,13 +468,32 @@ pub async fn rerip(State(s): State<Arc<UiState>>, Path(raw): Path<String>) -> Re
 
 /// `POST /api/local/discs/{id}/recheck` → 200 `{ outcome, ... }`（盤なしで照合し直す。終わるまで待つ）。
 /// 吸い出し中・再照合中は 409 busy、取り込みが終わっていない盤は 409 not_done、空き容量が足りなければ
-/// 409 blocked、照会に失敗したら 502 lookup_failed（今の照合の結果のまま）
+/// 409 blocked、照会に失敗したら 502 lookup_failed（今の照合の結果のまま）。サーバへ送った盤は、
+/// サーバで破棄された（記録が無い）と確かめるまで 409 sent（送ったものと中身が食い違わないため）
 pub async fn recheck(State(s): State<Arc<UiState>>, Path(raw): Path<String>) -> Response {
+    let Some(id) = DiscId::parse(&raw) else {
+        return match rips(&s) {
+            Some(_) => not_found(),
+            None => cd_unavailable(&s),
+        };
+    };
+    let refused = {
+        let (s, id) = (Arc::clone(&s), id.clone());
+        tokio::task::spawn_blocking(move || {
+            s.store.disc_dir(&id).is_dir() && s.store.load(&id).is_ok_and(|r| recheck_refused(&r))
+        })
+        .await
+        .unwrap_or(false)
+    };
+    if refused {
+        return error(
+            StatusCode::CONFLICT,
+            "sent",
+            Some(SENT_RECHECK_MESSAGE.to_owned()),
+        );
+    }
     let Some(m) = rips(&s) else {
         return cd_unavailable(&s);
-    };
-    let Some(id) = DiscId::parse(&raw) else {
-        return not_found();
     };
     match m.recheck(&id).await {
         Ok(out) => Json(out).into_response(),
@@ -492,7 +562,7 @@ mod tests {
         let events = EventBus::new();
         let mut rx = events.subscribe();
         // 保存と通知の間に吸い出しが Done を確定して通知した
-        let d = save_draft(&store, &events, &r.id, body, &|| {
+        let d = save_draft(&store, &events, &r.id, body, false, &|| {
             let rec = store
                 .update(&r.id, |r| {
                     r.state = RipState::Done;
