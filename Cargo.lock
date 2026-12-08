@@ -1900,6 +1900,7 @@ dependencies = [
  "sha1",
  "sha2",
  "spindle-agent",
+ "spindle-cd",
  "symphonia",
  "tempfile",
  "thiserror",
@@ -1933,6 +1934,22 @@ dependencies = [
  "tempfile",
  "thiserror",
  "unicode-normalization",
+]
+
+[[package]]
+name = "spindle-cd"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "crc32fast",
+ "quick-xml",
+ "reqwest",
+ "rustls",
+ "serde",
+ "sha1",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -7,7 +7,7 @@ license = "MIT"
 publish = false
 
 [workspace]
-members = [".", "agent-proto", "agent"]
+members = [".", "agent-proto", "agent", "spindle-cd"]
 
 [lib]
 name = "spindle"
@@ -54,6 +54,7 @@ thiserror = "2.0.20"
 tokio = { version = "1.53.1", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 tokio-util = { version = "0.7.19", features = ["io", "rt"] }
+spindle-cd = { path = "spindle-cd" }
 toml = "1.1.6"
 tower-http = { version = "0.7.1", features = ["fs", "trace"] }
 tracing = "0.1.44"

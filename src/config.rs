@@ -515,18 +515,7 @@ pub struct MusicBrainzConfig {
     pub cover_art_url: String,
 }
 
-/// 接続に使う IP のバージョン
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AddressFamily {
-    /// 解決した順（OS まかせ）
-    #[default]
-    Auto,
-    #[serde(rename = "ipv6")]
-    V6,
-    #[serde(rename = "ipv4")]
-    V4,
-}
+pub use spindle_cd::net::AddressFamily;
 
 fn default_musicbrainz_url() -> String {
     "https://musicbrainz.org/ws/2/".to_owned()
