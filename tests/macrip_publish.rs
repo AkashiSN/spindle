@@ -619,26 +619,38 @@ fn server_sidecar_without_mac_still_parses() {
 #[test]
 fn retry_after_crash_with_target_removed_records_unconfirmed() {
     require_flac!();
-    let e = env();
-    e.receive(flacs(), true);
-    assert!(e
-        .publish(&request(), &|s| s == PublishStep::AfterRename)
-        .is_err());
-    std::fs::remove_dir_all(e.path(DIR)).unwrap();
-    assert_eq!(
-        e.publish(&request(), &|_| false).unwrap(),
-        PublishOutcome::AlreadyPublished {
-            rel_dir: RelPath::parse(DIR).unwrap()
+    // 公開先だけを消す・親の CD/ ごと消す
+    for whole_cd in [false, true] {
+        let e = env();
+        e.receive(flacs(), true);
+        assert!(e
+            .publish(&request(), &|s| s == PublishStep::AfterRename)
+            .is_err());
+        if whole_cd {
+            std::fs::remove_dir_all(e.path("CD")).unwrap();
+        } else {
+            std::fs::remove_dir_all(e.path(DIR)).unwrap();
         }
-    );
-    let p = e.published();
-    assert_eq!(p.rel_dir, DIR);
-    assert!(!p.target_confirmed);
-    assert_eq!(
-        e.begin(flacs(), Placement::Unconfirmed).unwrap(),
-        BeginOutcome::Existing
-    );
-    assert!(e.cd_entries().is_empty(), "作り直さない");
+        assert_eq!(
+            e.publish(&request(), &|_| false).unwrap(),
+            PublishOutcome::AlreadyPublished {
+                rel_dir: RelPath::parse(DIR).unwrap()
+            },
+            "whole_cd = {whole_cd}"
+        );
+        let p = e.published();
+        assert_eq!(p.rel_dir, DIR);
+        assert!(!p.target_confirmed);
+        assert_eq!(
+            e.begin(flacs(), Placement::Unconfirmed).unwrap(),
+            BeginOutcome::Existing
+        );
+        if whole_cd {
+            assert!(!e.path("CD").exists(), "作り直さない");
+        } else {
+            assert!(e.cd_entries().is_empty(), "作り直さない");
+        }
+    }
 }
 
 /// 公開先が別の件（サイドカーの mac が別の取り込み・mac の無いサーバの取り込み）に置き換わっていた

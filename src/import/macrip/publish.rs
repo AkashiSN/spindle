@@ -269,10 +269,21 @@ fn remove_stale_companions(
     Ok(())
 }
 
-/// 公開の rename の後のディレクトリの永続化（公開先の親・受信記録のディレクトリ・Inbox 直下）
-fn sync_after_rename(inbox: &RootDir, rip_id: &str, to: &RelPath) -> Result<(), MacRipError> {
+/// 公開の rename の後のディレクトリの永続化（公開先の親・受信記録のディレクトリ・Inbox 直下）。
+/// `parent_may_be_gone`（記録の前に落ちた再実行）なら、公開先の親（`CD/`）が人の操作で移動・削除されて
+/// 無くても止めない（同期するものが無いだけ。受信記録のディレクトリと Inbox 直下は必ず同期する）
+fn sync_after_rename(
+    inbox: &RootDir,
+    rip_id: &str,
+    to: &RelPath,
+    parent_may_be_gone: bool,
+) -> Result<(), MacRipError> {
     if let Some(parent) = to.parent() {
-        inbox.fsync_dir(Some(&parent))?;
+        match inbox.fsync_dir(Some(&parent)) {
+            Ok(()) => {}
+            Err(FsError::NotFound) if parent_may_be_gone => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     inbox.fsync_dir(Some(&receipt_dir(rip_id)?))?;
     inbox.fsync_dir(None)?;
@@ -348,7 +359,7 @@ pub fn publish_generation(
                         "公開の rename の後に記録が無く、公開先が自分の公開と確かめられない（公開済みとして記録する）"
                     );
                 }
-                sync_after_rename(inbox, rip_id, &rel_dir)?;
+                sync_after_rename(inbox, rip_id, &rel_dir, true)?;
                 let g = &mut r.generations[gi];
                 g.published = Some(Published {
                     rel_dir: to,
@@ -400,7 +411,7 @@ pub fn publish_generation(
         if fault(PublishStep::AfterRename) {
             return Err(fault_error());
         }
-        sync_after_rename(inbox, rip_id, &to)?;
+        sync_after_rename(inbox, rip_id, &to, false)?;
         let g = &mut r.generations[gi];
         g.published = Some(Published {
             rel_dir: to.as_str().to_string(),
