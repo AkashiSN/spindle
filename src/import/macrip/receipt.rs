@@ -144,6 +144,17 @@ pub struct Published {
     /// Inbox からの相対の公開先（`CD/…`）
     pub rel_dir: String,
     pub published_at: i64,
+    /// 公開先のサイドカーが自分の公開（`mac` の rip_id と世代）だと確かめて記録したか。rename の後・記録の前に
+    /// 落ち、やり直しの時には公開先が消えていた・別の件に置き換わっていたときは `false`（世代のディレクトリを
+    /// 動かすのは公開の rename だけなので公開は済んでいるが、その場所の今の件は自分のものと限らない）。
+    /// `false` の rel_dir にある Inbox の行は、サイドカーが自分のものと合うときだけ信じる（Task 5）。
+    /// これより前の記録には無い（確かめて記録したものとして `true`）
+    #[serde(default = "default_true")]
+    pub target_confirmed: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// rip_id ごとの鍵。`AppState`・ジョブ・GC で 1 つを共有する（clone は同じ表を指す）。

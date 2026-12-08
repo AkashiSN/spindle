@@ -6,11 +6,13 @@
 //!
 //! ```text
 //! 鍵の中で:
-//!  0. 世代が公開済み → AlreadyPublished（冪等）。publishing_to があり g<N> が無く、その場所のサイドカーの
-//!     mac が自分（rip_id と世代）なら published を記録して AlreadyPublished（rename の後・記録の前に落ちた）
+//!  0. 世代が公開済み → AlreadyPublished（冪等）。破棄扱い（abandoned_at）→ Generation。
+//!     publishing_to があり g<N> が無い（rename の後・記録の前に落ちた）→ published を記録して AlreadyPublished。
+//!     その場所のサイドカーの mac が自分（rip_id と世代）なら target_confirmed: true、確かめられなければ false
 //!  1. 検査: 世代、repair_files の後で全部 Verified（でなければ NotComplete。復旧の結果は書く）、
 //!     RipEntry の形、TOC・ファイル名・ログの名前がマニフェストと合う、Mac 由来、下書きの検証とハッシュ
-//!  2. g<N> の中で: タグ（tmp に複写して書いてから置き換える）→ 同梱ファイル → サイドカー → fsync
+//!  2. g<N> の中で: タグ（tmp に複写して書いてから置き換える）→ 前の組み立ての同梱ファイルで今の名前と違う
+//!     もの（disc_no・disc_count が変わった）を消す → 同梱ファイル → サイドカー → fsync
 //!  3. CD を作る → attempt = 1..=9: publishing_to を書く → rename_noreplace（Exists なら次）→
 //!     親・受信記録のディレクトリ・Inbox 直下の fsync → published を記録
 //! ```
@@ -21,7 +23,7 @@
 
 use std::io::Write as _;
 
-use spindle_cd::riplog::{companion_names, RipOrigin};
+use spindle_cd::riplog::{companion_names, is_rip_text_name, RipOrigin};
 use spindle_cd::sendproto::{draft_sha256, PublishRequest};
 
 use super::receipt::{
@@ -32,7 +34,7 @@ use super::receive::{check_verified, final_path, repair_files};
 use crate::cd::metadata::DiscMetadata;
 use crate::cd::place::{inbox_dir, INBOX_CD_DIR};
 use crate::cd::toc::Toc;
-use crate::domain::relpath::RelPath;
+use crate::domain::relpath::{canonical_key, RelPath};
 use crate::domain::tags::{write_flac_tags, TransferTags};
 use crate::fsroot::{FileKind, FsError, RootDir};
 use crate::import::sidecar::{MacEntry, RipEntryExt as _, Sidecar};
@@ -193,6 +195,7 @@ fn assemble(
         return Err(fault_error());
     }
     let names = companion_names(req.draft.disc_no, req.draft.disc_count);
+    remove_stale_companions(inbox, &gdir, &[&names.cue, &names.toc, &names.log])?;
     for (name, body) in [
         (&names.cue, &req.companions.cue),
         (&names.toc, &req.companions.toc),
@@ -234,6 +237,38 @@ fn assemble(
     Ok(())
 }
 
+/// 前の組み立て（9 件の衝突で公開できなかった・途中で落ちた）が `g<N>` に書いた同梱ファイルのうち、今の名前
+/// （`keep`）と違うものを消す（disc_no・disc_count が変わると `disc.cue` と `disc2.cue` が並んでしまう）。
+/// `g<N>` に同梱ファイルの名前（`rip*.log` / `disc*.cue` / `disc*.toc`）で置くのはこのモジュールだけ。
+/// 照合済みの `NN.flac` とサイドカー（置き換える）には触れない
+fn remove_stale_companions(
+    inbox: &RootDir,
+    gdir: &RelPath,
+    keep: &[&String],
+) -> Result<(), MacRipError> {
+    let keep: Vec<String> = keep.iter().map(|n| canonical_key(n)).collect();
+    let mut removed = false;
+    for e in inbox.read_dir(Some(gdir))? {
+        let Some(name) = e.name.to_str() else {
+            continue;
+        };
+        if e.kind != FileKind::File
+            || !is_rip_text_name(name)
+            || keep.contains(&canonical_key(name))
+        {
+            continue;
+        }
+        match inbox.unlink(&gdir.join(name)?) {
+            Ok(()) | Err(FsError::NotFound) => removed = true,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if removed {
+        inbox.fsync_dir(Some(gdir))?;
+    }
+    Ok(())
+}
+
 /// 公開の rename の後のディレクトリの永続化（公開先の親・受信記録のディレクトリ・Inbox 直下）
 fn sync_after_rename(inbox: &RootDir, rip_id: &str, to: &RelPath) -> Result<(), MacRipError> {
     if let Some(parent) = to.parent() {
@@ -259,8 +294,8 @@ fn is_own_publication(inbox: &RootDir, rel_dir: &RelPath, rip_id: &str, generati
 }
 
 /// 照合を通った世代を公開する（モジュールの説明を見よ）。`device_uuid` は鍵の中で受信記録と照合し、
-/// 違えば [`MacRipError::Owner`]。受信記録が無い・世代が最新でない・受け取り中でも公開済みでもない
-/// （破棄扱い）なら [`MacRipError::Generation`]。全部が照合を通っていなければ [`MacRipError::NotComplete`]
+/// 違えば [`MacRipError::Owner`]。受信記録が無い・世代が最新でない・破棄扱い（`abandoned_at`。公開の途中でも）
+/// なら [`MacRipError::Generation`]。全部が照合を通っていなければ [`MacRipError::NotComplete`]
 /// （そのときも復旧の結果は書く。積むべき照合の札は次の状態の問い合わせで積み直る）
 pub fn publish_generation(
     inbox: &RootDir,
@@ -295,28 +330,36 @@ pub fn publish_generation(
                 rel_dir: RelPath::parse(&p.rel_dir)?,
             }));
         }
+        if r.generations[gi].abandoned_at.is_some() {
+            return Err(MacRipError::Generation);
+        }
         if let Some(to) = r.generations[gi].publishing_to.clone() {
             if !dir_exists(inbox, &gdir)? {
-                // g<N> を動かすのは公開の rename だけ。公開先が自分の公開なら、記録の前に落ちた再実行
+                // g<N> を動かすのは公開の rename だけなので、公開は済んでいる（記録の前に落ちた再実行）。
+                // 公開先が消えた・別の件に置き換わっていても、ここで止めると受信中に見え、破棄扱いから
+                // 新しい世代（二重の公開）に進みうる。公開済みとして記録し、確かめられたかを残す
                 let rel_dir = RelPath::parse(&to)?;
-                if !is_own_publication(inbox, &rel_dir, rip_id, generation) {
-                    return Err(bad(format!(
-                        "世代 {generation} のディレクトリが無く、公開先 {to} も自分の公開と確かめられない"
-                    )));
+                let confirmed = is_own_publication(inbox, &rel_dir, rip_id, generation);
+                if !confirmed {
+                    tracing::warn!(
+                        rip_id,
+                        generation,
+                        dir = %to,
+                        "公開の rename の後に記録が無く、公開先が自分の公開と確かめられない（公開済みとして記録する）"
+                    );
                 }
                 sync_after_rename(inbox, rip_id, &rel_dir)?;
                 let g = &mut r.generations[gi];
                 g.published = Some(Published {
                     rel_dir: to,
                     published_at: now,
+                    target_confirmed: confirmed,
                 });
                 g.publishing_to = None;
                 g.updated_at = now;
                 r.updated_at = now;
                 return Ok(Ok(PublishOutcome::AlreadyPublished { rel_dir }));
             }
-        } else if r.generations[gi].abandoned_at.is_some() {
-            return Err(MacRipError::Generation);
         }
 
         // 1. 検査（NotComplete は内側の Result で返し、復旧の結果を書く）
@@ -362,6 +405,7 @@ pub fn publish_generation(
         g.published = Some(Published {
             rel_dir: to.as_str().to_string(),
             published_at: now,
+            target_confirmed: true,
         });
         g.publishing_to = None;
         g.updated_at = now;

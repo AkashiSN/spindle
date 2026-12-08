@@ -222,20 +222,7 @@ impl Env {
     /// begin → 全ファイルをチャンクで受け取る（`verified` なら照合済みにする）
     fn receive(&self, bytes: &[Vec<u8>], verified: bool) {
         let m = manifest(bytes);
-        let out = begin_with(
-            &self.inbox,
-            &self.locks,
-            &UploadConfig::default(),
-            DEV,
-            &BeginRequest {
-                manifest: m.clone(),
-                resend: false,
-            },
-            &|_| Ok(Placement::Discarded),
-            NOW,
-            &|| Ok(u64::MAX),
-        )
-        .unwrap();
+        let out = self.begin(bytes, Placement::Discarded).unwrap();
         assert_eq!(out, BeginOutcome::Receiving { generation: 1 });
         for (f, b) in m.files.iter().zip(bytes) {
             let (resp, _) = receive_chunk(
@@ -264,6 +251,30 @@ impl Env {
         }
     }
 
+    /// begin（`resend: false`）。最新の世代が公開済みなら `placement` を答える
+    fn begin(&self, bytes: &[Vec<u8>], placement: Placement) -> Result<BeginOutcome, MacRipError> {
+        begin_with(
+            &self.inbox,
+            &self.locks,
+            &UploadConfig::default(),
+            DEV,
+            &BeginRequest {
+                manifest: manifest(bytes),
+                resend: false,
+            },
+            &move |_| Ok(placement),
+            NOW,
+            &|| Ok(u64::MAX),
+        )
+    }
+
+    fn published(&self) -> spindle::import::macrip::Published {
+        let r = read_receipt(&self.inbox, RIP).unwrap().unwrap();
+        let g = r.latest().unwrap();
+        assert_eq!(g.publishing_to, None);
+        g.published.clone().unwrap()
+    }
+
     fn publish(
         &self,
         req: &PublishRequest,
@@ -288,6 +299,34 @@ fn publish_ok(e: &Env) -> RelPath {
     match e.publish(&request(), &|_| false).unwrap() {
         PublishOutcome::Published { rel_dir } => rel_dir,
         other => panic!("公開でない: {other:?}"),
+    }
+}
+
+/// デコードした PCM（LE i16）の MD5 とフレーム数
+fn pcm_of(file: std::fs::File) -> (String, u64) {
+    use md5::{Digest as _, Md5};
+    let mut md5 = Md5::new();
+    let frames = spindle::media::fingerprint::decode_s16(file, Some("flac"), |samples| {
+        for x in samples {
+            md5.update(x.to_le_bytes());
+        }
+        Ok(())
+    })
+    .unwrap();
+    (hex(&md5.finalize()[..]), frames)
+}
+
+/// 公開した FLAC の音声が、タグを書く前の元のファイルと同じか
+fn assert_audio_unchanged(e: &Env, rel: &RelPath) {
+    let tmp = tempfile::tempdir().unwrap();
+    for (i, orig) in flacs().iter().enumerate() {
+        let name = format!("{:02}.flac", i + 1);
+        let p = tmp.path().join(&name);
+        std::fs::write(&p, orig).unwrap();
+        let want = pcm_of(std::fs::File::open(&p).unwrap());
+        let got = pcm_of(e.inbox.open_file(&rel.join(&name).unwrap()).unwrap());
+        assert_eq!(got, want, "{name} の音声が変わった");
+        assert_eq!(got.1, 44_100);
     }
 }
 
@@ -335,7 +374,9 @@ fn publish_places_like_server_rip() {
         "Mac で取り込んだログ\n"
     );
     assert!(inbox.stat(&generation_dir(RIP, 1).unwrap()).is_err()); // g1 ごと移った
-                                                                    // 公開先に tmp を持ち込まない
+    assert_audio_unchanged(&e, &rel);
+    assert!(e.published().target_confirmed);
+    // 公開先に tmp を持ち込まない
     let names: Vec<String> = std::fs::read_dir(e.path(DIR))
         .unwrap()
         .map(|x| x.unwrap().file_name().into_string().unwrap())
@@ -372,6 +413,10 @@ fn publish_retry_after_crash_returns_existing() {
         }
     );
     assert_eq!(e.cd_entries().len(), 1, "CD/ の下は 1 件だけ");
+    assert!(
+        e.published().target_confirmed,
+        "公開先は自分の公開と確かめた"
+    );
     let rec = read_receipt(&e.inbox, RIP).unwrap().unwrap();
     let g = rec.latest().unwrap();
     assert_eq!(g.published.as_ref().unwrap().rel_dir, DIR);
@@ -398,6 +443,7 @@ fn publish_retry_after_crash_during_assembly_publishes() {
     };
     assert_eq!(rel.as_str(), DIR);
     assert_eq!(tag(&e.inbox, &rel, "01.flac", "TITLE"), "曲 1");
+    assert_audio_unchanged(&e, &rel);
     // 書き直しても値は 1 つ
     let f = e.inbox.open_file(&rel.join("01.flac").unwrap()).unwrap();
     let t = spindle::domain::tags::read_transfer_tags(f, Some("flac")).unwrap();
@@ -565,4 +611,138 @@ fn server_sidecar_without_mac_still_parses() {
     assert_eq!(s.category.as_deref(), Some("Pops"));
     let out = String::from_utf8(s.to_json()).unwrap();
     assert!(!out.contains("\"mac\""), "{out}");
+}
+
+/// rename の後・記録の前に落ち、やり直しまでに公開先が消えていた（人が承認・配置した、DB を失って
+/// 行も無いなど。公開は DB を見ないので同じ）→ 公開済みとして記録し（確かめられなかった印）、既存を返す。
+/// begin（resend: false）も続き（受信中）ではなく既存を返す
+#[test]
+fn retry_after_crash_with_target_removed_records_unconfirmed() {
+    require_flac!();
+    let e = env();
+    e.receive(flacs(), true);
+    assert!(e
+        .publish(&request(), &|s| s == PublishStep::AfterRename)
+        .is_err());
+    std::fs::remove_dir_all(e.path(DIR)).unwrap();
+    assert_eq!(
+        e.publish(&request(), &|_| false).unwrap(),
+        PublishOutcome::AlreadyPublished {
+            rel_dir: RelPath::parse(DIR).unwrap()
+        }
+    );
+    let p = e.published();
+    assert_eq!(p.rel_dir, DIR);
+    assert!(!p.target_confirmed);
+    assert_eq!(
+        e.begin(flacs(), Placement::Unconfirmed).unwrap(),
+        BeginOutcome::Existing
+    );
+    assert!(e.cd_entries().is_empty(), "作り直さない");
+}
+
+/// 公開先が別の件（サイドカーの mac が別の取り込み・mac の無いサーバの取り込み）に置き換わっていた
+#[test]
+fn retry_after_crash_with_target_replaced_records_unconfirmed() {
+    require_flac!();
+    for other_mac in [true, false] {
+        let e = env();
+        e.receive(flacs(), true);
+        assert!(e
+            .publish(&request(), &|s| s == PublishStep::AfterRename)
+            .is_err());
+        let rel = RelPath::parse(DIR).unwrap();
+        let mut side = Sidecar::read(&e.inbox, &rel).unwrap().unwrap();
+        std::fs::remove_dir_all(e.path(DIR)).unwrap();
+        std::fs::create_dir_all(e.path(DIR)).unwrap();
+        if other_mac {
+            side.mac.as_mut().unwrap().rip_id = "fedcba9876543210fedcba9876543210".into();
+        } else {
+            side.mac = None;
+        }
+        side.write(&e.inbox, &rel).unwrap();
+        assert_eq!(
+            e.publish(&request(), &|_| false).unwrap(),
+            PublishOutcome::AlreadyPublished {
+                rel_dir: rel.clone()
+            }
+        );
+        assert!(!e.published().target_confirmed);
+        assert_eq!(
+            e.begin(flacs(), Placement::Unconfirmed).unwrap(),
+            BeginOutcome::Existing
+        );
+        // 置き換わった件には触れない
+        let names: Vec<_> = std::fs::read_dir(e.path(DIR)).unwrap().collect();
+        assert_eq!(names.len(), 1);
+    }
+}
+
+/// 9 件の衝突で公開できなかった組み立てを、ディスク番号を直した下書きで公開し直す → 同梱ファイルは 1 組だけ
+#[test]
+fn republish_after_disc_number_change_leaves_one_companion_set() {
+    require_flac!();
+    let e = env();
+    let toc = Toc::parse(TOC).unwrap();
+    let meta = draft().with_placeholder_titles();
+    for attempt in 1..=9 {
+        let rel = mac_inbox_dir(&toc, &meta, attempt).unwrap();
+        std::fs::create_dir_all(e.path(rel.as_str())).unwrap();
+    }
+    e.receive(flacs(), true);
+    assert!(matches!(
+        e.publish(&request(), &|_| false),
+        Err(MacRipError::BadRequest(_))
+    ));
+    let gdir = e.path(generation_dir(RIP, 1).unwrap().as_str());
+    assert!(gdir.join("disc.cue").exists(), "前の組み立てが残っている");
+    std::fs::remove_dir(e.path(DIR)).unwrap();
+
+    let mut req = request();
+    req.draft.disc_no = 2;
+    req.draft.disc_count = 2;
+    req.draft_sha256 = draft_sha256(&req.draft);
+    req.rip.log = "rip2.log".into();
+    let rel = match e.publish(&req, &|_| false).unwrap() {
+        PublishOutcome::Published { rel_dir } => rel_dir,
+        other => panic!("公開でない: {other:?}"),
+    };
+    assert_eq!(rel.as_str(), DIR);
+    let mut names: Vec<String> = std::fs::read_dir(e.path(DIR))
+        .unwrap()
+        .map(|x| x.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "01.flac",
+            "02.flac",
+            "disc2.cue",
+            "disc2.toc",
+            "rip2.log",
+            "spindle-inbox.json"
+        ]
+    );
+    assert_eq!(tag(&e.inbox, &rel, "01.flac", "DISCNUMBER"), "2");
+    assert_audio_unchanged(&e, &rel);
+}
+
+/// 破棄扱いの世代は、公開の途中（publishing_to がある）でも公開しない
+#[test]
+fn abandoned_generation_is_not_published_even_while_publishing() {
+    let e = env();
+    e.receive(&fake_bytes(), true);
+    with_receipt(&e.inbox, &e.locks, RIP, |cur| {
+        let g = cur.as_mut().unwrap().latest_mut().unwrap();
+        g.abandoned_at = Some(NOW);
+        g.publishing_to = Some(DIR.into());
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        e.publish(&request(), &|_| false),
+        Err(MacRipError::Generation)
+    ));
+    assert!(!e.path("CD").exists());
 }

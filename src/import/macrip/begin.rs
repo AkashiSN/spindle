@@ -232,6 +232,7 @@ mod tests {
             published: Some(Published {
                 rel_dir: "CD/Artist/Album".into(),
                 published_at: 20,
+                target_confirmed: true,
             }),
             ..generation(n)
         }

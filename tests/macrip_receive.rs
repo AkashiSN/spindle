@@ -977,6 +977,7 @@ fn begin_evaluates_placement_inside_lock() {
         g.published = Some(Published {
             rel_dir: "CD/Artist - Album".into(),
             published_at: NOW,
+            target_confirmed: true,
         });
         Ok(())
     })

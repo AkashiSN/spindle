@@ -360,6 +360,8 @@ fn publish_retry_after_crash_returns_existing() {
 draft（PendingApproval のとき）= { rev: サイドカーの mac.draft_rev, sha256: mac.draft_sha256, server_edited: 行の draft が Some }
 ```
 
+- **`published.target_confirmed == false`**（Task 4: 公開の rename の後・記録の前に落ち、やり直しのときに公開先が消えていた・別の件に置き換わっていた）の世代では、`rel_dir` の Inbox の行・ディレクトリを、そのサイドカーの `mac` の rip_id と世代が自分と合うときだけ信じる。合わなければ行もディレクトリも無いものとして、Library の `audio_md5`（Placed）・`rejected_at`（Discarded）で決め、どれでも決まらなければ Unconfirmed。Receiving には戻さず、新しい世代を作る根拠にしない
+
 - [ ] **Step 1: 失敗するテストを書く** — `status_unknown_without_receipt`、`status_pending_after_publish_before_scan`、`status_follows_inbox_row_states`（pending → approved → placed → rejected を行で作る）、`status_placed_after_row_expiry_uses_library_md5`（行を消し・ディレクトリを消し・tracks に同じ `audio_md5` の active 行 → Placed）、`status_survives_db_loss`（新しい `:memory:` DB にマイグレーションだけ → 公開済みでディレクトリがあれば PendingApproval、無く Library の行も無ければ Unconfirmed（Discarded にしない）、`rejected_at` のある受信記録なら Discarded。受信記録はそのまま）、`reject_and_reopen_record_rejection_in_receipt`（API の却下 → `rejected_at` が入る、再開 → 消える。再開は DB の遷移の前に消す）、`rejection_and_reopen_bump_seq`（却下・再開（承認済みからを含む）のたびに状態の `seq` が上がる）、`undiscard_keeps_rejected_at`（却下 → 破棄の要求 → 取り消し → `rejected_at` は残り、状態は Discarded のまま）、`reopen_and_status_backfill_do_not_interleave`（再開の「rejected_at を消す」と「DB を pending にする」の間で状態の問い合わせを走らせる（再開側に障害注入の待ちを入れ、別スレッドで問い合わせ）→ 問い合わせは再開が終わるまで待ち、終わった後の受信記録に rejected_at は無く、状態は PendingApproval。`resend: true` は StillInInbox）、`rejected_dir_kept_survives_db_loss_before_and_after_scan`（却下してディレクトリは残したまま新しい DB → 走査の前（行なし）も後（行が pending で作り直される）も Discarded、`resend: true` で新しい世代が ` (2)` 付きで公開できる）、`status_discard_pending_is_discarded_with_timestamp`、`server_edited_when_row_has_saved_draft`
 - [ ] **Step 2: 落ちることを確かめる** — Linux（Docker）: `cargo test --test macrip_status`
 - [ ] **Step 3: 実装する**
@@ -488,6 +490,8 @@ fn approve_with_stale_draft_rev_is_conflict() {
 
 ```text
 MarkStale   最新の世代が受信中で updated_at から [upload].stale_days → abandoned_at を入れるだけ
+            （publishing_to のある世代は対象外。公開の rename が済んでいるかもしれず、破棄扱いにすると
+             次の begin が新しい世代を作って二重に公開しうる。続きは公開の要求が進める）
 Abandoned   abandoned_at から [gc].retention_days → g<N> を消して世代を外す（世代が残らなければ受信記録ごと消す）
 MarkGone    最新の世代が公開済みで、その rel_dir が Inbox に無い → gone_at を入れるだけ（戻ってきたら gone_at を消す）
 Gone        gone_at から [gc].retention_days → 受信記録のディレクトリを消す
