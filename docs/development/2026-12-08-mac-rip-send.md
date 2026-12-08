@@ -10,7 +10,7 @@
 
 **Tech Stack:** Rust（本体・`spindle-cd`・`spindle-agent`）、axum、rusqlite（既存の `Db::read` / `Db::transaction`）、symphonia（本体の `decode_s16`）、`sha2`、reqwest blocking（agent の既存の `HttpServer`）、React + TypeScript、vitest。
 
-**Spec:** `docs/development/2026-12-08-mac-rip-design.md`（「利用者が決めたこと」「画面」の送信、§3 下書き、§5 送信、§6 の状態の問い合わせ、「設計者の判断で決めたこと」）。前提: 計画 4（`docs/development/2026-12-08-mac-rip-local.md`。`StagingStore` / `DiscRecord` / `DraftFile` / `RipSidecar` / `RipEntry` / `RipOrigin` / `track_file_names` / `EventBus`）、[D-116](../decisions/D-116.md)、[D-119](../decisions/D-119.md)、[D-121](../decisions/D-121.md)。この計画が作る判断の記録は **D-124**（送信と受け口）と **D-125**（実効の下書きと版）。
+**Spec:** `docs/development/2026-12-08-mac-rip-design.md`（「利用者が決めたこと」「画面」の送信、§3 下書き、§5 送信、§6 の状態の問い合わせ、「設計者の判断で決めたこと」）。前提: 計画 4（仕様は [§7.11](../spec/07-pipeline/11-device-delivery.md)（`docs/spec/07-pipeline/11-device-delivery.md`）「Mac での CD 取り込み」、判断は [D-123](../decisions/D-123.md)（`docs/decisions/D-123.md`）。`StagingStore` / `DiscRecord` / `DraftFile` / `RipSidecar` / `RipEntry` / `RipOrigin` / `track_file_names` / `EventBus`）、[D-116](../decisions/D-116.md)、[D-119](../decisions/D-119.md)、[D-121](../decisions/D-121.md)。この計画が作る判断の記録は **D-124**（送信と受け口）と **D-125**（実効の下書きと版）。
 
 ## 利用者に確認したいこと
 

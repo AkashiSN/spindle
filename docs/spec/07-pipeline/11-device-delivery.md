@@ -415,10 +415,11 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
     （別の盤に替わっていたら出さず、見張りの TOC も読み直す）。失敗（読めない・盤が替わった・抜かれた）と取り消しは排出しない
     （すぐ取り込み直せるように）。盤が替わる・抜かれる場合、`rip_core` が見るのは開始時だけで、読み取り中の抜き取りは読み取りの誤りとして出る。
     FLAC は完成扱いで残らない
-  - **結論**（`spindle_cd::verdict`。サーバと共通の規則）: トラックは CTDB か AccurateRip のどちらかがオフセット 0 で一致すれば ok。
+  - **結論**（`spindle_cd::verdict`。サーバと同じ照合の記録（`RipReport` の AccurateRip・CTDB の結果）から導く）: トラックは CTDB か AccurateRip のどちらかがオフセット 0 で一致すれば ok。
     全トラック ok なら「照合 OK」。どちらかの手法に候補があって合わなければ「一部不一致」。それ以外で、照会の通信が落ちた手法がある
     なら「未照合（通信に失敗）」、両方を照会できてどちらも見つからなければ「DB に無い」。通信の失敗は `RipReport.lookup_failures`（手法と理由）に
-    記録し、取り込んだ機器は `RipReport.origin` に記録する（`rip.log` の書式は変えない）。画面は「✓ 照合 OK — 返却して大丈夫です」を OK だけに出し、
+    記録し、取り込んだ機器は `RipReport.origin` に記録する。サーバの `rip.log` の出力は変えない。Mac の取り込みの `rip.log` には
+    「取り込み: Mac で取り込み（ホスト / ドライブ）」の 1 行だけを足し、`lookup_failures` はサイドカーの JSON にだけ載る（`rip.log` には出さない）。画面は「✓ 照合 OK — 返却して大丈夫です」を OK だけに出し、
     ほかの 3 つは OK と見た目を変える
   - **再照合**（盤を抜いた後でもできる）: `done` の盤の保存した FLAC をデコードした PCM を、ドライブの代わりの `OfflineDrive`（読み手は `StagedPcmReader`。
     オフセット 0・吸い直し 0）で `rip_core` に流し、照会・照合・CTDB 修復を吸い出しと同じコードで通し直す。修復もオフセットの検出も無ければ、
@@ -438,22 +439,24 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
     | メソッド・パス | 内容 |
     |---|---|
     | `GET /api/local/discs` | 盤の一覧（取り込み中 → 新しい順）と、読めない盤（`broken`。理由つき） |
-    | `GET /api/local/discs/{id}` | 詳細: `summary`・`toc`・`tracks`・`ids`・`report`（rip.log の元の記録）・`verdict`・`draft`・`progress` |
+    | `GET /api/local/discs/{id}` | 詳細: `summary`・`toc`・`tracks`・`ids`・`report`・`verdict`・`draft`・`progress`。`report` は今の世代のサイドカーの吸い出しの記録の抜粋（`read_offset`・`offset_source`・`attempts`・`repaired_words`・`lookup_failures`・`drive`。`RipReport` 全体ではない） |
     | `PUT /api/local/discs/{id}/draft` | 下書きの保存。盤の TOC と合うものだけ。任意の `base_rev` が今の `rev` と違えば 409 `draft_conflict`（書かない） |
     | `POST /api/local/discs/{id}/rerip` | 新しい盤として取り込み直す（202 `{ id }`）。409 `no_disc` / `different_disc` / `busy` / `blocked` |
-    | `POST /api/local/discs/{id}/recheck` | ディスクなしの再照合（終わるまで待つ。`Unchanged` / `Updated` / `Repaired`）。409 `busy` / `not_done` / `blocked`、502 `lookup_failed` |
+    | `POST /api/local/discs/{id}/recheck` | ディスクなしの再照合（終わるまで待つ。結果の `outcome` は `unchanged` / `updated` / `repaired`）。409 `busy` / `not_done` / `blocked`、502 `lookup_failed`、500 `recheck_failed` |
     | `POST /api/local/discs/{id}/cancel` | 吸い出し中の盤の取り消し（202）。409 `not_ripping` |
     | `POST /api/local/drive/eject` | トレイを開ける。吸い出し中は 409 `busy` |
     | `POST /api/local/cd/lookup` | MusicBrainz の照会。サーバの `/api/cd/lookup` と同じ入出力・検証 |
     | `GET /api/local/cd/cover/{release_id}` | ジャケット（Cover Art Archive。サーバの `/api/cd/cover/{release_id}` と同じ写像・キャッシュ） |
     | `GET /api/local/events` | SSE |
 
-    ドライブを扱えない環境（macOS 以外）では 503 `cd_unavailable`。SSE の event 名は `drive`（帯。ドライブの状態・型番・オフセット・
+    ドライブを扱えない環境（macOS 以外）では、ドライブの見張りを要する操作（`rerip`・`recheck`・`cancel`・`eject`）だけが 503 `cd_unavailable` を返す
+    （一覧・詳細・下書き・照会・ジャケット・SSE は使える）。SSE の event 名は `drive`（帯。ドライブの状態・型番・オフセット・
     取り込み済みの盤・取り込み中の盤・止めている理由）・`disc`（一覧の 1 件）・`draft_saved`（`{ id, rev }`。状態を持たない。下書きの保存では
     `disc` を流さない）・`progress`（吸い出しの進捗）。15 秒ごとに keep-alive。受け手が遅れて出来事を落としたら `resync` を流し、画面は一覧と
     開いている盤を取り直す。盤ごとの最後の進捗は詳細の `progress` で返す（開いた直後に空に見せない）
   - **画面**: 左は「取り込んだ盤」（印は「照合 OK」「未照合」「DB に無い」など）。真ん中は盤の詳細（結論・トラック・メタデータの下書き）。
-    下書きは入力をやめて 1 秒で自動で保存する（保存ボタンは無い）。MusicBrainz の候補・品番 / JAN の手入力・ジャケットはサーバの取り込みと同じ照会を通す。
+    下書きは欄の入力を確定して（Enter・欄を離れる）1 秒で自動で保存する（保存ボタンは無い。入力中の文字は確定するまで保存しない。
+    タブを閉じるときは保存していない変更を待たずに送る。届くかは保証しない）。MusicBrainz の候補・品番 / JAN の手入力・ジャケットはサーバの取り込みと同じ照会を通す。
     category の選択肢はライブラリの写しにある category の一覧（Mac は統制語彙を持たない。確定はサーバの承認）
   - **まだ確かめていないこと**: 新しい画面の実ブラウザでの操作と、実機のドライブでの `spindle-agent ui` からの取り込みの通し
     （D-123 の「確かめていないこと」）
