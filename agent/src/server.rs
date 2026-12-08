@@ -9,10 +9,14 @@ use agent_proto::{
     AbandonRequest, AdoptRequest, AdoptResponse, ConfirmRequest, ErrorBody, ManifestResponse,
     PairRequest, PairResponse, Plan, ProgressRequest, ReportRequest,
 };
-use reqwest::blocking::{Client, Response};
+use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, IF_MATCH, RANGE};
 use reqwest::StatusCode;
 
+use crate::access::{
+    app_origin, is_access_challenge, login_stop, may_send_access_token, AccessTokens, Cloudflared,
+    ACCESS_TOKEN_HEADER,
+};
 use crate::progress::ProgressSent;
 use crate::{Error, Result};
 
@@ -110,6 +114,12 @@ pub struct HttpServer {
     /// pair はトークン無しで作り、`use_token` で後から入れる
     token: Mutex<Option<String>>,
     client: Client,
+    /// Cloudflare Access のトークンの取得元（既定は cloudflared）
+    access: Box<dyn AccessTokens>,
+    /// 取得済みの Access トークン。Access の認証要求を受けたときだけ取りに行く
+    access_token: Mutex<Option<String>>,
+    /// テストの mock は http なので、https 限定の規則を外す
+    access_over_http: bool,
 }
 
 impl HttpServer {
@@ -144,7 +154,23 @@ impl HttpServer {
             base: normalize_base(base),
             token: Mutex::new(token),
             client,
+            access: Box::new(Cloudflared::from_env()),
+            access_token: Mutex::new(None),
+            access_over_http: false,
         })
+    }
+
+    /// Access のトークンの取得元を差し替える
+    pub fn with_access(mut self, a: Box<dyn AccessTokens>) -> Self {
+        self.access = a;
+        self
+    }
+
+    /// テスト用: http の相手にも Access のトークンを送る
+    #[cfg(any(test, feature = "fake"))]
+    pub fn allow_access_over_http_for_tests(mut self) -> Self {
+        self.access_over_http = true;
+        self
     }
 
     fn url(&self, path: &str) -> Result<reqwest::Url> {
@@ -168,10 +194,60 @@ impl HttpServer {
         Ok(b.header(AUTHORIZATION, format!("Bearer {t}")))
     }
 
-    fn send(&self, b: reqwest::blocking::RequestBuilder) -> Result<Response> {
+    fn cached_access_token(&self) -> Result<Option<String>> {
+        Ok(self
+            .access_token
+            .lock()
+            .map_err(|_| Error::Server("Access トークンを読めない".to_owned()))?
+            .clone())
+    }
+
+    /// 送信の共通部。Access の認証要求（Cloudflare が spindle の前で返す）だけを、
+    /// トークンを付けて 1 回だけ再送する。spindle に届く前の応答なので POST でも安全。
+    /// トークンはエラーに出さない
+    fn exchange(&self, b: RequestBuilder) -> Result<Response> {
+        let may = self.access_over_http || may_send_access_token(&self.base);
+        let app = app_origin(&self.base);
+        let retry = b.try_clone();
+        let mut attached = false;
+        let mut b = b;
+        if may {
+            if let Some(t) = self.cached_access_token()? {
+                b = b.header(ACCESS_TOKEN_HEADER, t);
+                attached = true;
+            }
+        }
         let res = b
             .send()
             .map_err(|e| Error::Server(e.without_url().to_string()))?;
+        if !is_access_challenge(res.status(), res.headers()) {
+            return Ok(res);
+        }
+        if !may || attached {
+            return Err(login_stop(&app));
+        }
+        let Some(t) = self.access.token(&app)? else {
+            return Err(login_stop(&app));
+        };
+        *self
+            .access_token
+            .lock()
+            .map_err(|_| Error::Server("Access トークンを書けない".to_owned()))? = Some(t.clone());
+        let Some(retry) = retry else {
+            return Err(login_stop(&app));
+        };
+        let res = retry
+            .header(ACCESS_TOKEN_HEADER, t)
+            .send()
+            .map_err(|e| Error::Server(e.without_url().to_string()))?;
+        if is_access_challenge(res.status(), res.headers()) {
+            return Err(login_stop(&app));
+        }
+        Ok(res)
+    }
+
+    fn send(&self, b: RequestBuilder) -> Result<Response> {
+        let res = self.exchange(b)?;
         if res.status() == StatusCode::UNAUTHORIZED {
             return Err(Error::Stop(
                 "spindle に認証されませんでした。端末タブでペアリングコードを発行し、spindle-agent pair し直してください".to_owned(),
@@ -207,15 +283,12 @@ fn json<T: serde::de::DeserializeOwned>(res: Response) -> Result<T> {
 
 impl Server for HttpServer {
     fn pair(&self, code: &str, adopt_uuid: Option<&str>) -> Result<PairResponse> {
-        let res = self
-            .client
-            .post(self.url("api/agent/pair")?)
-            .json(&PairRequest {
+        let res = self.exchange(self.client.post(self.url("api/agent/pair")?).json(
+            &PairRequest {
                 code: code.to_owned(),
                 adopt_uuid: adopt_uuid.map(str::to_owned),
-            })
-            .send()
-            .map_err(|e| Error::Server(e.without_url().to_string()))?;
+            },
+        ))?;
         match res.status() {
             StatusCode::OK => json(res),
             StatusCode::UNAUTHORIZED => Err(Error::Stop(

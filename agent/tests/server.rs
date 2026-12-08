@@ -287,3 +287,245 @@ fn fake_server_adopt_maps_by_rel_path_and_name() {
     assert!(s.pair("1", None).is_ok());
     assert_eq!(s.last_pair_adopt_uuid(), None);
 }
+
+// ---- Cloudflare Access ----
+
+use spindle_agent::access::AccessTokens;
+use std::sync::{Arc, Mutex};
+
+type Resp = (&'static str, Vec<(&'static str, String)>, &'static str);
+
+/// 応答の数だけ順に accept し、受けた要求（生の文字列）を返す
+fn mock_seq(responses: Vec<Resp>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let h = std::thread::spawn(move || {
+        let mut reqs = Vec::new();
+        for (status, headers, body) in responses {
+            let (mut c, _) = l.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = c.read(&mut tmp).unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if rest.len() >= len {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let mut resp = format!("HTTP/1.1 {status}\r\n");
+            for (k, v) in headers {
+                resp.push_str(&format!("{k}: {v}\r\n"));
+            }
+            resp.push_str(&format!(
+                "content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+            c.write_all(resp.as_bytes()).unwrap();
+            reqs.push(String::from_utf8_lossy(&buf).into_owned());
+        }
+        reqs
+    });
+    (url, h)
+}
+
+fn access_302() -> Resp {
+    (
+        "302 Found",
+        vec![
+            (
+                "location",
+                "https://sylc.cloudflareaccess.com/cdn-cgi/access/login/x".to_owned(),
+            ),
+            (
+                "www-authenticate",
+                "Cloudflare-Access resource_metadata=\"x\"".to_owned(),
+            ),
+        ],
+        "",
+    )
+}
+
+const MANIFEST: &str = r#"{"device_uuid":"u","device_name":"n","generation":1,"plan_token":"p","pending_reevaluation":false,"items":[],"playlists":[],"diff":{"items":[],"held":[],"playlists":[],"playlist_errors":[]}}"#;
+
+#[derive(Clone)]
+struct FakeTokens {
+    value: Option<String>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeTokens {
+    fn new(value: Option<&str>) -> (Self, Arc<Mutex<Vec<String>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                value: value.map(str::to_owned),
+                calls: calls.clone(),
+            },
+            calls,
+        )
+    }
+}
+
+impl AccessTokens for FakeTokens {
+    fn token(&self, app: &str) -> spindle_agent::Result<Option<String>> {
+        self.calls.lock().unwrap().push(app.to_owned());
+        Ok(self.value.clone())
+    }
+}
+
+fn with_fake(
+    url: &str,
+    token: Option<&str>,
+    value: Option<&str>,
+) -> (HttpServer, Arc<Mutex<Vec<String>>>) {
+    let (f, calls) = FakeTokens::new(value);
+    let s = HttpServer::new(url, true, token.map(str::to_owned))
+        .unwrap()
+        .with_access(Box::new(f))
+        .allow_access_over_http_for_tests();
+    (s, calls)
+}
+
+fn has(req: &str, line: &str) -> bool {
+    req.to_ascii_lowercase()
+        .contains(&line.to_ascii_lowercase())
+}
+
+#[test]
+fn manifest_retries_once_with_access_token_after_challenge() {
+    let (url, h) = mock_seq(vec![access_302(), ("200 OK", vec![], MANIFEST)]);
+    let (s, calls) = with_fake(&url, Some("tok"), Some("jwt-secret"));
+    s.manifest().unwrap();
+    let reqs = h.join().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(!has(&reqs[0], "cf-access-token"), "{}", reqs[0]);
+    assert!(has(&reqs[1], "cf-access-token: jwt-secret"), "{}", reqs[1]);
+    assert!(has(&reqs[1], "authorization: bearer tok"), "{}", reqs[1]);
+    assert_eq!(*calls.lock().unwrap(), vec![url]);
+}
+
+#[test]
+fn challenge_without_token_stops_with_login_hint() {
+    let (url, h) = mock_seq(vec![access_302()]);
+    let (s, _) = with_fake(&url, Some("tok"), None);
+    match s.manifest() {
+        Err(Error::AccessLogin { app }) => assert_eq!(app, url),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(h.join().unwrap().len(), 1);
+}
+
+#[test]
+fn challenge_after_token_stops() {
+    let (url, h) = mock_seq(vec![access_302(), access_302()]);
+    let (s, _) = with_fake(&url, Some("tok"), Some("jwt-secret"));
+    match s.manifest() {
+        Err(e @ Error::AccessLogin { .. }) => assert!(!e.to_string().contains("jwt-secret")),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(h.join().unwrap().len(), 2);
+}
+
+#[test]
+fn access_token_is_reused_for_later_requests() {
+    let (url, h) = mock_seq(vec![
+        access_302(),
+        ("200 OK", vec![], MANIFEST),
+        ("200 OK", vec![], MANIFEST),
+    ]);
+    let (s, calls) = with_fake(&url, Some("tok"), Some("jwt-secret"));
+    s.manifest().unwrap();
+    s.manifest().unwrap();
+    let reqs = h.join().unwrap();
+    assert!(has(&reqs[2], "cf-access-token: jwt-secret"), "{}", reqs[2]);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn no_challenge_never_asks_cloudflared() {
+    let (url, h) = mock_seq(vec![("200 OK", vec![], MANIFEST)]);
+    let (s, calls) = with_fake(&url, Some("tok"), Some("jwt-secret"));
+    s.manifest().unwrap();
+    let reqs = h.join().unwrap();
+    assert!(!has(&reqs[0], "cf-access-token"));
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn non_access_redirect_is_not_retried() {
+    let (url, h) = mock_seq(vec![(
+        "302 Found",
+        vec![("location", "https://musics.akashisn.info/".to_owned())],
+        "",
+    )]);
+    let (s, calls) = with_fake(&url, Some("tok"), Some("jwt-secret"));
+    assert!(matches!(s.manifest(), Err(Error::Server(_))));
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(h.join().unwrap().len(), 1);
+}
+
+#[test]
+fn plain_401_still_asks_to_pair_again() {
+    let (url, h) = mock_seq(vec![("401 Unauthorized", vec![], "")]);
+    let (s, calls) = with_fake(&url, Some("tok"), Some("jwt-secret"));
+    match s.manifest() {
+        Err(Error::Stop(m)) => assert!(m.contains("pair し直して"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(calls.lock().unwrap().is_empty());
+    h.join().unwrap();
+}
+
+#[test]
+fn pair_goes_through_access_without_bearer() {
+    let (url, h) = mock_seq(vec![
+        access_302(),
+        (
+            "200 OK",
+            vec![("content-type", "application/json".to_owned())],
+            r#"{"device_uuid":"u","device_name":"n","token":"t"}"#,
+        ),
+    ]);
+    let (s, _) = with_fake(&url, None, Some("jwt-secret"));
+    s.pair("123456", None).unwrap();
+    let reqs = h.join().unwrap();
+    assert!(has(&reqs[1], "cf-access-token: jwt-secret"), "{}", reqs[1]);
+    assert!(!has(&reqs[1], "authorization:"), "{}", reqs[1]);
+}
+
+#[test]
+fn fetch_retries_through_access() {
+    let (url, h) = mock_seq(vec![access_302(), ("200 OK", vec![], "aaa")]);
+    let (s, _) = with_fake(&url, Some("tok"), Some("jwt-secret"));
+    let mut out = Vec::new();
+    assert_eq!(s.fetch(1, "t", 3, 0, &mut out).unwrap(), Fetch::Complete);
+    assert_eq!(out, b"aaa");
+    h.join().unwrap();
+}
+
+#[test]
+fn access_token_is_not_sent_over_http_by_default() {
+    let (url, h) = mock_seq(vec![access_302()]);
+    let (f, calls) = FakeTokens::new(Some("jwt-secret"));
+    let s = HttpServer::new(&url, true, Some("tok".into()))
+        .unwrap()
+        .with_access(Box::new(f));
+    assert!(matches!(s.manifest(), Err(Error::AccessLogin { .. })));
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(h.join().unwrap().len(), 1);
+}
