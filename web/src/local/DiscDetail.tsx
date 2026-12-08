@@ -39,7 +39,7 @@ import {
   type RecheckOutcome,
 } from './api'
 import { DraftForm } from './DraftForm'
-import { ConflictStore, type Kept } from './lib/conflictStore'
+import { ConflictStore, conflictRefetch, conflictReloaded, type Kept } from './lib/conflictStore'
 import {
   EDGE_NOTE,
   RIP_STATE_LABELS,
@@ -215,13 +215,36 @@ export function DiscPane({
     conflicts.add(id, mine)
   }, [id])
 
-  // 控えが増えたら（この画面の保存でも、閉じた画面の保存でも）下書きを読み込み直す
-  const keptCount = kept.length
-  const seenKept = useRef(keptCount)
+  // 控えがあり、まだその控えより新しい下書きを読めていなければ取り直す（開く前に積まれた控えも、この画面・
+  // 閉じた画面の保存が弾かれた分も）。取得を頼んでから詳細が変わらないまま 3 秒経ったら（失敗など）取り直す。
+  // 2 回目以降は 1 秒おく。読めたら「当て直す / 捨てる」が出る
+  const pendingFetch = useRef<{ detail: Detail; at: number } | null>(null)
+  const [fetchTick, setFetchTick] = useState(0)
   useEffect(() => {
-    if (keptCount > seenKept.current) onReloadRef.current()
-    seenKept.current = keptCount
-  }, [keptCount])
+    const p = pendingFetch.current
+    const fetching = p != null && p.detail === detail && Date.now() - p.at < 3000
+    const decision = conflictRefetch(
+      kept.map((k) => k.value.rev),
+      detail.draft.rev,
+      fetching,
+    )
+    if (decision === 'none') {
+      pendingFetch.current = null
+      return
+    }
+    const t =
+      decision === 'fetch'
+        ? setTimeout(
+            () => {
+              pendingFetch.current = { detail, at: Date.now() }
+              onReloadRef.current()
+              setFetchTick((n) => n + 1)
+            },
+            p == null ? 0 : 1000,
+          )
+        : setTimeout(() => setFetchTick((n) => n + 1), 3000)
+    return () => clearTimeout(t)
+  }, [detail, kept, fetchTick])
 
   const flush = useCallback(() => {
     const snap = latest.current
@@ -603,7 +626,7 @@ export function DiscPane({
             key={k.key}
             mine={metadataFromDiscDraft(k.value.form)}
             current={metadataFromDiscDraft(form)}
-            reloaded={knownRev > k.value.rev}
+            reloaded={conflictReloaded(k.value.rev, detail.draft.rev)}
             onReapply={() => reapplyMine(k)}
             onDiscard={() => discardMine(k)}
           />

@@ -56,3 +56,19 @@ export class ConflictStore<T> {
     for (const fn of [...(this.listeners.get(disc) ?? [])]) fn()
   }
 }
+
+/**
+ * 控えがあるときの下書きの取り直しの判断（純粋）。控えの rev は弾かれた保存の元の rev で、エージェントの rev は
+ * それより必ず大きい。読み込んだ下書きの rev（`loadedRev`）が控えの rev 以下なら、まだ新しい下書きを読めていない:
+ * 取得中でなければ取りに行く（'fetch'）、取得中なら待つ（'wait'）。どの控えも読み込み済みなら 'none'
+ */
+export function conflictRefetch(keptRevs: readonly number[], loadedRev: number, fetching: boolean): 'none' | 'fetch' | 'wait' {
+  const stale = keptRevs.some((r) => r >= loadedRev)
+  if (!stale) return 'none'
+  return fetching ? 'wait' : 'fetch'
+}
+
+/** 控えの「当て直す / 捨てる」を出してよいか（その控えより新しい下書きを読み込んだ） */
+export function conflictReloaded(keptRev: number, loadedRev: number): boolean {
+  return loadedRev > keptRev
+}

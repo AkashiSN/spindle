@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ConflictStore } from './conflictStore'
+import { ConflictStore, conflictRefetch, conflictReloaded } from './conflictStore'
 import { Clock, Freshness } from './freshness'
 
 describe('Freshness', () => {
@@ -73,5 +73,25 @@ describe('ConflictStore', () => {
     store.add('B', 'y')
     expect(calls).toBe(0)
     expect(store.get('A')).toBe(snap)
+  })
+})
+
+describe('conflictRefetch / conflictReloaded', () => {
+  it('開く前に積まれた控え（読み込んだ rev が控え以下）は取り直す', () => {
+    expect(conflictRefetch([5], 5, false)).toBe('fetch')
+    expect(conflictRefetch([5], 3, false)).toBe('fetch')
+    expect(conflictReloaded(5, 5)).toBe(false)
+  })
+  it('控えより新しい下書きを読み込んだら取り直さず、当て直す / 捨てるを出す', () => {
+    expect(conflictRefetch([5], 6, false)).toBe('none')
+    expect(conflictReloaded(5, 6)).toBe(true)
+  })
+  it('待っていて取得中でなければ取りに行き、取得中なら待つ', () => {
+    expect(conflictRefetch([5], 5, true)).toBe('wait')
+    expect(conflictRefetch([5], 5, false)).toBe('fetch')
+  })
+  it('控えが複数なら、どれか 1 つでも読み込めていなければ取り直す。控えが無ければ何もしない', () => {
+    expect(conflictRefetch([3, 7], 6, false)).toBe('fetch')
+    expect(conflictRefetch([], 1, false)).toBe('none')
   })
 })
