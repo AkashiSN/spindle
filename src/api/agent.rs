@@ -2,9 +2,9 @@
 //! セッション Cookie・CSRF・trusted_cidrs のどれでも通らない。コードとトークンはログに出さない
 
 use agent_proto::{
-    AbandonRequest, AdoptRequest, AdoptResponse, ConfirmRequest, DiffView, Held, IdMap, ItemOp,
-    ManifestItem, ManifestPlaylist, ManifestResponse, PairRequest, PairResponse, Plan,
-    PlaylistError, PlaylistOp, ProgressRequest, ReportRequest, PROGRESS_CURRENT_MAX,
+    AbandonRequest, AdoptRequest, AdoptResponse, CatalogResponse, ConfirmRequest, DiffView, Held,
+    IdMap, ItemOp, ManifestItem, ManifestPlaylist, ManifestResponse, PairRequest, PairResponse,
+    Plan, PlaylistError, PlaylistOp, ProgressRequest, ReportRequest, PROGRESS_CURRENT_MAX,
 };
 use axum::extract::rejection::JsonRejection;
 use std::collections::{HashMap, HashSet};
@@ -59,6 +59,8 @@ pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/manifest", get(manifest))
         .route("/files/{track_id}", get(file))
+        .route("/catalog", get(catalog))
+        .route("/artwork/{hash}", get(artwork))
         .route("/plans", post(confirm))
         .route("/plans/open", get(open_plan))
         .route(
@@ -554,6 +556,77 @@ async fn confirm(
         ConfirmResult::NotFound => error_response(StatusCode::NOT_FOUND, "not_found"),
         ConfirmResult::Unreadable => plan_unreadable(),
     })
+}
+
+/// `GET /api/agent/catalog`: ライブラリの目録。ETag は albums の JSON の sha256
+/// （`generated_at` は含めない。変わらない目録に 304 を返すため）
+async fn catalog(
+    State(state): State<AppState>,
+    Extension(_dev): Extension<AgentDevice>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    use sha2::{Digest, Sha256};
+    let albums = state.db.read(crate::db::catalog::catalog).await?;
+    let albums_json = serde_json::to_vec(&albums).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let hex: String = Sha256::digest(&albums_json)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let etag = format!("\"{hex}\"");
+    let mut res = if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|t| t.trim() == etag))
+    {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        Json(CatalogResponse {
+            generated_at: now_epoch(),
+            albums,
+        })
+        .into_response()
+    };
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        res.headers_mut().insert(header::ETAG, v);
+    }
+    Ok(res)
+}
+
+/// `GET /api/agent/artwork/{hash}`: 256px の縮小画像だけ返す（原画像は返さない）
+async fn artwork(
+    State(state): State<AppState>,
+    Extension(_dev): Extension<AgentDevice>,
+    Path(hash): Path<String>,
+) -> Result<Response, ApiError> {
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(error_response(StatusCode::BAD_REQUEST, "bad_request"));
+    }
+    let Some(store) = state.artwork.clone() else {
+        return Ok(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "artwork_unavailable",
+        ));
+    };
+    let mut sha = [0u8; 32];
+    for (i, b) in sha.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16)
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+    }
+    let bytes = match tokio::fs::read(store.thumb_path(&sha, 256)).await {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(error_response(StatusCode::NOT_FOUND, "not_found"));
+        }
+        Err(e) => return Err(ApiError::Internal(e.to_string())),
+    };
+    let mut res = (StatusCode::OK, bytes).into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/webp"));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    Ok(res)
 }
 
 /// `GET /api/agent/plans/open`: 端末の open な計画（再開用）

@@ -142,6 +142,9 @@ impl App {
         if let Some(r) = &roots {
             state = state.with_roots(r.library_root.clone(), r.derived_root.clone());
         }
+        state = state.with_artwork(Arc::new(spindle::media::artwork::ArtworkStore::new(
+            dir.path().join("thumbs"),
+        )));
         let jobs = state.jobs.clone();
         let sync_progress = state.sync_progress.clone();
         let router = api::router(state);
@@ -312,6 +315,13 @@ impl App {
             .await;
         assert_eq!(st, StatusCode::OK, "{v}");
         v["token"].as_str().unwrap().to_owned()
+    }
+
+    /// 画像の 256px サムネイルを置く（`thumbs/<hex>/256.webp`）
+    pub fn put_thumb(&self, hash_hex: &str, bytes: &[u8]) {
+        let d = self._dir.path().join("thumbs").join(hash_hex);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("256.webp"), bytes).unwrap();
     }
 
     fn roots(&self) -> &Roots {

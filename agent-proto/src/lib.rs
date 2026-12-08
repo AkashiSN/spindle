@@ -277,6 +277,38 @@ pub struct ProgressRequest {
     pub current: Option<String>,
 }
 
+/// `GET /api/agent/catalog`: ライブラリの目録（エージェントのオフライン用の写し）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogResponse {
+    pub generated_at: i64,
+    pub albums: Vec<CatalogAlbum>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogAlbum {
+    pub id: i64,
+    pub category: String,
+    pub albumartist: String,
+    pub album: String,
+    pub date: Option<String>,
+    /// 品番（トラックの `CATALOGNUMBER` の重複を除いた昇順）
+    pub catalog_numbers: Vec<String>,
+    /// JAN / バーコード（トラックの `BARCODE` の重複を除いた昇順）
+    pub barcodes: Vec<String>,
+    /// 画像の sha256（16 進）。無ければ None
+    pub artwork: Option<String>,
+    pub tracks: Vec<CatalogTrack>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogTrack {
+    pub disc_no: Option<i64>,
+    pub track_no: Option<i64>,
+    pub title: String,
+    pub artist: String,
+    pub duration_ms: Option<i64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
