@@ -3,6 +3,7 @@
 //! 外界は `Music`（ミュージック.app）・`Server`（spindle の `/api/agent/*`）・`Secrets`（トークン）の
 //! trait に閉じ込め、ローカルの root と state.json は本物のファイルシステムで扱う
 
+pub mod access;
 pub mod adopt;
 pub mod batch;
 pub mod ctx;
@@ -14,6 +15,7 @@ pub mod pair;
 pub mod pathkey;
 pub mod plan;
 pub mod playlist;
+pub(crate) mod proc;
 pub mod progress;
 pub mod recover;
 pub mod rediscover;
@@ -35,6 +37,9 @@ pub enum Error {
     State(String),
     #[error("{0}")]
     Stop(String),
+    /// Cloudflare Access のログインが要る。`app` は `cloudflared access login` に渡すオリジン
+    #[error("spindle は Cloudflare Access の後ろにあります。cloudflared access login {app} でログインしてから、もう一度実行してください")]
+    AccessLogin { app: String },
     /// 試験の中断点（`Failpoints`）。本番では起きない
     #[error("試験の中断点: {0}")]
     Crash(String),

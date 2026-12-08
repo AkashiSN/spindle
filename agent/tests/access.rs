@@ -1,0 +1,129 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Duration;
+
+use reqwest::header::{HeaderMap, LOCATION, WWW_AUTHENTICATE};
+use reqwest::{StatusCode, Url};
+use spindle_agent::access::*;
+use spindle_agent::Error;
+
+#[test]
+fn challenge_by_access_location_or_www_authenticate() {
+    let mut h = HeaderMap::new();
+    h.insert(
+        LOCATION,
+        "https://sylc.cloudflareaccess.com/cdn-cgi/access/login/musics.akashisn.info?kid=x"
+            .parse()
+            .unwrap(),
+    );
+    assert!(is_access_challenge(StatusCode::FOUND, &h));
+    let mut h = HeaderMap::new();
+    h.insert(
+        WWW_AUTHENTICATE,
+        "Cloudflare-Access resource_metadata=\"https://x/.well-known/y\""
+            .parse()
+            .unwrap(),
+    );
+    assert!(is_access_challenge(StatusCode::FORBIDDEN, &h));
+    let mut h = HeaderMap::new();
+    h.insert(LOCATION, "https://musics.akashisn.info/".parse().unwrap());
+    assert!(!is_access_challenge(StatusCode::FOUND, &h));
+    // 似た名前の別ドメインは Access ではない
+    let mut h = HeaderMap::new();
+    h.insert(
+        LOCATION,
+        "https://evil-cloudflareaccess.com/".parse().unwrap(),
+    );
+    assert!(!is_access_challenge(StatusCode::FOUND, &h));
+    assert!(!is_access_challenge(
+        StatusCode::UNAUTHORIZED,
+        &HeaderMap::new()
+    ));
+}
+
+#[test]
+fn access_token_only_over_https_and_origin_drops_path() {
+    assert!(may_send_access_token(
+        &Url::parse("https://nas/spindle/").unwrap()
+    ));
+    assert!(!may_send_access_token(
+        &Url::parse("http://nas:8080/").unwrap()
+    ));
+    assert_eq!(
+        app_origin(&Url::parse("https://nas/spindle/").unwrap()),
+        "https://nas"
+    );
+    assert_eq!(
+        app_origin(&Url::parse("https://nas:8443/").unwrap()),
+        "https://nas:8443"
+    );
+}
+
+#[test]
+fn login_stop_names_the_command() {
+    let e = login_stop("https://musics.akashisn.info");
+    assert!(matches!(&e, Error::AccessLogin { app } if app == "https://musics.akashisn.info"));
+    assert!(e
+        .to_string()
+        .contains("cloudflared access login https://musics.akashisn.info"));
+}
+
+/// 偽の cloudflared（#!/bin/sh スクリプト）を置く
+fn fake(dir: &Path, body: &str) -> std::path::PathBuf {
+    let p = dir.join("cloudflared");
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[test]
+fn cloudflared_token_runs_access_token_with_app_and_reads_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = dir.path().join("args");
+    let prog = fake(
+        dir.path(),
+        &format!(
+            "for a in \"$@\"; do echo \"$a\" >> '{}'; done\necho jwt-secret",
+            args.display()
+        ),
+    );
+    let c = Cloudflared::new(prog, Duration::from_secs(5));
+    assert_eq!(
+        c.token("https://nas").unwrap().as_deref(),
+        Some("jwt-secret")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&args).unwrap(),
+        "access\ntoken\n-app=https://nas\n"
+    );
+}
+
+#[test]
+fn cloudflared_without_token_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let prog = fake(dir.path(), "echo 'Unable to find token' >&2\nexit 1");
+    let c = Cloudflared::new(prog, Duration::from_secs(5));
+    assert_eq!(c.token("https://nas").unwrap(), None);
+}
+
+#[test]
+fn cloudflared_missing_is_stop_with_install_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Cloudflared::new(dir.path().join("nonexistent"), Duration::from_secs(5));
+    let e = c.token("https://nas").unwrap_err();
+    assert!(matches!(&e, Error::Stop(_)), "{e:?}");
+    assert!(
+        e.to_string().contains("cloudflared が見つかりません"),
+        "{e}"
+    );
+}
+
+#[test]
+fn cloudflared_timeout_is_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let prog = fake(dir.path(), "sleep 5");
+    let c = Cloudflared::new(prog, Duration::from_millis(200));
+    let e = c.token("https://nas").unwrap_err();
+    assert!(matches!(&e, Error::Server(_)), "{e:?}");
+    assert!(e.to_string().contains("cloudflared"), "{e}");
+}

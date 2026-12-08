@@ -1,0 +1,147 @@
+//! Cloudflare Access の後ろにある spindle へ届くための補助。
+//! Access の応答の判定、トークンを送ってよい相手の判定、`cloudflared access token` の呼び出し
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use reqwest::header::{HeaderMap, LOCATION, WWW_AUTHENTICATE};
+use reqwest::{StatusCode, Url};
+
+use crate::proc::{drain, drain_shared, join_output, snapshot, wait_until, with_stderr};
+use crate::{Error, Result};
+
+/// Access のトークンを載せるヘッダ名
+pub const ACCESS_TOKEN_HEADER: &str = "cf-access-token";
+
+const ACCESS_DOMAIN: &str = "cloudflareaccess.com";
+
+/// Access の認証要求（ログインへの転送、または `WWW-Authenticate: Cloudflare-Access`）か
+pub fn is_access_challenge(status: StatusCode, headers: &HeaderMap) -> bool {
+    let www = headers
+        .get(WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.trim_start()
+                .get(..17)
+                .is_some_and(|p| p.eq_ignore_ascii_case("Cloudflare-Access"))
+        });
+    if www {
+        return true;
+    }
+    if !status.is_redirection() {
+        return false;
+    }
+    headers
+        .get(LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| Url::parse(v).ok())
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|h| {
+            h.strip_suffix(ACCESS_DOMAIN)
+                .is_some_and(|rest| rest.ends_with('.'))
+        })
+}
+
+/// トークンを送ってよいのは https の相手だけ（平文で漏らさない）
+pub fn may_send_access_token(base: &Url) -> bool {
+    base.scheme() == "https"
+}
+
+/// `cloudflared access token -app=` に渡すオリジン（`scheme://host[:port]`。パスは落とす）
+pub fn app_origin(base: &Url) -> String {
+    base.origin().ascii_serialization()
+}
+
+/// ログインが要るときの止め方
+pub fn login_stop(app: &str) -> Error {
+    Error::AccessLogin {
+        app: app.to_owned(),
+    }
+}
+
+/// Access のトークンの取得元
+pub trait AccessTokens: Send + Sync {
+    /// `app` のトークン。ログイン済みでなければ `None`
+    fn token(&self, app: &str) -> Result<Option<String>>;
+}
+
+/// `cloudflared access token` を呼ぶ実装
+pub struct Cloudflared {
+    program: PathBuf,
+    timeout: Duration,
+}
+
+impl Cloudflared {
+    pub fn new(program: PathBuf, timeout: Duration) -> Self {
+        Self { program, timeout }
+    }
+
+    /// `SPINDLE_AGENT_CLOUDFLARED` があればそのパス、無ければ PATH の `cloudflared`。上限 15 秒
+    pub fn from_env() -> Self {
+        let program = std::env::var_os("SPINDLE_AGENT_CLOUDFLARED")
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| PathBuf::from("cloudflared"), PathBuf::from);
+        Self::new(program, Duration::from_secs(15))
+    }
+}
+
+impl AccessTokens for Cloudflared {
+    fn token(&self, app: &str) -> Result<Option<String>> {
+        let mut child = Command::new(&self.program)
+            .args(["access", "token", &format!("-app={app}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Error::Stop(format!(
+                        "spindle は Cloudflare Access の後ろにありますが、cloudflared が見つかりません（{}）。cloudflared を入れてから cloudflared access login {app} を実行してください",
+                        self.program.display()
+                    ))
+                } else {
+                    Error::Server(format!(
+                        "cloudflared を起動できない（{}）: {e}",
+                        self.program.display()
+                    ))
+                }
+            })?;
+        let out = drain(child.stdout.take());
+        let (err, err_reader) = drain_shared(child.stderr.take());
+
+        let status = match wait_until(&mut child, self.timeout) {
+            Ok(Some(status)) => status,
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Server(with_stderr(
+                    format!("cloudflared が応答しない（{} 秒）", self.timeout.as_secs()),
+                    &snapshot(&err),
+                )));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Server(with_stderr(
+                    format!("cloudflared の終了を待てない: {e}"),
+                    &snapshot(&err),
+                )));
+            }
+        };
+        let stdout = join_output(out);
+        let _ = err_reader.join();
+        let stderr = snapshot(&err);
+        if status.success() {
+            let token = stdout.trim();
+            if !token.is_empty() {
+                return Ok(Some(token.to_owned()));
+            }
+        }
+        // stdout（トークン）は出さない。stderr だけ残す
+        if !stderr.is_empty() {
+            eprintln!("cloudflared の stderr: {stderr}");
+        }
+        Ok(None)
+    }
+}
