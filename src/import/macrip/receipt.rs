@@ -97,6 +97,11 @@ impl Receipt {
     pub fn latest(&self) -> Option<&Generation> {
         self.generations.iter().max_by_key(|g| g.generation)
     }
+
+    /// 最新の世代（可変）
+    pub fn latest_mut(&mut self) -> Option<&mut Generation> {
+        self.generations.iter_mut().max_by_key(|g| g.generation)
+    }
 }
 
 /// 1 つのファイルの受け取りの状態。遷移と復旧の規則は Task 3
@@ -354,7 +359,7 @@ pub fn with_receipt<T>(
     rip_id: &str,
     f: impl FnOnce(&mut Option<Receipt>) -> Result<T, MacRipError>,
 ) -> Result<T, MacRipError> {
-    with_receipt_impl(inbox, locks, rip_id, false, &no_hook, f)
+    with_receipt_impl(inbox, locks, rip_id, false, &no_hook, |r, _| f(r))
 }
 
 /// [`with_receipt`] と同じだが、`f` の後に受信記録があれば中身が変わっていなくても書き、`seq` を 1 上げる
@@ -365,7 +370,59 @@ pub fn with_receipt_forced<T>(
     rip_id: &str,
     f: impl FnOnce(&mut Option<Receipt>) -> Result<T, MacRipError>,
 ) -> Result<T, MacRipError> {
-    with_receipt_impl(inbox, locks, rip_id, true, &no_hook, f)
+    with_receipt_impl(inbox, locks, rip_id, true, &no_hook, |r, _| f(r))
+}
+
+/// [`with_receipt_staged`] の `f` が、鍵を持ったまま途中の状態を永続化するための書き手。
+/// 最後に永続化した受信記録を覚えていて、`seq` と「変わっていなければ書かない」の判定はそれと比べる
+pub struct ReceiptSaver<'a> {
+    inbox: &'a RootDir,
+    rip_id: &'a str,
+    state: &'a mut LockState,
+    hook: Hook<'a>,
+    /// 最後に永続化を確かめた受信記録（鍵を取った時点では読んだもの）
+    persisted: Option<Receipt>,
+}
+
+impl ReceiptSaver<'_> {
+    /// `r` を今すぐ永続化する（変わっていなければ書かない。`seq` は 1 上げて `r` にも反映する）。
+    /// 失敗の扱いは [`with_receipt`] と同じ（永続化を確かめられなかった印を立てる）
+    pub fn save(&mut self, r: &mut Receipt) -> Result<(), MacRipError> {
+        self.persist(r, false)
+    }
+
+    fn persist(&mut self, r: &mut Receipt, force: bool) -> Result<(), MacRipError> {
+        if r.rip_id != self.rip_id {
+            return Err(MacRipError::BadRequest(format!(
+                "受信記録の rip_id {:?} が鍵と合わない",
+                r.rip_id
+            )));
+        }
+        let prev_seq = self.persisted.as_ref().map_or(0, |b| b.seq);
+        r.seq = prev_seq;
+        if force || self.state.unsynced || self.persisted.as_ref() != Some(r) {
+            r.seq = prev_seq.saturating_add(1);
+            if let Err(e) = write_receipt(self.inbox, r, self.persisted.is_none(), self.hook) {
+                self.state.unsynced = true;
+                return Err(e);
+            }
+            self.state.unsynced = false;
+            self.persisted = Some(r.clone());
+        }
+        Ok(())
+    }
+}
+
+/// [`with_receipt`] と同じだが、`f` に [`ReceiptSaver`] を渡し、鍵を持ったまま途中の状態を何度でも
+/// 永続化できる（照合の失敗の戻し: Resetting を書いてからファイルを戻し、Failed を書く、を 1 つの鍵の中で
+/// 行う）。`f` が Err を返しても、それまでに `save` したものは残る（`f` の後の書き込みだけをしない）
+pub fn with_receipt_staged<T>(
+    inbox: &RootDir,
+    locks: &MacRipLocks,
+    rip_id: &str,
+    f: impl FnOnce(&mut Option<Receipt>, &mut ReceiptSaver<'_>) -> Result<T, MacRipError>,
+) -> Result<T, MacRipError> {
+    with_receipt_impl(inbox, locks, rip_id, false, &no_hook, f)
 }
 
 fn with_receipt_impl<T>(
@@ -374,34 +431,26 @@ fn with_receipt_impl<T>(
     rip_id: &str,
     force: bool,
     hook: Hook<'_>,
-    f: impl FnOnce(&mut Option<Receipt>) -> Result<T, MacRipError>,
+    f: impl FnOnce(&mut Option<Receipt>, &mut ReceiptSaver<'_>) -> Result<T, MacRipError>,
 ) -> Result<T, MacRipError> {
     with_lock_state(locks, rip_id, |state| {
         let before = read_receipt(inbox, rip_id)?;
-        let mut cur = before.clone();
-        let out = f(&mut cur)?;
-        match (&before, cur) {
-            (Some(_), None) => Err(MacRipError::BadRequest(
+        let mut saver = ReceiptSaver {
+            inbox,
+            rip_id,
+            state,
+            hook,
+            persisted: before.clone(),
+        };
+        let mut cur = before;
+        let out = f(&mut cur, &mut saver)?;
+        match cur {
+            None if saver.persisted.is_some() => Err(MacRipError::BadRequest(
                 "受信記録は with_receipt では消さない".into(),
             )),
-            (_, None) => Ok(out),
-            (before, Some(mut r)) => {
-                if r.rip_id != rip_id {
-                    return Err(MacRipError::BadRequest(format!(
-                        "受信記録の rip_id {:?} が鍵と合わない",
-                        r.rip_id
-                    )));
-                }
-                let prev_seq = before.as_ref().map_or(0, |b| b.seq);
-                r.seq = prev_seq;
-                if force || state.unsynced || before.as_ref() != Some(&r) {
-                    r.seq = prev_seq.saturating_add(1);
-                    if let Err(e) = write_receipt(inbox, &r, before.is_none(), hook) {
-                        state.unsynced = true;
-                        return Err(e);
-                    }
-                    state.unsynced = false;
-                }
+            None => Ok(out),
+            Some(mut r) => {
+                saver.persist(&mut r, force)?;
                 Ok(out)
             }
         }
@@ -478,7 +527,7 @@ mod tests {
             WriteStep::TmpWritten => Err(MacRipError::NoSpace),
             _ => Ok(()),
         };
-        let r = with_receipt_impl(&inbox, &locks, RIP, false, &fail, |r| {
+        let r = with_receipt_impl(&inbox, &locks, RIP, false, &fail, |r, _| {
             *r = Some(new());
             Ok(())
         });
@@ -498,7 +547,7 @@ mod tests {
             steps.borrow_mut().push(s);
             Ok(())
         };
-        with_receipt_impl(&inbox, &locks, RIP, false, &record, |r| {
+        with_receipt_impl(&inbox, &locks, RIP, false, &record, |r, _| {
             *r = Some(new());
             Ok(())
         })
@@ -518,7 +567,7 @@ mod tests {
 
         // 既にある受信記録の更新では root を fsync しない
         steps.borrow_mut().clear();
-        with_receipt_impl(&inbox, &locks, RIP, false, &record, |r| {
+        with_receipt_impl(&inbox, &locks, RIP, false, &record, |r, _| {
             r.as_mut().unwrap().updated_at = 2;
             Ok(())
         })
@@ -572,7 +621,7 @@ mod tests {
         };
 
         // 1 回目（新規）: rename の後で失敗
-        let r = with_receipt_impl(&inbox, &locks, RIP, false, &fail_after_rename, |r| {
+        let r = with_receipt_impl(&inbox, &locks, RIP, false, &fail_after_rename, |r, _| {
             *r = Some(new());
             Ok(())
         });
@@ -596,14 +645,21 @@ mod tests {
 
         // やり直し（まったく同じ値。f は何も変えない）が再び rename の後で失敗 → Err のまま、印も残る
         steps.borrow_mut().clear();
-        let r = with_receipt_impl(&inbox, &locks, RIP, false, &fail_after_rename, |_| Ok(()));
+        let r = with_receipt_impl(
+            &inbox,
+            &locks,
+            RIP,
+            false,
+            &fail_after_rename,
+            |_, _| Ok(()),
+        );
         assert!(matches!(r, Err(MacRipError::Io(_))));
         assert!(steps.borrow().contains(&WriteStep::Renamed));
         assert!(locks.is_unsynced(RIP));
 
         // やり直し（同じ値）: 差分が無くても書き直し、ディレクトリの fsync まで済んでから Ok
         steps.borrow_mut().clear();
-        with_receipt_impl(&inbox, &locks, RIP, false, &record, |_| Ok(())).unwrap();
+        with_receipt_impl(&inbox, &locks, RIP, false, &record, |_, _| Ok(())).unwrap();
         assert_eq!(
             *steps.borrow(),
             vec![
@@ -627,7 +683,7 @@ mod tests {
 
         // 印が消えた後の同じ値の呼び出しは、今までどおり書かない
         steps.borrow_mut().clear();
-        with_receipt_impl(&inbox, &locks, RIP, false, &record, |_| Ok(())).unwrap();
+        with_receipt_impl(&inbox, &locks, RIP, false, &record, |_, _| Ok(())).unwrap();
         assert!(steps.borrow().is_empty());
         assert_eq!(read_receipt(&inbox, RIP).unwrap().unwrap().seq, after.seq);
     }
