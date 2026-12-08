@@ -17,7 +17,19 @@ interface Indexed {
   codes: string[]
 }
 
+// 索引は目録（アルバムのオブジェクト）ごとに 1 回だけ作る。検索語を打つたびに全曲を正規化し直さない
+const indexCache = new WeakMap<CatalogAlbum, Indexed>()
+
 function index(a: CatalogAlbum): Indexed {
+  let ix = indexCache.get(a)
+  if (!ix) {
+    ix = buildIndex(a)
+    indexCache.set(a, ix)
+  }
+  return ix
+}
+
+function buildIndex(a: CatalogAlbum): Indexed {
   const text = [a.albumartist, a.album]
   for (const t of a.tracks) text.push(t.title, t.artist)
   return {

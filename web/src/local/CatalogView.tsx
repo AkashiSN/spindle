@@ -13,6 +13,7 @@ import {
   type LocalCatalog,
   type RefreshResult,
 } from './api'
+import { isAccessLogin, isToolMissing, showInstallGuide } from './lib/accessLogin'
 import { filterCatalog } from './lib/filterCatalog'
 
 /** UNIX 秒 → 「2026/12/08 01:20」（Mac の時刻帯） */
@@ -81,7 +82,7 @@ export function CatalogView({ hidden, onClose, cloudflared }: Props) {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<Message>(null)
   /** 409 access_login のときの小窓。message はサーバ（エージェント）からの説明 */
-  const [login, setLogin] = useState<{ pending: boolean; error: string | null } | null>(null)
+  const [login, setLogin] = useState<{ pending: boolean; error: string | null; toolMissing: boolean } | null>(null)
   const [openId, setOpenId] = useState<number | null>(null)
   /** 小窓を開くたびに進める。待っている間に「やめる」で閉じたら、そのログインの結果は捨てる */
   const loginSeq = useRef(0)
@@ -105,10 +106,10 @@ export function CatalogView({ hidden, onClose, cloudflared }: Props) {
       setCatalog(await getCatalog())
       setMessage({ kind: 'info', text: refreshMessage(r) })
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'access_login') {
+      if (isAccessLogin(e)) {
         setMessage(null)
         loginSeq.current += 1
-        setLogin({ pending: false, error: null })
+        setLogin({ pending: false, error: null, toolMissing: isToolMissing(e) })
       } else {
         setMessage({ kind: 'error', text: errorMessage(e) })
       }
@@ -119,11 +120,11 @@ export function CatalogView({ hidden, onClose, cloudflared }: Props) {
 
   const doLogin = useCallback(async () => {
     const seq = loginSeq.current
-    setLogin({ pending: true, error: null })
+    setLogin((cur) => ({ pending: true, error: null, toolMissing: cur?.toolMissing ?? false }))
     try {
       await accessLogin()
     } catch (e) {
-      if (loginSeq.current === seq) setLogin({ pending: false, error: loginErrorMessage(e) })
+      if (loginSeq.current === seq) setLogin((cur) => ({ pending: false, error: loginErrorMessage(e), toolMissing: cur?.toolMissing ?? false }))
       return
     }
     if (loginSeq.current !== seq) return
@@ -143,6 +144,7 @@ export function CatalogView({ hidden, onClose, cloudflared }: Props) {
   const toggle = useCallback((id: number) => setOpenId((cur) => (cur === id ? null : id)), [])
 
   const fetchedAt = catalog?.fetched_at ?? null
+  const installGuide = login != null && showInstallGuide(cloudflared, login.toolMissing)
   return (
     <section className="library" hidden={hidden} aria-label="ライブラリ">
       <div className="head">
@@ -178,7 +180,10 @@ export function CatalogView({ hidden, onClose, cloudflared }: Props) {
         {message && <div className={message.kind === 'error' ? 'message error' : 'message'}>{message.text}</div>}
       </div>
       <div className="list">
-        {catalog != null && fetchedAt == null && (
+        {catalog?.unreadable === true && (
+          <div className="empty">手元の写しを読めません。「ライブラリを更新」で取り直してください</div>
+        )}
+        {catalog != null && catalog.unreadable !== true && fetchedAt == null && (
           <div className="empty">「ライブラリを更新」を押すと、サーバのライブラリの写しを取得します</div>
         )}
         {fetchedAt != null && shown.length === 0 && <div className="empty">当てはまるアルバムはありません</div>}
@@ -190,7 +195,7 @@ export function CatalogView({ hidden, onClose, cloudflared }: Props) {
         <div className="backdrop" role="dialog" aria-modal="true" aria-labelledby="login-title">
           <div className="dialog">
             <h2 id="login-title">Cloudflare へのログインが必要です</h2>
-            {cloudflared === false ? (
+            {installGuide ? (
               <p>
                 家の外からサーバへ繋ぐには Cloudflare Access のログインが要りますが、この Mac に cloudflared が見つかりません。
                 ターミナルで <code>brew install cloudflared</code> を実行して入れてから、spindle-agent ui
@@ -206,9 +211,9 @@ export function CatalogView({ hidden, onClose, cloudflared }: Props) {
             {login.error && <p className="message error">{login.error}</p>}
             <div className="buttons">
               <button type="button" onClick={closeLogin}>
-                {cloudflared === false ? '閉じる' : 'やめる'}
+                {installGuide ? '閉じる' : 'やめる'}
               </button>
-              {cloudflared !== false && (
+              {!installGuide && (
                 <button type="button" className="primary" onClick={() => void doLogin()} disabled={login.pending}>
                   {login.pending ? 'ログインを待っています…' : 'Cloudflare にログイン'}
                 </button>
