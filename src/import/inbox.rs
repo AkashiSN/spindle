@@ -675,7 +675,7 @@ fn slip_warning(entry: &crate::import::sidecar::RipEntry) -> Option<String> {
     })
 }
 
-/// 件の提案（D-68 / D-70）: タグからの下書き → サイドカーの category（語彙にあるとき）→ `pending` で
+/// 件の提案（D-68 / D-70）: タグからの下書き → サイドカーの category（語彙にあるとき）→ Mac の下書き（D-125）→ `pending` で
 /// 保存した下書きがあれば merge → 追記先の album を引き（配置済みの件は引かない）→ TRACKNUMBER の無いトラックを採番。
 /// サイドカーが壊れていれば無いものとして扱い、警告に載せる
 pub fn propose(
@@ -721,6 +721,14 @@ pub fn propose(
         for t in &mut draft.tracks {
             t.picture = Some(picture.to_owned());
         }
+    }
+    // Mac から送った件（D-125）: 提案に Mac の下書きを重ねる。画像（CAA）には触れず、保存した下書きが
+    // あればそちらが勝つ（merge_saved。DB の下書きがあれば実効の下書きはそれ 1 つ）
+    if let Some((entry, mac)) = sidecar
+        .as_ref()
+        .and_then(|s| Some((s.rip.as_ref()?, s.mac.as_ref()?)))
+    {
+        crate::import::macrip::apply_mac_draft(&mut draft, entry, mac, categories, &mut warnings);
     }
     if item.state == ItemState::Pending {
         if let Some(saved) = item

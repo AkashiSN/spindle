@@ -7,8 +7,10 @@
 //!   進める照合係は [`verifier`]
 //! - 照合を通った世代の Inbox への公開は [`publish`]
 //! - 送った盤の状態の問い合わせと却下の記録は [`status`]
+//! - Mac の下書きの提案への重ねと、送った後の更新は [`draft`]
 
 pub mod begin;
+pub mod draft;
 pub mod publish;
 pub mod receipt;
 pub mod receive;
@@ -17,6 +19,7 @@ pub mod verifier;
 pub mod verify;
 
 pub use begin::{decide_begin, validate_manifest, BeginDecision, Placement};
+pub use draft::{apply_mac_draft, update_mac_draft, DraftOutcome};
 pub use publish::{mac_inbox_dir, publish_generation, PublishOutcome, PublishStep, MAX_ATTEMPTS};
 pub use receipt::{
     generation_dir, read_receipt, receipt_dir, with_macrip_lock, with_receipt, with_receipt_forced,

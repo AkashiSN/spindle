@@ -31,17 +31,17 @@ use crate::domain::relpath::{canonical_key, RelPath};
 use crate::fsroot::{FileKind, FsError, RootDir};
 use crate::import::sidecar::{MacEntry, Sidecar};
 
-/// 公開済みの世代を引いた結果
-struct Resolved {
-    placement: Placement,
+/// 公開済みの世代を引いた結果（Mac の下書きの更新 [`super::draft`] も同じ規則で引く）
+pub(super) struct Resolved {
+    pub(super) placement: Placement,
     /// 公開先（Inbox 相対）
-    rel_dir: String,
+    pub(super) rel_dir: String,
     /// 信じてよい公開先の Inbox の行
-    row: Option<Item>,
+    pub(super) row: Option<Item>,
     /// 信じてよい公開先のディレクトリがあるか
-    dir_exists: bool,
+    pub(super) dir_exists: bool,
     /// 公開先のサイドカーの `mac`（自分の rip_id と世代のものだけ）
-    mac: Option<MacEntry>,
+    pub(super) mac: Option<MacEntry>,
 }
 
 fn bad(msg: impl Into<String>) -> MacRipError {
@@ -102,7 +102,7 @@ fn library_has_all(conn: &rusqlite::Connection, g: &Generation) -> Result<bool, 
     Ok(dbinbox::active_md5_count(conn, &md5s)? == g.manifest.files.len())
 }
 
-fn resolve(
+pub(super) fn resolve(
     conn: &rusqlite::Connection,
     inbox: &RootDir,
     g: &Generation,

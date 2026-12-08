@@ -3,13 +3,13 @@
 //! （検証して approved にし、inbox ジョブを投入）、`/reject`、`/reopen`、`/discard`・`/undiscard`
 //! （却下した件の破棄待ちとその取り消し。消すのは GC。D-90）
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::cd::riplog::{is_companion_name, is_rip_text_name};
+use crate::cd::riplog::{is_companion_name, is_rip_text_name, RipOrigin};
 use crate::db::inbox::{self as dbinbox, FileRow, Item, ItemState};
 use crate::db::now_epoch;
 use crate::db::scans;
@@ -58,6 +58,30 @@ pub struct ItemView {
     pub upload: Option<UploadEntry>,
     /// 件のディレクトリ直下の同梱ファイル（ブックレット PDF・画像・吸い出しの記録）。承認でアルバムのフォルダへ一緒に移る
     pub companions: Vec<String>,
+    /// Mac で取り込んで送った件の出どころと下書きの版（計画 5。承認画面の「Mac で取り込み」と承認の版）
+    pub mac_rip: Option<MacRipView>,
+}
+
+/// Mac から送った件（サイドカーの `rip.report.origin` と `mac`）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MacRipView {
+    pub host: String,
+    pub drive: Option<String>,
+    /// 実効の下書きの版（`approve?draft_rev=` に渡す）
+    pub draft_rev: u64,
+}
+
+impl MacRipView {
+    fn of(s: &Sidecar) -> Option<Self> {
+        let mac = s.mac.as_ref()?;
+        match s.rip.as_ref()?.report.origin.as_ref()? {
+            RipOrigin::Mac { host, drive } => Some(Self {
+                host: host.clone(),
+                drive: drive.clone(),
+                draft_rev: mac.draft_rev,
+            }),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -216,10 +240,11 @@ pub async fn list(State(state): State<AppState>) -> Result<Response, ApiError> {
                     None
                 };
                 let rip_files = rip_files(&inbox, &item.rel_dir);
-                let upload = RelPath::parse(&item.rel_dir)
+                let sidecar = RelPath::parse(&item.rel_dir)
                     .ok()
-                    .and_then(|d| Sidecar::read(&inbox, &d).ok().flatten())
-                    .and_then(|s| s.upload);
+                    .and_then(|d| Sidecar::read(&inbox, &d).ok().flatten());
+                let mac_rip = sidecar.as_ref().and_then(MacRipView::of);
+                let upload = sidecar.and_then(|s| s.upload);
                 let companions = companions(&inbox, &item.rel_dir);
                 out.push(ItemView {
                     item,
@@ -232,6 +257,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Response, ApiError> {
                     rip_files,
                     upload,
                     companions,
+                    mac_rip,
                 });
             }
             // 件が参照する購読だけ（購読の表は小さいので 1 回で読んで絞る。件ごとに引かない）
@@ -283,14 +309,44 @@ pub async fn scan(State(state): State<AppState>) -> Result<Response, ApiError> {
     })
 }
 
+/// `POST /api/inbox/{id}/approve?draft_rev=N` の問い合わせ（N は承認画面が下書きを作った時点の Mac の下書きの版）
+#[derive(Debug, Default, Deserialize)]
+pub struct ApproveQuery {
+    #[serde(default)]
+    pub draft_rev: Option<u64>,
+}
+
+/// 承認の 409 `draft_conflict` の文言
+pub const DRAFT_CONFLICT_MESSAGE: &str =
+    "Mac から新しい下書きが届きました。画面を読み込み直してから承認してください";
+
+/// 件のサイドカーの Mac の下書きの版（Mac から送った件でなければ None）。読めないサイドカーは無いものとする
+/// （Mac の更新は tmp + rename で書くので読みかけは無い。読めないのは他の経路の件と同じく承認を止めない）
+fn mac_draft_rev(inbox: &RootDir, rel_dir: &str) -> Option<u64> {
+    let dir = RelPath::parse(rel_dir)
+        .ok()
+        .filter(|_| !rel_dir.is_empty())?;
+    match Sidecar::read(inbox, &dir) {
+        Ok(s) => s.and_then(|s| s.mac).map(|m| m.draft_rev),
+        Err(e) => {
+            tracing::warn!(dir = %rel_dir, error = %e, "承認の版の確認でサイドカーを読めない");
+            None
+        }
+    }
+}
+
 pub async fn approve(
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    Query(q): Query<ApproveQuery>,
     Json(draft): Json<InboxDraft>,
 ) -> Result<Response, ApiError> {
-    if let Some(r) = unavailable(&state) {
-        return Ok(r);
-    }
+    let Some(inbox) = state.inbox.clone() else {
+        return Ok(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inbox_unavailable",
+        ));
+    };
     let value = serde_json::to_value(&draft)
         .map_err(|e| ApiError::Internal(format!("下書きを JSON にできない: {e}")))?;
     let layout = state.config.layout.clone();
@@ -308,6 +364,13 @@ pub async fn approve(
             }
             if !matches!(item.state, ItemState::Pending | ItemState::Failed) {
                 return Ok(Approve::State);
+            }
+            // Mac から送った件は、画面が見ていた版が今の版であること（D-125）。Mac の下書きの更新は
+            // 同じ書き込みのコネクションのトランザクションの中でサイドカーを書くので、この読みとは行き違わない
+            if let Some(rev) = mac_draft_rev(&inbox, &item.rel_dir) {
+                if q.draft_rev != Some(rev) {
+                    return Ok(Approve::DraftConflict);
+                }
             }
             let files = dbinbox::files(c, id)?;
             let names: Vec<String> = files.iter().map(|f| f.rel_path.clone()).collect();
@@ -353,6 +416,13 @@ pub async fn approve(
         Approve::NotFound => return Ok(error_response(StatusCode::NOT_FOUND, "not_found")),
         Approve::State => return Ok(error_response(StatusCode::CONFLICT, "state")),
         Approve::Rejudging => return Ok(rejudging("承認")),
+        Approve::DraftConflict => {
+            return Ok(error_response_with_message(
+                StatusCode::CONFLICT,
+                "draft_conflict",
+                DRAFT_CONFLICT_MESSAGE,
+            ))
+        }
         Approve::Bad(msg) => {
             return Ok(error_response_with_message(
                 StatusCode::BAD_REQUEST,
@@ -418,6 +488,8 @@ enum Approve {
     State,
     /// 件の再判定ジョブが queued / running
     Rejudging,
+    /// Mac の下書きの版が承認画面の版と違う（無い）
+    DraftConflict,
     Bad(String),
     Ok,
 }

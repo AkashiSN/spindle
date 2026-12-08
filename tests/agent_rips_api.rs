@@ -832,3 +832,57 @@ async fn complete_file_is_resubmitted_after_publish_not_complete() {
     app.idle().await;
     assert_eq!(states(), [FileState::Verified, FileState::Verified]);
 }
+
+/// `PUT /api/agent/rips/{rip_id}/draft` の結果の写像（Task 7。規則そのものは tests/macrip_draft.rs）
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_route_maps_outcomes() {
+    require_flac!();
+    let app = App::with_macrip(sha_verify()).await;
+    let token = device(&app, "Mac").await;
+    let put = |id: &str, body: Value| {
+        let (app, token, uri) = (&app, token.clone(), format!("/api/agent/rips/{id}/draft"));
+        async move {
+            app.agent_call(Some(&token), Method::PUT, &uri, Some(body))
+                .await
+        }
+    };
+    let body = |base: u64, d: &DiscMetadata| json!({ "base_rev": base, "draft_sha256": draft_sha256(d), "draft": d });
+    // 受信記録が無い・公開前は not_published
+    let (st, v) = put(RIP, draft_body()).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"], "not_published");
+    app.begin_rip(&token, RIP2, &fake_bytes()).await;
+    let (st, v) = put(RIP2, draft_body()).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"], "not_published");
+
+    app.send_all(&token, RIP).await;
+    let mut d = draft();
+    d.tracks[0].title = "新しい曲名".into();
+    let (st, v) = put(RIP, body(1, &d)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({ "rev": 2 }));
+    // 同じ内容の再送も 200
+    let (st, v) = put(RIP, body(1, &d)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({ "rev": 2 }));
+    // 古い版からの別の内容は 409 draft_conflict（今の版を本文に）
+    let mut stale = d.clone();
+    stale.album = "古い版から".into();
+    let (st, v) = put(RIP, body(1, &stale)).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"], "draft_conflict");
+    assert_eq!(v["rev"], 2);
+    assert!(v["message"].is_string());
+    // 検証が通らない下書きは 400
+    let mut bad = d.clone();
+    bad.tracks.pop();
+    let (st, v) = put(RIP, body(2, &bad)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"], "bad_request");
+    let (st, v) = app.status(&token, RIP).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["draft"]["rev"], 2, "{v}");
+    assert_eq!(v["draft"]["sha256"], draft_sha256(&d));
+    assert_eq!(v["draft"]["server_edited"], false);
+}

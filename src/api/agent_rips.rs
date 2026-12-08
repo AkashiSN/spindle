@@ -23,7 +23,8 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use spindle_cd::sendproto::{
-    BeginRequest, DraftUpdate, PublishRequest, RipStatus, StatusBatchRequest, StatusBatchResponse,
+    BeginRequest, DraftUpdate, DraftUpdated, PublishRequest, RipStatus, StatusBatchRequest,
+    StatusBatchResponse,
 };
 
 use super::agent::AgentDevice;
@@ -34,8 +35,8 @@ use crate::db::now_epoch;
 use crate::fsroot::RootDir;
 use crate::import::macrip::{
     begin as begin_rip, publish_generation, published_state, receive_chunk, repair_files,
-    rip_status, status_with_backfill, with_receipt_guard, with_rejection_lock, MacRipError,
-    Receipt, VerifyTicket,
+    rip_status, status_with_backfill, update_mac_draft, with_receipt_guard, with_rejection_lock,
+    DraftOutcome, MacRipError, Receipt, VerifyTicket,
 };
 use crate::jobs::handlers::inbox::new_inbox_job;
 
@@ -411,9 +412,18 @@ pub async fn status_batch(
     Ok(Json(StatusBatchResponse { rips }).into_response())
 }
 
-/// `PUT /api/agent/rips/{rip_id}/draft`: 送った後の Mac の下書きの更新。
-/// 端末の確かめ（403 `rip_owner`。何も書かない）と公開前の 409 `not_published` までをここで行い、
-/// 下書きの反映（版・サーバでの編集との行き違い）は Task 7 が入れる。それまでは 501 `not_implemented`
+#[derive(Serialize)]
+struct ConflictBody {
+    error: &'static str,
+    message: &'static str,
+    rev: u64,
+}
+
+/// `PUT /api/agent/rips/{rip_id}/draft`: 送った後の Mac の下書きの更新（D-125）。rip_id の鍵の中で受信記録を読み、
+/// 端末を確かめ（403 `rip_owner`。何も書かない）、鍵を持ったまま `db.transaction` の中で
+/// [`update_mac_draft`]（承認と同じ直列化）。Updated / Same → 200 `{ rev }`、Conflict → 409 `draft_conflict`
+/// （本文に今の `rev`）、ServerEdited → 409 `server_edited`、NotPending → 409 `not_pending`、
+/// 受信記録が無い・公開前 → 409 `not_published`
 pub async fn draft(
     State(state): State<AppState>,
     Extension(dev): Extension<AgentDevice>,
@@ -422,21 +432,45 @@ pub async fn draft(
 ) -> Result<Response, Fail> {
     let cx = ctx(&state)?;
     let rip_id = path_of(rip_id)?;
-    let _upd = json_body(upd)?;
-    let c = cx.clone();
-    blocking(move |_| {
+    let upd = json_body(upd)?;
+    let (st, c) = (state.clone(), cx.clone());
+    let outcome = blocking(move |h| {
         with_receipt_guard(&c.mr.locks, &rip_id, |guard| {
             let r = guard.read(&c.inbox)?;
             check_owner(r.as_ref(), &dev.uuid)?;
-            match r.as_ref().and_then(Receipt::latest) {
-                Some(g) if g.published.is_some() => Ok(()),
-                _ => Err(MacRipError::NotPublished),
-            }
+            let Some(r) = r else {
+                return Ok(DraftOutcome::NotPublished);
+            };
+            let (db, inbox) = (Arc::clone(&st.db), Arc::clone(&c.inbox));
+            h.block_on(
+                db.transaction(move |conn| Ok(update_mac_draft(conn, &inbox, &dev.uuid, &r, &upd))),
+            )?
         })
     })
     .await?;
-    Ok(error_response(
-        StatusCode::NOT_IMPLEMENTED,
-        "not_implemented",
-    ))
+    Ok(match outcome {
+        DraftOutcome::Updated { rev } | DraftOutcome::Same { rev } => {
+            Json(DraftUpdated { rev }).into_response()
+        }
+        DraftOutcome::Conflict { rev } => (
+            StatusCode::CONFLICT,
+            Json(ConflictBody {
+                error: "draft_conflict",
+                message: "サーバの下書きが Mac の知っている版より新しい",
+                rev,
+            }),
+        )
+            .into_response(),
+        DraftOutcome::ServerEdited => {
+            error_response_with_message(StatusCode::CONFLICT, "server_edited", "サーバで編集済み")
+        }
+        DraftOutcome::NotPending => error_response_with_message(
+            StatusCode::CONFLICT,
+            "not_pending",
+            "サーバの件が承認待ちでないので下書きを変えられない",
+        ),
+        DraftOutcome::NotPublished => {
+            error_response_with_message(StatusCode::CONFLICT, "not_published", "まだ公開していない")
+        }
+    })
 }
