@@ -419,3 +419,84 @@ async fn encode_failure_marks_failed_and_sets_aside_uncommitted_generation() {
     // 下書きは残る
     s.env.store.load_draft(&s.id).unwrap();
 }
+
+/// 読み取りの進捗をセクタごとに（間を空けずに）大量に呼ぶ読み手
+struct ChattyReader {
+    inner: Arc<FakeReader>,
+}
+
+impl DiscReader for ChattyReader {
+    fn read<'a>(
+        &'a self,
+        toc: &'a Toc,
+        out: &'a Path,
+        progress: &'a (dyn Fn(u64, u64) + Send + Sync),
+        token: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<TrackRead>, RipError>> {
+        Box::pin(async move {
+            let total = toc.track_layout()?.total_samples() / fake::SECTOR;
+            for done in 1..total {
+                progress(done, total);
+            }
+            // 内側の FakeReader が total/2 と total を足す（最後の報告は done == total）
+            self.inner.read(toc, out, progress, token).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn read_progress_is_throttled_but_keeps_first_and_last() {
+    let inner = Arc::new(FakeReader::new(vec![fake::bytes(&truth())]));
+    let reader = Arc::new(ChattyReader {
+        inner: inner.clone(),
+    });
+    let s = setup_with(
+        FakeLookup::failing(),
+        RipSettings::default(),
+        reader,
+        inner,
+        fake::toc().unwrap(),
+    );
+    let total = fake::toc().unwrap().track_layout().unwrap().total_samples() / fake::SECTOR;
+    assert!(total > 256 * 2, "読み取りの呼び出しが容量より多いこと");
+    let mut rx = s.env.events.subscribe();
+    // flac の有無に依らず読み取りの進捗は流れ終わっている
+    let _ = rip_disc(&s.env, &s.core, &s.id, CancellationToken::new()).await;
+    let mut reads = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(LocalEvent::Progress { progress, .. }) if progress.phase == RipPhase::Read => {
+                reads.push(progress.done)
+            }
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+            Err(e) => panic!("受け手が遅れて取りこぼした: {e:?}"),
+        }
+    }
+    assert!(reads.len() <= 10, "間引かれていない: {} 件", reads.len());
+    assert_eq!(reads.first(), Some(&1), "最初の報告は流す");
+    assert_eq!(reads.last(), Some(&total), "終わり（done >= total）は流す");
+}
+
+#[tokio::test]
+async fn rip_disc_refuses_already_ripped_disc() {
+    let s = setup(FakeLookup::verifying(&truth()).unwrap());
+    s.env
+        .store
+        .update(&s.id, |r| {
+            r.state = RipState::Done;
+            Ok(())
+        })
+        .unwrap();
+    let before = s.env.store.load(&s.id).unwrap();
+    let err = rip_disc(&s.env, &s.core, &s.id, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PipelineError::AlreadyRipped), "{err:?}");
+    assert_eq!(
+        s.env.store.load(&s.id).unwrap(),
+        before,
+        "取り込み済みの盤に触れない"
+    );
+    assert_eq!(s.reader.calls.load(Ordering::SeqCst), 0);
+}

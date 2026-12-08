@@ -15,7 +15,8 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use agent_proto::RipSettings;
 use spindle_cd::device::Drive;
@@ -58,6 +59,9 @@ pub enum PipelineError {
     NotDone,
     #[error("取り込みを取り消しました")]
     Cancelled,
+    /// 取り込み済み（`Done` か成果物がある）の盤を吸い直そうとした。取り込み直しはいつも新しい盤として作る
+    #[error("この盤は取り込み済みです。取り込み直すときは新しい盤として作ってください")]
+    AlreadyRipped,
 }
 
 fn core_message(e: &RipCoreError) -> String {
@@ -153,6 +157,32 @@ impl PipelineEnv {
             tmp_dir: self.store.tmp_dir(id),
             encoder_label: format!("flac -{} --verify", self.settings.flac_compression.min(8)),
         }
+    }
+}
+
+/// 同じ相の中で進捗を流す最短の間隔（サーバの `jobs::handlers::rip` と同じ。読み取りはセクタごとに来る）
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+/// 進捗の間引き（サーバと同じ規則）: 相か回が替わったとき・間隔が空いたとき・終わり（done >= total）は流す
+#[derive(Default)]
+struct ProgressThrottle {
+    last: Mutex<Option<(RipPhase, u32, Instant)>>,
+}
+
+impl ProgressThrottle {
+    fn due(&self, p: &RipProgress) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let finished = p.total > 0 && p.done >= p.total;
+        let due = match &*last {
+            Some((phase, attempt, at)) => {
+                *phase != p.phase || *attempt != p.attempt || at.elapsed() >= PROGRESS_INTERVAL
+            }
+            None => true,
+        };
+        if due || finished {
+            *last = Some((p.phase, p.attempt, Instant::now()));
+        }
+        due || finished
     }
 }
 
@@ -332,8 +362,10 @@ pub async fn rip_disc(
     token: CancellationToken,
 ) -> std::result::Result<DiscRecord, PipelineError> {
     let res = run(env, core, id, &token).await;
-    if let Err(e) = &res {
-        fail(env, id, e).await;
+    match &res {
+        // 取り込み済みの盤には触れない（Failed にすると前の取り込みの状態を消してしまう）
+        Err(PipelineError::AlreadyRipped) | Ok(_) => {}
+        Err(e) => fail(env, id, e).await,
     }
     res
 }
@@ -344,21 +376,38 @@ async fn run(
     id: &DiscId,
     token: &CancellationToken,
 ) -> std::result::Result<DiscRecord, PipelineError> {
-    let record = env.store.update(id, |r| {
-        r.state = RipState::Reading;
-        r.error = None;
-        r.updated_at = now_epoch();
-        Ok(())
-    })?;
+    let mut refused = false;
+    let record = env
+        .store
+        .update(id, |r| {
+            if r.state == RipState::Done || r.artifacts != 0 {
+                refused = true;
+                return Err(Error::State(format!("盤 {id} は取り込み済みです")));
+            }
+            r.state = RipState::Reading;
+            r.error = None;
+            r.updated_at = now_epoch();
+            Ok(())
+        })
+        .map_err(|e| {
+            if refused {
+                PipelineError::AlreadyRipped
+            } else {
+                e.into()
+            }
+        })?;
     let toc = Toc::parse(&record.toc)
         .map_err(|e| Error::State(format!("盤 {id} の TOC を読めません: {e}")))?;
     let disc_no = env.store.load_draft(id)?.metadata.disc_no;
     let (events, disc) = (env.events.clone(), id.clone());
+    let throttle = ProgressThrottle::default();
     let progress: ProgressFn = Arc::new(move |p: RipProgress| {
-        events.send(LocalEvent::Progress {
-            disc: disc.clone(),
-            progress: p,
-        })
+        if throttle.due(&p) {
+            events.send(LocalEvent::Progress {
+                disc: disc.clone(),
+                progress: p,
+            })
+        }
     });
     let RipOutcome { pcm, mut report } =
         rip_core(core, &toc, disc_no, progress, token.clone()).await?;
@@ -378,6 +427,13 @@ async fn run(
     };
     // 吸い出しの間に直した下書きで同梱ファイルを描く
     let draft = env.store.load_draft(id)?;
+    // 下書きの保存の API（Task 9）は TOC と合わない下書きを拒むので、ここで合わないのは壊れた
+    // draft.json だけ。読み終えた盤を捨てるほうが損が大きいので、警告を出して続ける
+    if let Err(e) = draft.metadata.validate(&toc) {
+        eprintln!(
+            "警告: 盤 {id} の下書きが TOC と合いません（{e}）。そのまま同梱ファイルを描きます"
+        );
+    }
     let tracks = assemble_generation(env, id, g, pcm.path(), &toc, &report, &draft, token).await?;
     drop(pcm);
     if token.is_cancelled() {
@@ -391,6 +447,8 @@ async fn run(
     done.error = None;
     done.updated_at = now_epoch();
     let store = Arc::clone(&env.store);
+    // 唯一の確定点。まれに disc.json を durable に書いた後で誤りが返ることがある（ディレクトリの
+    // fsync 等）。その場合も何も消さない: 失敗の後始末は state を書き換えるだけで、確定済みの世代は外さない
     let (done, store) = blocking(move || {
         store.commit_generation(&mut done, g, &|_| false)?;
         Ok((done, store))
