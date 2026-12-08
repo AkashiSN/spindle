@@ -316,6 +316,9 @@ async fn draft_put_bumps_rev_and_keeps_disc_json() {
     let v = json(res).await;
     assert_eq!(v["summary"]["album"], "アルバム");
     assert_eq!(v["tracks"].as_array().unwrap().len(), 3);
+    // 画面が照会に渡す TOC（そのまま読み直せる形）
+    let toc_text = v["toc"].as_str().expect("toc は文字列");
+    assert_eq!(Toc::parse(toc_text).unwrap().audio_tracks().count(), 3);
     assert_eq!(v["draft"]["rev"], rev0 + 2);
     assert!(v["report"].is_null(), "{v}");
     assert!(v["progress"].is_null(), "{v}");

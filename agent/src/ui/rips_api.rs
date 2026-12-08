@@ -159,6 +159,8 @@ impl From<RipReport> for ReportView {
 #[derive(Serialize)]
 struct DiscDetail {
     summary: DiscSummary,
+    /// 盤の TOC（CTDB 形式）。画面が `POST /api/local/cd/lookup` にそのまま渡す
+    toc: String,
     tracks: Vec<TocTrackInfo>,
     ids: DiscIds,
     draft: DraftFile,
@@ -208,6 +210,7 @@ pub async fn disc(State(s): State<Arc<UiState>>, Path(raw): Path<String>) -> Res
             .flatten();
         Json(DiscDetail {
             summary: summary_of(&record, &draft),
+            toc: record.toc.clone(),
             tracks,
             ids: record.ids.clone(),
             report: read_report(&s, &record),
