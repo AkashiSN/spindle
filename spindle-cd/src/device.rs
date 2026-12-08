@@ -11,6 +11,7 @@
 //! ioctl の呼び出しだけが unsafe で、[`LinuxDrive`] に閉じ込める。ポーラの遷移
 //! （[`DriveMonitor::poll`]）はドライブを [`Drive`] トレイトで受けるので、フェイクで検証できる
 
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -19,26 +20,39 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use super::toc::{Toc, TocError, TocTrack};
+use crate::toc::{Toc, TocError, TocTrack};
 
 /// `CDROM_DRIVE_STATUS` の応答（linux/cdrom.h の `CDS_*`）
+#[cfg(target_os = "linux")]
 const CDS_NO_INFO: i32 = 0;
+#[cfg(target_os = "linux")]
 const CDS_NO_DISC: i32 = 1;
+#[cfg(target_os = "linux")]
 const CDS_TRAY_OPEN: i32 = 2;
+#[cfg(target_os = "linux")]
 const CDS_DRIVE_NOT_READY: i32 = 3;
+#[cfg(target_os = "linux")]
 const CDS_DISC_OK: i32 = 4;
 
 /// ioctl 番号（linux/cdrom.h）
+#[cfg(target_os = "linux")]
 const CDROMREADTOCHDR: libc::c_ulong = 0x5305;
+#[cfg(target_os = "linux")]
 const CDROMREADTOCENTRY: libc::c_ulong = 0x5306;
+#[cfg(target_os = "linux")]
 const CDROMEJECT: libc::c_ulong = 0x5309;
+#[cfg(target_os = "linux")]
 const CDROM_DRIVE_STATUS: libc::c_ulong = 0x5326;
+#[cfg(target_os = "linux")]
 const CDROM_LOCKDOOR: libc::c_ulong = 0x5329;
 /// `CDROM_DRIVE_STATUS` の引数。チェンジャでない普通のドライブは「現在のスロット」
+#[cfg(target_os = "linux")]
 const CDSL_CURRENT: libc::c_int = libc::c_int::MAX;
 /// `cdte_format` = LBA
+#[cfg(target_os = "linux")]
 const CDROM_LBA: u8 = 0x01;
 /// リードアウトのトラック番号
+#[cfg(target_os = "linux")]
 const CDROM_LEADOUT: u8 = 0xAA;
 /// `cdte_ctrl` のデータトラックのビット（Q サブチャネルの control フィールド、bit 2）
 pub const CONTROL_DATA: u8 = 0x04;
@@ -46,24 +60,33 @@ pub const CONTROL_DATA: u8 = 0x04;
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// SG_IO（scsi/sg.h）
+#[cfg(target_os = "linux")]
 const SG_IO: libc::c_ulong = 0x2285;
+#[cfg(target_os = "linux")]
 const SG_INTERFACE_ID_ORIG: libc::c_int = b'S' as libc::c_int;
+#[cfg(target_os = "linux")]
 const SG_DXFER_FROM_DEV: libc::c_int = -3;
 /// READ SUB-CHANNEL（MMC）: opcode と `Sub Q` ビット、format の MCN / ISRC
+#[cfg(target_os = "linux")]
 const READ_SUBCHANNEL: u8 = 0x42;
+#[cfg(target_os = "linux")]
 const SUBQ: u8 = 0x40;
 const SUBCHANNEL_MCN: u8 = 0x02;
 const SUBCHANNEL_ISRC: u8 = 0x03;
 /// READ SUB-CHANNEL の応答の長さ（ヘッダ 4 + データ 20）
 const SUBCHANNEL_LEN: usize = 24;
 /// INQUIRY（SPC）: 標準応答の必須部分は 36 バイト（vendor 8..16、product 16..32、revision 32..36）
+#[cfg(target_os = "linux")]
 const INQUIRY: u8 = 0x12;
+#[cfg(target_os = "linux")]
 const INQUIRY_LEN: usize = 96;
 const INQUIRY_MIN_LEN: usize = 36;
 /// SG_IO のタイムアウト（ms）。サブチャネルの読みは一瞬で、これは万一の保険
+#[cfg(target_os = "linux")]
 const SG_TIMEOUT_MS: u32 = 10_000;
 
 /// `struct sg_io_hdr`（scsi/sg.h、64 bit）。ポインタは 8 バイト境界に置かれ、全体で 88 バイト
+#[cfg(target_os = "linux")]
 #[repr(C)]
 struct SgIoHdr {
     interface_id: libc::c_int,
@@ -91,6 +114,7 @@ struct SgIoHdr {
 }
 
 /// `struct cdrom_tochdr`
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Default)]
 struct CdromTocHdr {
@@ -101,6 +125,7 @@ struct CdromTocHdr {
 /// `struct cdrom_tocentry`。`cdte_adr:4` と `cdte_ctrl:4` のビットフィールドは 1 バイトに詰まり、
 /// GCC（little endian）では adr が下位 4 bit、ctrl が上位 4 bit。`cdte_addr` は union で、
 /// LBA 形式なら `int lba`。末尾の `cdte_datamode` の後は詰め物
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Default)]
 struct CdromTocEntry {
@@ -236,10 +261,12 @@ pub fn parse_subchannel_mcn(resp: &[u8; SUBCHANNEL_LEN]) -> Option<String> {
 
 /// `/dev/sr0` などを ioctl で扱う。開くのは操作のたび（ディスクの出し入れで FD の状態が
 /// 古くならないように）。`O_NONBLOCK` を付けないとディスク無しで open が待つ
+#[cfg(target_os = "linux")]
 pub struct LinuxDrive {
     path: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 impl LinuxDrive {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
@@ -377,6 +404,7 @@ impl LinuxDrive {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drive for LinuxDrive {
     fn status(&self) -> Result<DriveState, DriveError> {
         let file = self.open()?;
@@ -466,8 +494,57 @@ impl Drive for LinuxDrive {
 }
 
 /// kernel の LBA（MSF − 150。先頭トラックが 0）。負なら壊れた応答
+#[cfg(target_os = "linux")]
 fn lba_from_kernel(v: i32) -> Result<u32, DriveError> {
     u32::try_from(v).map_err(|_| DriveError::Toc(TocError::Unparsable(format!("LBA が負: {v}"))))
+}
+
+/// Linux 以外では ioctl が使えない。サーバは Linux でしか動かないが、macOS でもワークスペースが
+/// ビルドできるように、全操作が open の失敗（未対応）になる同名の型を置く（`fsroot` の stub と同じ考え方）
+#[cfg(not(target_os = "linux"))]
+pub struct LinuxDrive {
+    path: PathBuf,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl LinuxDrive {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unsupported() -> DriveError {
+    DriveError::Io {
+        what: "open",
+        source: std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "CD ドライブの操作は Linux だけ",
+        ),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drive for LinuxDrive {
+    fn status(&self) -> Result<DriveState, DriveError> {
+        Err(unsupported())
+    }
+
+    fn read_toc(&self) -> Result<Toc, DriveError> {
+        Err(unsupported())
+    }
+
+    fn read_ids(&self, _toc: &Toc) -> Result<DiscIds, DriveError> {
+        Err(unsupported())
+    }
+
+    fn eject(&self) -> Result<(), DriveError> {
+        Err(unsupported())
+    }
 }
 
 /// ドライブの状態のスナップショット（`GET /api/cd/status` が返す）
@@ -611,7 +688,7 @@ pub fn spawn_poller(
         loop {
             let d = Arc::clone(&drive);
             let m = Arc::clone(&monitor);
-            let now = crate::db::now_epoch();
+            let now = crate::time::now_epoch();
             if let Err(e) = tokio::task::spawn_blocking(move || m.poll(d.as_ref(), now)).await {
                 tracing::warn!(error = %e, "CD ドライブの監視タスクが異常終了");
             }
