@@ -672,3 +672,163 @@ fn artwork_streams_body_and_maps_404() {
         reqs[0]
     );
 }
+
+// ---- Mac の取り込みの送信（rip_*） ----
+
+fn status_json(rip_id: &str) -> String {
+    format!(
+        r#"{{"rip_id":"{rip_id}","state":"receiving","generation":3,"files":[],"inbox":null,"draft":null,"can_resend":false,"seq":7}}"#
+    )
+}
+
+fn body_of(req: &str) -> &str {
+    req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("")
+}
+
+#[test]
+fn rip_chunk_sends_offset_and_long_timeout() {
+    use support::send::RIP;
+    let (url, h) = mock_once(
+        "200 OK",
+        r#"{"received":9,"complete":false,"verify":"pending"}"#,
+    );
+    let s = HttpServer::new(&url, true, Some("tok".into())).unwrap();
+    let r = s.rip_chunk(RIP, 3, "01.flac", 5, b"abcd").unwrap();
+    assert_eq!(r.received, 9);
+    let req = h.join().unwrap();
+    assert!(
+        req.starts_with(&format!(
+            "PUT /api/agent/rips/{RIP}/g/3/files/01.flac?offset=5 HTTP/1.1"
+        )),
+        "{req}"
+    );
+    assert!(has(&req, "content-length: 4"), "{req}");
+    assert!(has(&req, "authorization: Bearer tok"), "{req}");
+    assert_eq!(body_of(&req), "abcd");
+    // 1 チャンクの要求だけ長い上限（既定の 60 秒より長い）
+    assert_eq!(
+        spindle_agent::server::CHUNK_TIMEOUT,
+        std::time::Duration::from_secs(600)
+    );
+}
+
+#[test]
+fn offset_conflict_maps_to_rip_error_with_received() {
+    let (url, _h) = mock_once(
+        "409 Conflict",
+        r#"{"error":"offset","message":"位置が違う","received":42}"#,
+    );
+    let s = HttpServer::new(&url, true, Some("tok".into())).unwrap();
+    match s.rip_chunk(support::send::RIP, 1, "01.flac", 50, b"x") {
+        Err(Error::Rip {
+            status,
+            code,
+            message,
+            received,
+            rev,
+        }) => {
+            assert_eq!(status, 409);
+            assert_eq!(code, "offset");
+            assert_eq!(message.as_deref(), Some("位置が違う"));
+            assert_eq!(received, Some(42));
+            assert_eq!(rev, None);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn error_without_error_field_is_server_error() {
+    let (url, _h) = mock_once("502 Bad Gateway", "<html>bad gateway</html>");
+    let s = HttpServer::new(&url, true, Some("tok".into())).unwrap();
+    assert!(matches!(
+        s.rip_begin(&support::send::begin(&support::send::bodies(), false)),
+        Err(Error::Server(_))
+    ));
+}
+
+#[test]
+fn connect_failure_is_network_error() {
+    // 閉じたポート
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    drop(l);
+    let s = HttpServer::new(&url, true, Some("tok".into())).unwrap();
+    match s.rip_begin(&support::send::begin(&support::send::bodies(), false)) {
+        Err(e @ Error::Network(_)) => {
+            assert!(e.to_string().starts_with("spindle との通信に失敗"), "{e}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn draft_conflict_carries_rev() {
+    let (url, h) = mock_once(
+        "409 Conflict",
+        r#"{"error":"draft_conflict","message":"x","rev":5}"#,
+    );
+    let s = HttpServer::new(&url, true, Some("tok".into())).unwrap();
+    let u = support::send::draft_update(2, support::send::edited("新"));
+    match s.rip_draft(support::send::RIP, &u) {
+        Err(Error::Rip {
+            status, code, rev, ..
+        }) => {
+            assert_eq!(
+                (status, code.as_str(), rev),
+                (409, "draft_conflict", Some(5))
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let req = h.join().unwrap();
+    assert!(
+        req.starts_with(&format!(
+            "PUT /api/agent/rips/{}/draft HTTP/1.1",
+            support::send::RIP
+        )),
+        "{req}"
+    );
+}
+
+#[test]
+fn access_challenge_on_chunk_is_access_login() {
+    let (url, h) = mock_seq(vec![access_302()]);
+    let (s, _) = with_fake(&url, Some("tok"), None);
+    match s.rip_chunk(support::send::RIP, 1, "01.flac", 0, b"abc") {
+        Err(Error::AccessLogin { app }) => assert_eq!(app, url),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(h.join().unwrap().len(), 1);
+}
+
+#[test]
+fn rip_status_splits_batches_of_200() {
+    let ids: Vec<String> = (0..450).map(|i| format!("{i:032x}")).collect();
+    let bodies: Vec<&'static str> = ids
+        .chunks(200)
+        .map(|c| {
+            let rips: Vec<String> = c.iter().map(|i| status_json(i)).collect();
+            &*Box::leak(format!(r#"{{"rips":[{}]}}"#, rips.join(",")).into_boxed_str())
+        })
+        .collect();
+    let (url, h) = mock_seq(bodies.into_iter().map(|b| ("200 OK", vec![], b)).collect());
+    let s = HttpServer::new(&url, true, Some("tok".into())).unwrap();
+    let out = s.rip_status(&ids).unwrap();
+    assert_eq!(
+        out.iter().map(|r| r.rip_id.clone()).collect::<Vec<_>>(),
+        ids
+    );
+    let reqs = h.join().unwrap();
+    let counts: Vec<usize> = reqs
+        .iter()
+        .map(|r| {
+            assert!(r.starts_with("POST /api/agent/rips/status HTTP/1.1"), "{r}");
+            let v: serde_json::Value = serde_json::from_str(body_of(r)).unwrap();
+            v["rip_ids"].as_array().unwrap().len()
+        })
+        .collect();
+    assert_eq!(counts, vec![200, 200, 50]);
+    // 空なら要求しない
+    assert!(s.rip_status(&[]).unwrap().is_empty());
+}

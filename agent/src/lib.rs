@@ -37,6 +37,19 @@ pub enum Error {
     Music(String),
     #[error("spindle との通信に失敗: {0}")]
     Server(String),
+    /// 回線の失敗（接続できない・途中で切れた・時間切れ）。送信の待ち行列はこれだけを自動でやり直す
+    #[error("spindle との通信に失敗: {0}")]
+    Network(String),
+    /// spindle が `{ "error": … }` つきの 4xx / 5xx で断った（Mac の取り込みの受け口）。
+    /// `received` は `offset` の受け取り済みの位置、`rev` は `draft_conflict` のサーバの版
+    #[error("spindle が受け付けませんでした（{status} {code}）{}", .message.as_deref().map(|m| format!(": {m}")).unwrap_or_default())]
+    Rip {
+        status: u16,
+        code: String,
+        message: Option<String>,
+        received: Option<u64>,
+        rev: Option<u64>,
+    },
     #[error("ファイル操作に失敗: {0}")]
     Io(#[from] std::io::Error),
     #[error("state.json を扱えない: {0}")]

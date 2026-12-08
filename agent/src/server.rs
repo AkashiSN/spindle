@@ -10,8 +10,14 @@ use agent_proto::{
     ManifestResponse, PairRequest, PairResponse, Plan, ProgressRequest, ReportRequest, RipSettings,
 };
 use reqwest::blocking::{Client, RequestBuilder, Response};
-use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
+use reqwest::header::{
+    AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE,
+};
 use reqwest::StatusCode;
+use spindle_cd::sendproto::{
+    BeginRequest, ChunkResponse, DraftUpdate, DraftUpdated, PublishRequest, RipStatus,
+    StatusBatchRequest, StatusBatchResponse,
+};
 
 use crate::access::{
     app_origin, is_access_challenge, login_stop, may_send_access_token, AccessTokens, Cloudflared,
@@ -25,6 +31,10 @@ pub mod fake;
 
 /// 曲 1 本の取得の上限（止まった接続がいつまでも残らないように）
 const FETCH_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+/// チャンク 1 要求の上限（弱い回線で 8 MiB を送る時間を見込む）
+pub const CHUNK_TIMEOUT: Duration = Duration::from_secs(600);
+/// 状態の一括の問い合わせの 1 要求あたりの件数（サーバの上限）
+pub const STATUS_BATCH: usize = 200;
 /// 進捗の送信の上限（遅いときは捨てて次の機会に送る）
 const PROGRESS_TIMEOUT: Duration = Duration::from_secs(5);
 /// サムネイル 1 枚の取得の上限
@@ -102,6 +112,23 @@ pub trait Server {
     fn artwork(&self, hash: &str, out: &mut dyn Write) -> Result<bool>;
     /// 吸い出しの設定（`GET /api/agent/rip-settings`）。404（この API を持たない古いサーバ）は `None`
     fn rip_settings(&self) -> Result<Option<RipSettings>>;
+
+    /// Mac の取り込みの送信を始める・続ける（`POST /api/agent/rips`）
+    fn rip_begin(&self, r: &BeginRequest) -> Result<RipStatus>;
+    /// 1 チャンクを送る（`PUT /api/agent/rips/{id}/g/{generation}/files/{name}?offset=N`）。
+    /// 空の本文を `offset == 0` で送ってはならない（サーバの `.part` を空にする）
+    fn rip_chunk(
+        &self,
+        rip_id: &str,
+        generation: u32,
+        name: &str,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<ChunkResponse>;
+    fn rip_publish(&self, rip_id: &str, r: &PublishRequest) -> Result<RipStatus>;
+    /// 200 件ずつに分けて問い合わせ、入力の順に返す
+    fn rip_status(&self, rip_ids: &[String]) -> Result<Vec<RipStatus>>;
+    fn rip_draft(&self, rip_id: &str, u: &DraftUpdate) -> Result<DraftUpdated>;
 }
 
 /// `Content-Range: bytes <start>-<end>/<total>` の開始が `offset` なら総サイズを返す
@@ -199,6 +226,16 @@ impl HttpServer {
             .map_err(|e| Error::Server(format!("URL を組み立てられない: {e}")))
     }
 
+    /// `api/agent/rips/{rip_id}/<rest…>`（rip_id は 1 区間として符号化する）
+    fn rip_url(&self, rip_id: &str, rest: &[&str]) -> Result<reqwest::Url> {
+        let mut url = self.url("api/agent/rips")?;
+        url.path_segments_mut()
+            .map_err(|()| Error::Server("URL を組み立てられない".to_owned()))?
+            .push(rip_id)
+            .extend(rest);
+        Ok(url)
+    }
+
     fn auth(
         &self,
         b: reqwest::blocking::RequestBuilder,
@@ -239,7 +276,7 @@ impl HttpServer {
         }
         let res = b
             .send()
-            .map_err(|e| Error::Server(e.without_url().to_string()))?;
+            .map_err(|e| Error::Network(e.without_url().to_string()))?;
         if !is_access_challenge(res.status(), res.headers()) {
             return Ok(res);
         }
@@ -271,7 +308,7 @@ impl HttpServer {
         let res = retry
             .header(ACCESS_TOKEN_HEADER, t)
             .send()
-            .map_err(|e| Error::Server(e.without_url().to_string()))?;
+            .map_err(|e| Error::Network(e.without_url().to_string()))?;
         if is_access_challenge(res.status(), res.headers()) {
             return Err(login_stop(&app));
         }
@@ -306,6 +343,27 @@ fn unexpected(res: Response) -> Error {
         b.error,
         b.message.map(|m| format!("（{m}）")).unwrap_or_default()
     ))
+}
+
+/// Mac の取り込みの受け口の応答。200 は本文を読み、それ以外で本文に `error` があれば `Error::Rip`
+/// （`offset` の `received`・`draft_conflict` の `rev` つき）。無ければ他の経路と同じ `Error::Server`
+fn rip_json<T: serde::de::DeserializeOwned>(res: Response) -> Result<T> {
+    if res.status() == StatusCode::OK {
+        return json(res);
+    }
+    let status = res.status();
+    let text = res.text().unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let Some(code) = v.get("error").and_then(|e| e.as_str()) else {
+        return Err(Error::Server(format!("{status}")));
+    };
+    Err(Error::Rip {
+        status: status.as_u16(),
+        code: code.to_owned(),
+        message: v.get("message").and_then(|m| m.as_str()).map(str::to_owned),
+        received: v.get("received").and_then(serde_json::Value::as_u64),
+        rev: v.get("rev").and_then(serde_json::Value::as_u64),
+    })
 }
 
 fn json<T: serde::de::DeserializeOwned>(res: Response) -> Result<T> {
@@ -532,6 +590,72 @@ impl Server for HttpServer {
             StatusCode::NOT_FOUND => Ok(None),
             _ => Err(unexpected(res)),
         }
+    }
+
+    fn rip_begin(&self, r: &BeginRequest) -> Result<RipStatus> {
+        let res = self.send(
+            self.auth(self.client.post(self.url("api/agent/rips")?))?
+                .json(r),
+        )?;
+        rip_json(res)
+    }
+
+    fn rip_chunk(
+        &self,
+        rip_id: &str,
+        generation: u32,
+        name: &str,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<ChunkResponse> {
+        let mut url = self.url("api/agent/rips")?;
+        url.path_segments_mut()
+            .map_err(|()| Error::Server("URL を組み立てられない".to_owned()))?
+            .push(rip_id)
+            .push("g")
+            .push(&generation.to_string())
+            .push("files")
+            .push(name);
+        url.query_pairs_mut()
+            .append_pair("offset", &offset.to_string());
+        let res = self.send(
+            self.auth(self.client.put(url))?
+                .timeout(CHUNK_TIMEOUT)
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .body(bytes.to_vec()),
+        )?;
+        rip_json(res)
+    }
+
+    fn rip_publish(&self, rip_id: &str, r: &PublishRequest) -> Result<RipStatus> {
+        let res = self.send(
+            self.auth(self.client.post(self.rip_url(rip_id, &["publish"])?))?
+                .json(r),
+        )?;
+        rip_json(res)
+    }
+
+    fn rip_status(&self, rip_ids: &[String]) -> Result<Vec<RipStatus>> {
+        let mut out = Vec::with_capacity(rip_ids.len());
+        for ids in rip_ids.chunks(STATUS_BATCH) {
+            let res = self.send(
+                self.auth(self.client.post(self.url("api/agent/rips/status")?))?
+                    .json(&StatusBatchRequest {
+                        rip_ids: ids.to_vec(),
+                    }),
+            )?;
+            let b: StatusBatchResponse = rip_json(res)?;
+            out.extend(b.rips);
+        }
+        Ok(out)
+    }
+
+    fn rip_draft(&self, rip_id: &str, u: &DraftUpdate) -> Result<DraftUpdated> {
+        let res = self.send(
+            self.auth(self.client.put(self.rip_url(rip_id, &["draft"])?))?
+                .json(u),
+        )?;
+        rip_json(res)
     }
 
     fn artwork(&self, hash: &str, out: &mut dyn Write) -> Result<bool> {

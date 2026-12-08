@@ -289,7 +289,7 @@ fn download_inner<M: Music, S: Server>(
             Ok(Fetch::Complete) => break,
             Ok(Fetch::Changed) => return Ok(Downloaded::Changed),
             Ok(Fetch::Gone) => return Ok(Downloaded::Gone),
-            Err(Error::Server(_)) if retries < FETCH_RETRIES => retries += 1,
+            Err(Error::Server(_) | Error::Network(_)) if retries < FETCH_RETRIES => retries += 1,
             Err(e) => return Err(e),
         }
     }

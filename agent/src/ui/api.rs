@@ -112,7 +112,7 @@ fn map_error(e: &Error) -> Response {
             })),
         )
             .into_response(),
-        Error::Server(_) | Error::Stop(_) => {
+        Error::Server(_) | Error::Network(_) | Error::Stop(_) => {
             error(StatusCode::BAD_GATEWAY, "server", Some(e.to_string()))
         }
         _ => error(

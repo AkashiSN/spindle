@@ -299,6 +299,43 @@ impl Server for CountingServer {
     fn rip_settings(&self) -> spindle_agent::Result<Option<agent_proto::RipSettings>> {
         self.inner.rip_settings()
     }
+    fn rip_begin(
+        &self,
+        r: &spindle_cd::sendproto::BeginRequest,
+    ) -> spindle_agent::Result<spindle_cd::sendproto::RipStatus> {
+        self.inner.rip_begin(r)
+    }
+    fn rip_chunk(
+        &self,
+        rip_id: &str,
+        generation: u32,
+        name: &str,
+        offset: u64,
+        bytes: &[u8],
+    ) -> spindle_agent::Result<spindle_cd::sendproto::ChunkResponse> {
+        self.inner
+            .rip_chunk(rip_id, generation, name, offset, bytes)
+    }
+    fn rip_publish(
+        &self,
+        rip_id: &str,
+        r: &spindle_cd::sendproto::PublishRequest,
+    ) -> spindle_agent::Result<spindle_cd::sendproto::RipStatus> {
+        self.inner.rip_publish(rip_id, r)
+    }
+    fn rip_status(
+        &self,
+        rip_ids: &[String],
+    ) -> spindle_agent::Result<Vec<spindle_cd::sendproto::RipStatus>> {
+        self.inner.rip_status(rip_ids)
+    }
+    fn rip_draft(
+        &self,
+        rip_id: &str,
+        u: &spindle_cd::sendproto::DraftUpdate,
+    ) -> spindle_agent::Result<spindle_cd::sendproto::DraftUpdated> {
+        self.inner.rip_draft(rip_id, u)
+    }
 }
 
 /// 確認に y と答え、見せられた曲の操作の種類を覚える UI

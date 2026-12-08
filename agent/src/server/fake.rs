@@ -9,6 +9,10 @@ use std::rc::Rc;
 
 use agent_proto::*;
 use sha2::{Digest, Sha256};
+use spindle_cd::sendproto::{
+    BeginRequest, ChunkResponse, DraftState, DraftUpdate, DraftUpdated, FileProgress, FileVerify,
+    PublishRequest, RipManifest, RipStatus, ServerRipState, SERVER_CHUNK_MAX,
+};
 
 use crate::progress::ProgressSent;
 use crate::server::{CatalogFetch, Confirmed, Fetch, Reported, Server, NOT_ADOPTABLE_PAIR_STOP};
@@ -66,6 +70,220 @@ struct World {
     rip_settings: Option<RipSettings>,
     /// rip_settings をこの回数だけ通信エラーにする
     rip_settings_fail: u32,
+    rips: RipWorld,
+}
+
+/// 受け手（Mac の取り込みの受け口）の偽物。本物（`src/import/macrip`）と同じ規則で動く
+#[derive(Default)]
+struct RipWorld {
+    rips: BTreeMap<String, FakeRip>,
+    /// `rip_chunk` を呼ばれた回数（失敗させたものも数える。1 始まりの番号づけに使う）
+    chunk_calls: u32,
+    /// この番号（1 始まり）のチャンクを 1 回だけ回線の失敗にする
+    cut_chunk_at: Option<u32>,
+    /// この番号以降のチャンクを `AccessLogin` にする（`restore_access` まで）
+    expire_access_at: Option<u32>,
+    /// 次の新規の公開の応答だけ失う
+    lose_publish_response: bool,
+    /// 次に照合される、この名前のファイルを失敗にする（1 回）
+    verify_fail_once: Vec<String>,
+    /// この名前のファイルを、あと n 回の問い合わせの間 Verifying にしておく
+    verify_delay: BTreeMap<String, u32>,
+    /// 一括の問い合わせの 1 要求あたりの件数（分割の確認用）
+    status_batches: Vec<usize>,
+    /// 公開を受理した回数
+    publishes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FakeFileState {
+    Receiving,
+    Complete,
+    Verifying,
+    Verified,
+    Failed(String),
+}
+
+impl FakeFileState {
+    fn verify(&self) -> FileVerify {
+        match self {
+            Self::Receiving | Self::Complete => FileVerify::Pending,
+            Self::Verifying => FileVerify::Verifying,
+            Self::Verified => FileVerify::Verified,
+            Self::Failed(r) => FileVerify::Failed { reason: r.clone() },
+        }
+    }
+}
+
+struct FakeFile {
+    total: u64,
+    bytes: Vec<u8>,
+    state: FakeFileState,
+}
+
+struct FakeRip {
+    /// `set_rip_state` が受信記録なしの rip_id に作る殻では None
+    manifest: Option<RipManifest>,
+    generation: u32,
+    files: BTreeMap<String, FakeFile>,
+    state: ServerRipState,
+    published: Option<PublishRequest>,
+    draft: Option<(u64, String)>,
+    server_edited: bool,
+    seq: u64,
+}
+
+fn rip_err(status: u16, code: &str) -> Error {
+    Error::Rip {
+        status,
+        code: code.to_owned(),
+        message: None,
+        received: None,
+        rev: None,
+    }
+}
+
+impl FakeRip {
+    fn new(m: &RipManifest, generation: u32, seq: u64) -> Self {
+        Self {
+            manifest: Some(m.clone()),
+            generation,
+            files: m
+                .files
+                .iter()
+                .map(|f| {
+                    (
+                        f.name.clone(),
+                        FakeFile {
+                            total: f.size,
+                            bytes: Vec::new(),
+                            state: FakeFileState::Receiving,
+                        },
+                    )
+                })
+                .collect(),
+            state: ServerRipState::Receiving,
+            published: None,
+            draft: None,
+            server_edited: false,
+            seq,
+        }
+    }
+
+    /// 照合を 1 回の問い合わせぶん進める（遅延の間は Verifying、終われば sha256 を見る）
+    fn advance(&mut self, w: &mut RipWorldFaults) {
+        let Some(m) = self.manifest.as_ref() else {
+            return;
+        };
+        for mf in &m.files {
+            let Some(f) = self.files.get_mut(&mf.name) else {
+                continue;
+            };
+            if !matches!(f.state, FakeFileState::Complete | FakeFileState::Verifying) {
+                continue;
+            }
+            if let Some(d) = w.delay.get_mut(&mf.name).filter(|d| **d > 0) {
+                *d -= 1;
+                f.state = FakeFileState::Verifying;
+                continue;
+            }
+            let reason = if let Some(i) = w.fail_once.iter().position(|n| *n == mf.name) {
+                w.fail_once.remove(i);
+                Some("照合に失敗（偽）".to_owned())
+            } else if sha256_hex(&f.bytes) != mf.sha256 {
+                Some("sha256 が一致しない".to_owned())
+            } else {
+                None
+            };
+            match reason {
+                // 本物と同じく、失敗はファイルを捨てて received を 0 に戻す
+                Some(r) => {
+                    f.bytes.clear();
+                    f.state = FakeFileState::Failed(r);
+                }
+                None => f.state = FakeFileState::Verified,
+            }
+        }
+    }
+
+    fn status(&self, rip_id: &str) -> RipStatus {
+        let files = self
+            .manifest
+            .as_ref()
+            .map(|m| {
+                m.files
+                    .iter()
+                    .filter_map(|mf| {
+                        let f = self.files.get(&mf.name)?;
+                        Some(FileProgress {
+                            name: mf.name.clone(),
+                            total: f.total,
+                            received: f.bytes.len() as u64,
+                            verify: f.state.verify(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        RipStatus {
+            rip_id: rip_id.to_owned(),
+            state: self.state,
+            generation: (self.generation > 0).then_some(self.generation),
+            files,
+            inbox: None,
+            draft: self.draft.as_ref().map(|(rev, sha)| DraftState {
+                rev: *rev,
+                sha256: sha.clone(),
+                server_edited: self.server_edited,
+            }),
+            can_resend: matches!(self.state, ServerRipState::Discarded),
+            seq: self.seq,
+        }
+    }
+}
+
+/// `advance` に渡す、照合の障害注入の取り出し
+struct RipWorldFaults {
+    fail_once: Vec<String>,
+    delay: BTreeMap<String, u32>,
+}
+
+impl RipWorld {
+    /// 障害注入を `advance` の間だけ取り出す（rips を借りたまま触れるように）
+    fn faults(&mut self) -> RipWorldFaults {
+        RipWorldFaults {
+            fail_once: std::mem::take(&mut self.verify_fail_once),
+            delay: std::mem::take(&mut self.verify_delay),
+        }
+    }
+
+    fn restore(&mut self, f: RipWorldFaults) {
+        self.verify_fail_once = f.fail_once;
+        self.verify_delay = f.delay;
+    }
+
+    /// 照合を進めてから状態を返す。受信記録が無ければ `Unknown`
+    fn status(&mut self, rip_id: &str) -> RipStatus {
+        let mut f = self.faults();
+        let s = match self.rips.get_mut(rip_id) {
+            Some(rip) => {
+                rip.advance(&mut f);
+                rip.status(rip_id)
+            }
+            None => RipStatus {
+                rip_id: rip_id.to_owned(),
+                state: ServerRipState::Unknown,
+                generation: None,
+                files: Vec::new(),
+                inbox: None,
+                draft: None,
+                can_resend: true,
+                seq: 0,
+            },
+        };
+        self.restore(f);
+        s
+    }
 }
 
 #[derive(Clone, Default)]
@@ -376,6 +594,109 @@ impl FakeServer {
         w.current = tracks;
         w.current_playlists = playlists;
     }
+
+    // ---- Mac の取り込みの受け手（rip_*）と障害注入 ----
+
+    /// n 回目（1 始まり）の `rip_chunk` を、何も受け取らずに `Error::Network` にする（1 回だけ）
+    pub fn cut_chunk_after(&self, n: u32) {
+        self.0.borrow_mut().rips.cut_chunk_at = Some(n);
+    }
+
+    /// n 回目（1 始まり）の `rip_chunk` から `Error::AccessLogin` にする（`restore_access` まで）
+    pub fn expire_access_after_chunks(&self, n: u32) {
+        self.0.borrow_mut().rips.expire_access_at = Some(n);
+    }
+
+    /// ログインし直した状態に戻す
+    pub fn restore_access(&self) {
+        self.0.borrow_mut().rips.expire_access_at = None;
+    }
+
+    /// 次にそのファイルを照合するとき 1 回だけ失敗にする（状態は Failed、received は 0 に戻る）
+    pub fn verify_fail_once(&self, name: &str) {
+        self.0
+            .borrow_mut()
+            .rips
+            .verify_fail_once
+            .push(name.to_owned());
+    }
+
+    /// そのファイルを、`polls` 回の問い合わせの間 Verifying にしておく
+    pub fn verify_delay(&self, name: &str, polls: u32) {
+        self.0
+            .borrow_mut()
+            .rips
+            .verify_delay
+            .insert(name.to_owned(), polls);
+    }
+
+    /// 次の公開は行うが、その応答だけ `Error::Network` にする（1 回だけ）
+    pub fn lose_publish_response(&self) {
+        self.0.borrow_mut().rips.lose_publish_response = true;
+    }
+
+    /// 受信記録の状態を直接決める（無ければ殻を作る）
+    pub fn set_rip_state(&self, rip_id: &str, state: ServerRipState) {
+        let mut w = self.0.borrow_mut();
+        let rip = w
+            .rips
+            .rips
+            .entry(rip_id.to_owned())
+            .or_insert_with(|| FakeRip {
+                manifest: None,
+                generation: 0,
+                files: BTreeMap::new(),
+                state,
+                published: None,
+                draft: None,
+                server_edited: false,
+                seq: 0,
+            });
+        rip.state = state;
+        rip.seq += 1;
+    }
+
+    /// サーバで人が下書きを直した状態にする
+    pub fn set_server_edited(&self, rip_id: &str) {
+        if let Some(r) = self.0.borrow_mut().rips.rips.get_mut(rip_id) {
+            r.server_edited = true;
+            r.seq += 1;
+        }
+    }
+
+    /// Mac の前の送り直しが届き、応答だけ失われた状態を作る（版とハッシュを置く）
+    pub fn set_draft(&self, rip_id: &str, rev: u64, sha256: &str) {
+        if let Some(r) = self.0.borrow_mut().rips.rips.get_mut(rip_id) {
+            r.draft = Some((rev, sha256.to_owned()));
+            r.seq += 1;
+        }
+    }
+
+    /// 受け取ったバイト（今の世代のそのファイル）
+    pub fn rip_received(&self, rip_id: &str, name: &str) -> Option<Vec<u8>> {
+        let w = self.0.borrow();
+        Some(w.rips.rips.get(rip_id)?.files.get(name)?.bytes.clone())
+    }
+
+    /// 公開された内容
+    pub fn rip_published(&self, rip_id: &str) -> Option<PublishRequest> {
+        self.0.borrow().rips.rips.get(rip_id)?.published.clone()
+    }
+
+    /// 公開を受理した回数
+    pub fn rip_publish_count(&self) -> u32 {
+        self.0.borrow().rips.publishes
+    }
+
+    /// `rip_chunk` を呼ばれた回数
+    pub fn rip_chunk_calls(&self) -> u32 {
+        self.0.borrow().rips.chunk_calls
+    }
+
+    /// 一括の問い合わせの各要求の件数（200 件ずつに分けたかの確認用）
+    pub fn rip_status_batches(&self) -> Vec<usize> {
+        self.0.borrow().rips.status_batches.clone()
+    }
 }
 
 impl Server for FakeServer {
@@ -651,5 +972,191 @@ impl Server for FakeServer {
             }
             None => Ok(false),
         }
+    }
+
+    fn rip_begin(&self, r: &BeginRequest) -> Result<RipStatus> {
+        let mut w = self.0.borrow_mut();
+        let id = r.manifest.rip_id.clone();
+        let rips = &mut w.rips;
+        match rips.rips.get_mut(&id) {
+            None => {
+                rips.rips
+                    .insert(id.clone(), FakeRip::new(&r.manifest, 1, 1));
+            }
+            Some(rip) => {
+                if rip
+                    .manifest
+                    .as_ref()
+                    .is_some_and(|m| m.content_sha256 != r.manifest.content_sha256)
+                {
+                    return Err(rip_err(409, "rip_content_mismatch"));
+                }
+                // 破棄された件を送り直すときだけ新しい世代を作る（それ以外は既存の状態を返す）
+                if r.resend && rip.state == ServerRipState::Discarded {
+                    *rip = FakeRip::new(&r.manifest, rip.generation + 1, rip.seq + 1);
+                }
+            }
+        }
+        Ok(rips.status(&id))
+    }
+
+    fn rip_chunk(
+        &self,
+        rip_id: &str,
+        generation: u32,
+        name: &str,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<ChunkResponse> {
+        let mut w = self.0.borrow_mut();
+        let rips = &mut w.rips;
+        rips.chunk_calls += 1;
+        let n = rips.chunk_calls;
+        if rips.expire_access_at.is_some_and(|at| n >= at) {
+            return Err(Error::AccessLogin {
+                app: "https://spindle.fake".to_owned(),
+            });
+        }
+        if rips.cut_chunk_at == Some(n) {
+            rips.cut_chunk_at = None;
+            return Err(Error::Network("チャンクの送信が切れた（偽）".to_owned()));
+        }
+        let rip = rips
+            .rips
+            .get_mut(rip_id)
+            .ok_or_else(|| rip_err(409, "generation"))?;
+        if rip.generation != generation || rip.state != ServerRipState::Receiving {
+            return Err(rip_err(409, "generation"));
+        }
+        let Some(f) = rip.files.get_mut(name) else {
+            return Err(rip_err(400, "bad_request"));
+        };
+        if bytes.len() > SERVER_CHUNK_MAX {
+            return Err(rip_err(413, "too_large"));
+        }
+        if offset.saturating_add(bytes.len() as u64) > f.total {
+            return Err(rip_err(400, "bad_request"));
+        }
+        let offset_err = |received: u64| Error::Rip {
+            status: 409,
+            code: "offset".to_owned(),
+            message: None,
+            received: Some(received),
+            rev: None,
+        };
+        match f.state {
+            FakeFileState::Complete | FakeFileState::Verifying | FakeFileState::Verified => {
+                if bytes.is_empty() && offset == f.total {
+                    return Ok(ChunkResponse {
+                        received: f.total,
+                        complete: true,
+                        verify: f.state.verify(),
+                    });
+                }
+                return Err(offset_err(f.total));
+            }
+            FakeFileState::Receiving | FakeFileState::Failed(_) => {}
+        }
+        if offset == 0 {
+            // 0 からの送り直しは .part を作り直す（空の本文でも）
+            f.bytes.clear();
+        } else if f.bytes.len() as u64 != offset {
+            return Err(offset_err(f.bytes.len() as u64));
+        }
+        f.bytes.extend_from_slice(bytes);
+        f.state = if f.bytes.len() as u64 == f.total {
+            FakeFileState::Complete
+        } else {
+            FakeFileState::Receiving
+        };
+        rip.seq += 1;
+        Ok(ChunkResponse {
+            received: f.bytes.len() as u64,
+            complete: f.state == FakeFileState::Complete,
+            verify: FileVerify::Pending,
+        })
+    }
+
+    fn rip_publish(&self, rip_id: &str, r: &PublishRequest) -> Result<RipStatus> {
+        let mut w = self.0.borrow_mut();
+        let rips = &mut w.rips;
+        let mut faults = rips.faults();
+        let res = match rips.rips.get_mut(rip_id) {
+            None => Err(rip_err(409, "generation")),
+            Some(rip) if rip.generation != r.generation => Err(rip_err(409, "generation")),
+            // 公開済みの再送は既存の状態を返す（冪等）
+            Some(rip) if rip.state != ServerRipState::Receiving => Ok((rip.status(rip_id), false)),
+            Some(rip) => {
+                rip.advance(&mut faults);
+                if rip
+                    .files
+                    .values()
+                    .all(|f| f.state == FakeFileState::Verified)
+                {
+                    rip.state = ServerRipState::PendingApproval;
+                    rip.published = Some(r.clone());
+                    rip.draft = Some((1, r.draft_sha256.clone()));
+                    rip.seq += 1;
+                    Ok((rip.status(rip_id), true))
+                } else {
+                    Err(rip_err(409, "not_complete"))
+                }
+            }
+        };
+        rips.restore(faults);
+        let (s, newly) = res?;
+        if newly {
+            rips.publishes += 1;
+            if std::mem::take(&mut rips.lose_publish_response) {
+                return Err(Error::Network("公開の応答が失われた（偽）".to_owned()));
+            }
+        }
+        Ok(s)
+    }
+
+    fn rip_status(&self, rip_ids: &[String]) -> Result<Vec<RipStatus>> {
+        let mut w = self.0.borrow_mut();
+        let mut out = Vec::with_capacity(rip_ids.len());
+        for ids in rip_ids.chunks(200) {
+            w.rips.status_batches.push(ids.len());
+            for id in ids {
+                out.push(w.rips.status(id));
+            }
+        }
+        Ok(out)
+    }
+
+    fn rip_draft(&self, rip_id: &str, u: &DraftUpdate) -> Result<DraftUpdated> {
+        let mut w = self.0.borrow_mut();
+        let Some(rip) = w
+            .rips
+            .rips
+            .get_mut(rip_id)
+            .filter(|r| r.published.is_some())
+        else {
+            return Err(rip_err(409, "not_published"));
+        };
+        if rip.server_edited {
+            return Err(rip_err(409, "server_edited"));
+        }
+        if rip.state != ServerRipState::PendingApproval {
+            return Err(rip_err(409, "not_pending"));
+        }
+        let (rev, sha) = rip.draft.clone().unwrap_or_default();
+        if sha == u.draft_sha256 {
+            return Ok(DraftUpdated { rev });
+        }
+        if rev != u.base_rev {
+            return Err(Error::Rip {
+                status: 409,
+                code: "draft_conflict".to_owned(),
+                message: None,
+                received: None,
+                rev: Some(rev),
+            });
+        }
+        rip.draft = Some((rev + 1, u.draft_sha256.clone()));
+        rip.seq += 1;
+        Ok(DraftUpdated { rev: rev + 1 })
     }
 }
