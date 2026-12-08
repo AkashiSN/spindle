@@ -167,17 +167,20 @@ pub fn cd_bsd_name(p: Option<&Probe>) -> Result<&str, DriveError> {
     }
 }
 
-/// 排出のコマンド。ディスクがあれば `diskutil eject`（cddafs などのマウントも外す）、無ければ `drutil tray eject`
-pub fn eject_command(p: Option<&Probe>) -> (&'static str, Vec<String>) {
+/// 排出のコマンド。ディスクがあれば `diskutil eject`（cddafs などのマウントも外す）、
+/// ドライブだけでディスクが無ければ `drutil tray eject`。ドライブが無ければ失敗（drutil の成功を排出成功と誤認しない）
+pub fn eject_command(p: Option<&Probe>) -> Result<(&'static str, Vec<String>), DriveError> {
+    const WHAT: &str = "eject";
     match p.map(|p| &p.media) {
-        Some(Media::Cd { bsd_name, .. } | Media::Other { bsd_name }) => (
+        None => Err(drive_error(WHAT, NO_DRIVE)),
+        Some(Media::Cd { bsd_name, .. } | Media::Other { bsd_name }) => Ok((
             "/usr/sbin/diskutil",
             vec!["eject".to_owned(), format!("/dev/{bsd_name}")],
-        ),
-        _ => (
+        )),
+        Some(Media::None) => Ok((
             "/usr/bin/drutil",
             vec!["tray".to_owned(), "eject".to_owned()],
-        ),
+        )),
     }
 }
 
@@ -396,7 +399,7 @@ impl Drive for MacDrive {
 
     fn eject(&self) -> Result<(), DriveError> {
         let probe = iokit::probe()?;
-        let (program, args) = eject_command(probe.as_ref());
+        let (program, args) = eject_command(probe.as_ref())?;
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         run_tool(Path::new(program), &args, EJECT_TIMEOUT, "eject")
     }
@@ -615,7 +618,7 @@ mod tests {
     #[test]
     fn eject_uses_diskutil_with_media_and_drutil_without() {
         assert_eq!(
-            eject_command(Some(&cd(TONIGHT))),
+            eject_command(Some(&cd(TONIGHT))).unwrap(),
             (
                 "/usr/sbin/diskutil",
                 vec!["eject".to_owned(), "/dev/disk4".to_owned()]
@@ -625,12 +628,15 @@ mod tests {
             eject_command(Some(&Probe {
                 model: None,
                 media: Media::None
-            })),
+            }))
+            .unwrap(),
             (
                 "/usr/bin/drutil",
                 vec!["tray".to_owned(), "eject".to_owned()]
             )
         );
+        let e = eject_command(None).unwrap_err();
+        assert!(e.to_string().contains(NO_DRIVE), "{e}");
     }
 
     #[cfg(unix)]
