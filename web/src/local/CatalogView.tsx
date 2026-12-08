@@ -198,7 +198,7 @@ export function CatalogView({ hidden, onClose, cloudflared }: Props) {
             {installGuide ? (
               <p>
                 LAN 外からサーバへつなぐには Cloudflare Access のログインが必要ですが、この Mac に cloudflared が見つかりません。
-                ターミナルで <code>brew install cloudflared</code> でインストールしてから、spindle-agent ui
+                ターミナルで <code>brew install cloudflared</code> を実行してインストールしてから、spindle-agent ui
                 を起動し直してください
               </p>
             ) : (
