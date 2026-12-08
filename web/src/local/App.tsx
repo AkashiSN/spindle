@@ -76,7 +76,11 @@ export function App() {
         <main className="center">
           <div className="empty">まだ取り込んだ盤はありません</div>
         </main>
-        <CatalogView hidden={!libraryOpen} onClose={() => setOpen(false)} />
+        <CatalogView
+          hidden={!libraryOpen}
+          onClose={() => setOpen(false)}
+          cloudflared={status?.tools.cloudflared ?? null}
+        />
         {!libraryOpen && (
           <button type="button" className="rail" onClick={() => setOpen(true)} title="ライブラリを開く">
             <span aria-hidden="true">🔍</span>

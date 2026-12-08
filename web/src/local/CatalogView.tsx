@@ -1,7 +1,7 @@
 // 右の列「ライブラリ」（サーバの目録の写し）。検索・更新・アルバムの一覧と曲目。
 // 取得は「ライブラリを更新」を押したときだけ（自動では取らない）。画面の文言では「目録」と言わない
 
-import { memo, useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react'
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError } from '../api/client'
 import { AlbumDetail } from './AlbumDetail'
 import {
@@ -49,14 +49,32 @@ function errorMessage(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }
 
+/** ログインの失敗（cloudflared が無い・打ち切り・終了コード。エージェントは 502 server で返す）。サーバとの通信の失敗とは言わない */
+function loginErrorMessage(e: unknown): string {
+  if (e instanceof ApiError) {
+    switch (e.code) {
+      case 'busy':
+        return 'ログインは既に進んでいます。開いたブラウザのログイン画面で済ませてから、もう一度「ライブラリを更新」を押してください'
+      case 'not_paired':
+      case 'session':
+        return errorMessage(e)
+      default:
+        return `ログインできませんでした: ${e.message}`
+    }
+  }
+  return `ログインできませんでした: ${e instanceof Error ? e.message : String(e)}`
+}
+
 type Message = { kind: 'info' | 'error'; text: string } | null
 
 interface Props {
   hidden: boolean
   onClose: () => void
+  /** cloudflared が見つかるか（/api/local/status）。分からないうちは null */
+  cloudflared: boolean | null
 }
 
-export function CatalogView({ hidden, onClose }: Props) {
+export function CatalogView({ hidden, onClose, cloudflared }: Props) {
   const [catalog, setCatalog] = useState<LocalCatalog | null>(null)
   const [query, setQuery] = useState('')
   const deferredQuery = useDeferredValue(query)
@@ -65,6 +83,8 @@ export function CatalogView({ hidden, onClose }: Props) {
   /** 409 access_login のときの小窓。message はサーバ（エージェント）からの説明 */
   const [login, setLogin] = useState<{ pending: boolean; error: string | null } | null>(null)
   const [openId, setOpenId] = useState<number | null>(null)
+  /** 小窓を開くたびに進める。待っている間に「やめる」で閉じたら、そのログインの結果は捨てる */
+  const loginSeq = useRef(0)
 
   // 手元に保存済みの写しを読むだけ（サーバへは問い合わせない）
   useEffect(() => {
@@ -87,6 +107,7 @@ export function CatalogView({ hidden, onClose }: Props) {
     } catch (e) {
       if (e instanceof ApiError && e.code === 'access_login') {
         setMessage(null)
+        loginSeq.current += 1
         setLogin({ pending: false, error: null })
       } else {
         setMessage({ kind: 'error', text: errorMessage(e) })
@@ -97,17 +118,25 @@ export function CatalogView({ hidden, onClose }: Props) {
   }, [])
 
   const doLogin = useCallback(async () => {
+    const seq = loginSeq.current
     setLogin({ pending: true, error: null })
     try {
       await accessLogin()
     } catch (e) {
-      setLogin({ pending: false, error: errorMessage(e) })
+      if (loginSeq.current === seq) setLogin({ pending: false, error: loginErrorMessage(e) })
       return
     }
+    if (loginSeq.current !== seq) return
     // ログインが済んだら更新をやり直す
     setLogin(null)
     await refresh()
   }, [refresh])
+
+  // 待っている間でも閉じられる（エージェント側のログインは続き、もう一度押すと busy になる）
+  const closeLogin = useCallback(() => {
+    loginSeq.current += 1
+    setLogin(null)
+  }, [])
 
   const albums = useMemo(() => catalog?.albums ?? [], [catalog])
   const shown = useMemo(() => filterCatalog(albums, deferredQuery), [albums, deferredQuery])
@@ -154,26 +183,36 @@ export function CatalogView({ hidden, onClose }: Props) {
         )}
         {fetchedAt != null && shown.length === 0 && <div className="empty">当てはまるアルバムはありません</div>}
         {shown.map((a) => (
-          <AlbumRow key={a.id} album={a} open={openId === a.id} onToggle={toggle} />
+          <AlbumRow key={a.id} album={a} fetchedAt={fetchedAt} open={openId === a.id} onToggle={toggle} />
         ))}
       </div>
       {login && (
         <div className="backdrop" role="dialog" aria-modal="true" aria-labelledby="login-title">
           <div className="dialog">
             <h2 id="login-title">Cloudflare へのログインが必要です</h2>
-            <p>
-              {login.pending
-                ? 'ブラウザで Cloudflare のログイン画面を開きました。ログインが済むと自動でライブラリを更新します'
-                : '家の外からサーバへ繋ぐには Cloudflare Access のログインが要ります。ボタンを押すとブラウザでログイン画面が開きます'}
-            </p>
+            {cloudflared === false ? (
+              <p>
+                家の外からサーバへ繋ぐには Cloudflare Access のログインが要りますが、この Mac に cloudflared が見つかりません。
+                ターミナルで <code>brew install cloudflared</code> を実行して入れてから、spindle-agent ui
+                を起動し直してください
+              </p>
+            ) : (
+              <p>
+                {login.pending
+                  ? 'ブラウザで Cloudflare のログイン画面を開きました。ログインが済むと自動でライブラリを更新します'
+                  : '家の外からサーバへ繋ぐには Cloudflare Access のログインが要ります。ボタンを押すとブラウザでログイン画面が開きます'}
+              </p>
+            )}
             {login.error && <p className="message error">{login.error}</p>}
             <div className="buttons">
-              <button type="button" onClick={() => setLogin(null)} disabled={login.pending}>
-                やめる
+              <button type="button" onClick={closeLogin}>
+                {cloudflared === false ? '閉じる' : 'やめる'}
               </button>
-              <button type="button" className="primary" onClick={() => void doLogin()} disabled={login.pending}>
-                {login.pending ? 'ログインを待っています…' : 'Cloudflare にログイン'}
-              </button>
+              {cloudflared !== false && (
+                <button type="button" className="primary" onClick={() => void doLogin()} disabled={login.pending}>
+                  {login.pending ? 'ログインを待っています…' : 'Cloudflare にログイン'}
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -184,21 +223,26 @@ export function CatalogView({ hidden, onClose }: Props) {
 
 const AlbumRow = memo(function AlbumRow({
   album,
+  fetchedAt,
   open,
   onToggle,
 }: {
   album: CatalogAlbum
+  fetchedAt: number | null
   open: boolean
   onToggle: (id: number) => void
 }) {
-  const [artFailed, setArtFailed] = useState(false)
+  // 取れなかった画像の印は、画像か写しの取得時刻が変わったら外す（更新で取り直した画像をもう一度読む）
+  const artKey = `${album.artwork ?? ''}@${fetchedAt ?? ''}`
+  const [failedKey, setFailedKey] = useState<string | null>(null)
+  const artFailed = failedKey === artKey
   const year = album.date ? album.date.slice(0, 4) : null
   const meta = [year, album.catalog_numbers[0] ?? null].filter((v): v is string => !!v).join(' · ')
   return (
     <div className={open ? 'album open' : 'album'}>
       <button type="button" className="row" onClick={() => onToggle(album.id)} aria-expanded={open}>
         {album.artwork && !artFailed ? (
-          <img className="art" src={artworkUrl(album.artwork)} alt="" loading="lazy" onError={() => setArtFailed(true)} />
+          <img className="art" src={artworkUrl(album.artwork)} alt="" loading="lazy" onError={() => setFailedKey(artKey)} />
         ) : (
           <div className="art" />
         )}

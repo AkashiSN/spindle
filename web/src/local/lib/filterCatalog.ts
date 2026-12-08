@@ -26,9 +26,14 @@ function index(a: CatalogAlbum): Indexed {
   }
 }
 
+/** 品番・JAN と比べてよい語: 英数字と区切りの記号だけ（norm 済みの語に使う） */
+const CODE_LIKE = /^[a-z0-9\-_./#:]+$/
+
 function hits(ix: Indexed, term: string): boolean {
   if (ix.text.some((t) => t.includes(term))) return true
-  // 記号だけの語（「-」など）は品番・JAN とは比べない（空文字はどれにでも当たってしまう）
+  // 品番・JAN と比べるのは英数字と区切りだけの語。「ベスト2」を「2」にして品番に当てない。
+  // 記号だけの語（「-」など）も比べない（空文字はどれにでも当たってしまう）
+  if (!CODE_LIKE.test(term)) return false
   const code = alnum(term)
   return code !== '' && ix.codes.some((c) => c.includes(code))
 }

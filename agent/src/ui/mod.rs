@@ -197,7 +197,33 @@ fn ui_lock(state_dir: &Path) -> Result<UiLock> {
     }
 }
 
-/// `spindle-agent ui`。127.0.0.1 の `port`（無ければ空いているポート）で待ち受け、`open` ならブラウザで開く。
+/// `ui` の既定のポート。画面の状態（ライブラリの開閉）はブラウザがオリジン（ポートを含む）ごとに覚えるので、
+/// 起動のたびに変わらないよう固定する
+pub const DEFAULT_PORT: u16 = 47821;
+
+/// 127.0.0.1 で待ち受ける。`requested` があればそのポートだけ（使われていれば誤り）。無ければ `DEFAULT_PORT`、
+/// それが使われていれば OS が選ぶ空きポートに倒す。戻り値の bool は倒したかどうか
+pub async fn bind_ui_listener(requested: Option<u16>) -> Result<(tokio::net::TcpListener, bool)> {
+    if let Some(p) = requested {
+        return match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, p)).await {
+            Ok(l) => Ok((l, false)),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Err(Error::Stop(format!(
+                "ポート {p} は既に使われています。別の --port を指定するか、--port を外してください"
+            ))),
+            Err(e) => Err(e.into()),
+        };
+    }
+    match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, DEFAULT_PORT)).await {
+        Ok(l) => Ok((l, false)),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            let l = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            Ok((l, true))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// `spindle-agent ui`。127.0.0.1 の `port`（無ければ `DEFAULT_PORT`、使われていれば空いているポート）で待ち受け、`open` ならブラウザで開く。
 /// `open` でないときと、ブラウザを開けなかったときは URL を標準出力に出す。Ctrl-C で止まるまで戻らない
 pub fn run_ui(
     paths: &Paths,
@@ -212,9 +238,14 @@ pub fn run_ui(
         .build()?;
     let paths = paths.clone();
     rt.block_on(async move {
-        let listener =
-            tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port.unwrap_or(0))).await?;
+        let (listener, fell_back) = bind_ui_listener(port).await?;
         let port = listener.local_addr()?.port();
+        if fell_back {
+            eprintln!(
+                "既定のポート {DEFAULT_PORT} が使われているので、空いているポート {port} で開きます。\
+                 ライブラリの列の開閉の状態は今回は引き継がれません（ブラウザはポートごとに覚えるため）"
+            );
+        }
         let url = format!("http://127.0.0.1:{port}/?k={session}");
         let state = Arc::new(UiState {
             port,
@@ -316,6 +347,26 @@ mod tests {
             Err(e) => panic!("{e}"),
             Ok(_) => panic!("二重に取れた"),
         }
+    }
+
+    #[test]
+    fn default_port_in_use_falls_back_and_explicit_port_does_not() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // 既定のポートを先に塞ぐ（他のプロセスが既に使っていれば、それでも塞がっている）
+        let _held = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, DEFAULT_PORT));
+        rt.block_on(async {
+            let (l, fell_back) = bind_ui_listener(None).await.unwrap();
+            assert!(fell_back);
+            assert_ne!(l.local_addr().unwrap().port(), DEFAULT_PORT);
+            match bind_ui_listener(Some(DEFAULT_PORT)).await {
+                Err(Error::Stop(m)) => assert!(m.contains("既に使われています"), "{m}"),
+                Err(e) => panic!("{e}"),
+                Ok(_) => panic!("使われているポートで待ち受けた"),
+            }
+        });
     }
 
     #[test]

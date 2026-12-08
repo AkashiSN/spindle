@@ -32,6 +32,12 @@ describe('filterCatalog', () => {
     expect(filterCatalog([a], 'vicl-12345')).toEqual([a])
   })
 
+  test('英数字以外の文字を含む語は品番・JAN と比べない（「ベスト2」が VICL-2 に当たらない）', () => {
+    const a = album({ album: 'Walpurgis', catalog_numbers: ['VICL-2'], barcodes: ['4988002'] })
+    expect(filterCatalog([a], 'ベスト2')).toEqual([])
+    expect(filterCatalog([a], 'vicl_2')).toEqual([a])
+  })
+
   test('JAN でも当たる', () => {
     const a = album({ barcodes: ['4988002000000'] })
     expect(filterCatalog([a, album()], '4988002000000')).toEqual([a])
