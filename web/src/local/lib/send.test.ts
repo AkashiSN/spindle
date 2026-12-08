@@ -16,6 +16,7 @@ import {
   sendStateLabel,
   serverOwned,
   serverStateLabel,
+  shouldOpenLogin,
 } from './send'
 
 function summary(p: Partial<SendSummary> = {}): SendSummary {
@@ -198,6 +199,12 @@ describe('selectableForSend', () => {
   it('破棄されて送り直せる盤は選べる', () => {
     expect(selectableForSend(disc('a', 'done', summary({ server_state: 'discarded', can_resend: true })))).toBe(true)
   })
+  it('送り直しで積んだ・送っている盤は、前の状態が破棄で can_resend でも選べない', () => {
+    for (const phase of ['queued', 'sending', 'publishing'] as const)
+      expect(
+        selectableForSend(disc('a', 'done', summary({ phase, server_state: 'discarded', can_resend: true }))),
+      ).toBe(false)
+  })
   it('記録が整理された盤は選べない', () => {
     expect(
       selectableForSend(disc('a', 'done', summary({ phase: 'failed', server_state: 'placed', record_gone: true }))),
@@ -252,6 +259,35 @@ describe('canSendDraft / serverOwned', () => {
     expect(serverOwned(summary({ server_state: 'placed' }))).toBe(true)
     expect(serverOwned(summary({ server_state: 'pending_approval' }))).toBe(false)
     expect(serverOwned(null)).toBe(false)
+  })
+})
+
+describe('shouldOpenLogin', () => {
+  const blocked = view({ queued: ['a'], total_in_run: 1, blocked: 'access_login' })
+  it('前から止まっていても、操作の後に access_login が届けば途中の None を見ずに 1 回だけ開く', () => {
+    let awaiting = false
+    // 画面が前から access_login を持っている（操作の前）
+    let r = shouldOpenLogin(blocked, awaiting)
+    expect(r.open).toBe(false)
+    // 利用者が送り直した。途中の None は届かず、また access_login が届く
+    awaiting = true
+    r = shouldOpenLogin(blocked, awaiting)
+    expect(r).toEqual({ open: true, awaiting: false })
+    // 同じ進み具合がまた届いても開き直さない
+    r = shouldOpenLogin(blocked, r.awaiting)
+    expect(r.open).toBe(false)
+  })
+  it('操作の無いまま access_login が何度届いても開かない（閉じた後に開き直さない）', () => {
+    let awaiting = false
+    for (let i = 0; i < 3; i++) {
+      const r = shouldOpenLogin(blocked, awaiting)
+      expect(r.open).toBe(false)
+      awaiting = r.awaiting
+    }
+  })
+  it('止まっていない進み具合では開かず、待ちは保つ', () => {
+    expect(shouldOpenLogin(view({ active: 'a', total_in_run: 1 }), true)).toEqual({ open: false, awaiting: true })
+    expect(shouldOpenLogin(null, true)).toEqual({ open: false, awaiting: true })
   })
 })
 

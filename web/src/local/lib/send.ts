@@ -156,6 +156,8 @@ export function selectableForSend(d: DiscSummary): boolean {
   const s = d.send
   if (s == null) return true
   if (s.record_gone) return false
+  // 積んだ・送っている盤は、送り直しの最中で前の状態（破棄）が残っていても選ばせない
+  if (s.phase === 'queued' || s.phase === 'sending' || s.phase === 'publishing') return false
   return s.phase === 'paused' || s.phase === 'failed' || s.can_resend
 }
 
@@ -197,6 +199,17 @@ export function canSendDraft(s: SendSummary | null): boolean {
 /** サーバで承認済み・配置済み（Mac の下書きはもう効かないので読み取りだけ） */
 export function serverOwned(s: SendSummary | null): boolean {
   return s != null && (s.server_state === 'approved' || s.server_state === 'placed')
+}
+
+/**
+ * 送信の進み具合（SSE・取得のどちらでも）が届いたときに、ログインの小窓を開くか。`awaiting` は利用者が送信・
+ * 続きからの操作をした後、まだ小窓を出していないこと。止まった理由が access_login の進み具合が届いたら 1 回だけ
+ * 開き、`awaiting` を下ろす（前から access_login のまま途中の None が見えなくても開く。操作の無いまま同じ
+ * 進み具合が何度届いても、閉じた後に開き直さない）
+ */
+export function shouldOpenLogin(next: SendView | null, awaiting: boolean): { open: boolean; awaiting: boolean } {
+  if (awaiting && next?.blocked === 'access_login') return { open: true, awaiting: false }
+  return { open: false, awaiting }
 }
 
 /** 送信の操作の失敗を画面の一行に */

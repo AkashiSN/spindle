@@ -32,7 +32,7 @@ import {
 } from './api'
 import { isAccessLogin, isToolMissing, showInstallGuide } from './lib/accessLogin'
 import { discError, ripProgressText } from './lib/discs'
-import { bandSendSummary, isVerifying, sendErrorMessage } from './lib/send'
+import { bandSendSummary, isVerifying, sendErrorMessage, shouldOpenLogin } from './lib/send'
 import { categoriesFromCatalog, type CopyTarget } from './lib/draft'
 import { useDiscs } from './useDiscs'
 
@@ -210,8 +210,16 @@ export function App() {
   const loginSeq = useRef(0)
   const [sendNote, setSendNote] = useState<{ kind: 'info' | 'warn'; text: string } | null>(null)
   const [sendBusy, setSendBusy] = useState<'stop' | 'refresh' | null>(null)
-  /** この画面で利用者が送信を始めた（その後にログイン待ちで止まったら小窓を出す。開いただけでは出さない） */
-  const userStarted = useRef(false)
+  /**
+   * 利用者が送信・続きからの操作をした後、まだログインの小窓を出していない（次に access_login で止まった
+   * 進み具合が届いたら小窓を出す。開いただけでは出さない。lib/send の shouldOpenLogin）
+   */
+  const awaitingBlock = useRef(false)
+  /** 待ち行列を続きから送る（ログインの後など）。この後に止まったらまた小窓を出す */
+  const resumeArmed = useCallback((ids?: string[]) => {
+    awaitingBlock.current = true
+    return resumeSend(ids)
+  }, [])
 
   const openLogin = useCallback((after: string, then: () => Promise<void>, toolMissing = false) => {
     loginSeq.current += 1
@@ -246,30 +254,26 @@ export function App() {
   const sendActions: SendActions = useMemo(
     () => ({
       send: async (ids) => {
-        userStarted.current = true
+        awaitingBlock.current = true
         await sendDiscs(ids)
         reloadSend()
       },
       resume: async (ids) => {
-        userStarted.current = true
-        await resumeSend(ids)
+        await resumeArmed(ids)
         reloadSend()
       },
       resend: async (ids) => {
-        userStarted.current = true
+        awaitingBlock.current = true
         await sendDiscs(ids, true)
         reloadSend()
       },
-      login: (after, then) => {
-        userStarted.current = true
-        openLogin(after, then)
-      },
+      login: (after, then, toolMissing) => openLogin(after, then, toolMissing),
     }),
-    [reloadSend, openLogin],
+    [reloadSend, openLogin, resumeArmed],
   )
   const sendPlan = useCallback(
     async (p: SendPlan) => {
-      userStarted.current = true
+      awaitingBlock.current = true
       setSendNote(null)
       if (p.fresh.length > 0) await sendDiscs(p.fresh)
       if (p.resume.length > 0) await resumeSend(p.resume)
@@ -279,15 +283,15 @@ export function App() {
     [reloadSend],
   )
 
-  // 利用者が始めた送信が Access のログイン待ちで止まったら小窓を出す（止まった時の 1 回だけ）
+  // 利用者の操作の後に、Access のログイン待ちで止まった進み具合が届いたら小窓を 1 回だけ出す。前から止まって
+  // いて途中の「止まっていない」進み具合が見えなくても出す（進み具合が届くたびに判断する）
   const blocked = discs.send?.blocked ?? null
-  const prevBlocked = useRef(blocked)
+  const sendViewNow = discs.send
   useEffect(() => {
-    const prev = prevBlocked.current
-    prevBlocked.current = blocked
-    if (blocked === 'access_login' && prev !== 'access_login' && userStarted.current)
-      openLogin('送信を始めます', () => resumeSend())
-  }, [blocked, openLogin])
+    const r = shouldOpenLogin(sendViewNow, awaitingBlock.current)
+    awaitingBlock.current = r.awaiting
+    if (r.open) openLogin('送信を始めます', () => resumeArmed())
+  }, [sendViewNow, openLogin, resumeArmed])
 
   // 画面を開いたときに黙ってサーバでの状態を問い合わせる（1 回だけ。ログインが要っても小窓は出さない）
   const host = serverHost(status?.server_url ?? null)
@@ -365,7 +369,7 @@ export function App() {
           </span>
         )}
         {blocked === 'access_login' && sendMoving && (
-          <button type="button" className="pill" onClick={() => openLogin('送信を続けます', () => resumeSend())}>
+          <button type="button" className="pill" onClick={() => openLogin('送信を続けます', () => resumeArmed())}>
             ログインして続ける
           </button>
         )}

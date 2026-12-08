@@ -5,7 +5,7 @@
 import { useState } from 'react'
 import { ApiError } from '../api/client'
 import { sendDraft, type DiscSummary, type SendView } from './api'
-import { isAccessLogin } from './lib/accessLogin'
+import { isAccessLogin, isToolMissing } from './lib/accessLogin'
 import {
   KEEP_NOTE,
   canSendDraft,
@@ -23,8 +23,11 @@ export interface SendActions {
   resume: (ids?: string[]) => Promise<void>
   /** 新しい件として送り直す（サーバで破棄・照合の不一致） */
   resend: (ids: string[]) => Promise<void>
-  /** Cloudflare のログインの小窓を出し、済んだら `then` を行う。`after` は小窓に出す「済んだら何をするか」 */
-  login: (after: string, then: () => Promise<void>) => void
+  /**
+   * Cloudflare のログインの小窓を出し、済んだら `then` を行う。`after` は小窓に出す「済んだら何をするか」、
+   * `toolMissing` は cloudflared が見つからない（入れ方を出す）
+   */
+  login: (after: string, then: () => Promise<void>, toolMissing?: boolean) => void
 }
 
 export interface SendPanelProps {
@@ -79,23 +82,25 @@ export function SendPanel({ summary, view, actions, draftUnsaved, onReload }: Se
     }
   }
 
-  const doSendDraft = () =>
-    void run('draft', async () => {
-      try {
-        await sendDraft(id)
-        return '下書きをサーバへ送りました'
-      } catch (e) {
-        if (isAccessLogin(e)) {
-          actions.login('下書きを送ります', async () => {
-            await sendDraft(id)
-          })
-          return null
-        }
-        // サーバで編集済み・承認待ちでない等: 盤を取り直して今の状態を出す
-        if (e instanceof ApiError && e.status === 409) onReload()
-        throw e
+  /**
+   * 下書きを送る。ログインが要れば小窓を出し、済んだらもう一度これを行う（結果の文・409 の扱いはどちらも同じ。
+   * cloudflared が無ければ小窓に入れ方を出す）
+   */
+  const attemptDraft = async (): Promise<string | null> => {
+    try {
+      await sendDraft(id)
+      return '下書きをサーバへ送りました'
+    } catch (e) {
+      if (isAccessLogin(e)) {
+        actions.login('下書きを送ります', () => run('draft', attemptDraft), isToolMissing(e))
+        return null
       }
-    })
+      // サーバで編集済み・承認待ちでない等: 盤を取り直して今の状態を出す
+      if (e instanceof ApiError && e.status === 409) onReload()
+      throw e
+    }
+  }
+  const doSendDraft = () => void run('draft', attemptDraft)
 
   const failure = (s.phase === 'failed' || s.phase === 'paused') && s.failure != null ? failureView(s.failure) : null
   const line = discSendLine(summary, view)
