@@ -34,6 +34,12 @@ jobs:
           name: web-dist
           path: web/dist
           retention-days: 1
+      # Mac のローカル画面（spindle-agent ui）。agent-macos が取り込んで spindle-agent に同梱する
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-dist-local
+          path: web/dist-local
+          retention-days: 1
 
   rust:
     name: rust (fmt / clippy / test)
@@ -226,6 +232,8 @@ jobs:
     # （fake 機能のエンジン試験）まで通し、release ビルドを tar.gz にして publish ジョブが Release へ添付する
     name: agent (macOS arm64)
     runs-on: macos-latest
+    # ローカル画面（web/dist-local）を web ジョブから受け取って同梱する（空の画面のバイナリを出さない）
+    needs: [web]
     outputs:
       asset: ${{ steps.pack.outputs.asset }}
     steps:
@@ -237,6 +245,12 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-dist-local
+          path: web/dist-local
+      - name: ローカル画面が揃っているか
+        run: test -f web/dist-local/index.html
       - run: cargo clippy -p spindle-agent --all-targets --features fake --locked -- -D warnings
       - run: cargo test -p spindle-agent --features fake --locked
       - run: cargo build -p spindle-agent --release --locked

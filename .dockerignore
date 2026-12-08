@@ -3,6 +3,7 @@
 target/
 web/node_modules/
 web/dist/
+web/dist-local/
 .git/
 *.db
 *.db-wal
