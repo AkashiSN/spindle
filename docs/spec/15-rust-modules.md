@@ -44,20 +44,11 @@ src/
 │   ├── encode.rs        flac（ffmpeg デコード → flac -8）/ opus（ffmpeg デコード → opusenc）/ aac（ffmpeg 1 パス。RG 焼き込み・48 kHz 上限）
 │   ├── export.rs        ダウンロードの変換（ffmpeg 1 パス。基本タグを引き継ぎ RG 系を落とす。§7.13）
 │   └── artwork.rs       同梱 / 埋め込み画像の選択、判別、ハッシュアドレスのキャッシュ（P1-3）
-├── cd/
-│   ├── mod.rs           TrackLayout（サンプル単位のトラック列）、照会用 HTTP クライアント
-│   ├── device.rs        ioctl（CDROM_DRIVE_STATUS / READ TOC / LOCKDOOR + EJECT）、SG_IO READ SUB-CHANNEL（ISRC / MCN）、
-│   │                    Drive トレイト、DriveMonitor とポーラ
-│   ├── toc.rs           TOC の検証、各種 DiscID 算出、サンプル数からの再構成（§7.3）
-│   ├── rip.rs           cd-paranoia、オフセット、分割
-│   ├── accuraterip.rs   ARv1/v2 CRC、DB の照会（dBAR-*.bin）、オフセット表
-│   ├── ctdb.rs          CRC32、照会（lookup2.php）、パリティファイルの取得
-│   ├── repair.rs        CTDB の修復（GF(2^16) RS: シンドローム表、オフセット探索、復号、適用。D-66）
-│   ├── crctable.rs      1 回流して任意オフセットのトラック CRC を出す表（累積和と CRC32 combine）
-│   ├── verify.rs        DB の応答との照合（オフセット探索、トラックごとの一致、`tracks.verification` の写像）
-│   ├── musicbrainz.rs   ws/2/discid の照会（UA、1 req/s、503 の再試行）と候補（リリース × medium）
-│   ├── metadata.rs      確定フォームの DiscMetadata（検証、タグ写像 + TRACKTOTAL / MUSICBRAINZ_DISCID。D-65 / D-67）
-│   ├── riplog.rs        RipReport と rip.log / disc.cue / disc.toc の描画、同梱ファイルの名前（D-67）
+├── cd/                  CD 取り込みのうち本体（DB・Inbox・ジョブ）に依存する部分。共通部分は `spindle-cd`（下記）にあり、
+│   │                    既存の `spindle::cd::…` のパスはここで再公開する（D-120）
+│   ├── mod.rs           `spindle-cd` の再公開
+│   ├── rip.rs           吸い出しの glue: DbOffsetStore（学習したオフセットを DB の `drive_offsets` に置く OffsetStore）と
+│   │                    rip_disc（メタデータの検証 → `spindle-cd` の rip_core → place_disc → 進捗）
 │   └── place.rs         配置（分割 MD5 → flac → pathgen::plan → library 排他 → tmp + RENAME_NOREPLACE →
 │                        1 トランザクション登録 → rg / transcode。MD5 で冪等。D-67）
 ├── import/
@@ -129,4 +120,29 @@ agent/                   ワークスペースのクレート `spindle-agent`（
 ├── src/secrets.rs + secrets/ トークンの保管（Keychain / ファイル）
 ├── tests/               エンジンの試験（偽のミュージック.app・サーバ、中断点からの回復。実機の JXA・Keychain は #[ignore]）
 └── README.md            導入・前提・困ったとき
+
+spindle-cd/              ワークスペースのクレート。CD 取り込みの共通部分（本体と、後に Mac のエージェントが同じコードを通す）。
+                         axum / rusqlite に依存しない。照会と吸い出しは async（tokio）のまま（D-120）
+├── src/lib.rs           TrackLayout（サンプル単位のトラック列）、照会用 HTTP クライアント、BoxFuture
+├── src/device.rs        Drive トレイト、DriveMonitor とポーラ。ioctl（CDROM_DRIVE_STATUS / READ TOC / LOCKDOOR + EJECT）と
+│                        SG_IO READ SUB-CHANNEL（ISRC / MCN）の LinuxDrive は Linux だけ（cfg）
+├── src/toc.rs           TOC の検証、各種 DiscID 算出、サンプル数からの再構成（§7.3）
+├── src/rip.rs           吸い出しの中核 rip_core: TOC の再確認 → オフセットの決定 → 照会 → 試行（cd-paranoia の読み取り・CRC・
+│                        AccurateRip / CTDB の照合・ずれの適用・吸い直し・CTDB の修復）→ RipReport。学習したオフセットの
+│                        読み書きは OffsetStore（trait。本体は DbOffsetStore）
+├── src/accuraterip.rs   ARv1/v2 CRC、DB の照会（dBAR-*.bin）
+├── src/driveoffsets.rs  AccurateRip のドライブ別オフセット表（DriveOffsets.bin）
+├── src/ctdb.rs          CRC32、照会（lookup2.php）、パリティファイルの取得
+├── src/repair.rs        CTDB の修復（GF(2^16) RS: シンドローム表、オフセット探索、復号、適用。D-66）
+├── src/crctable.rs      1 回流して任意オフセットのトラック CRC を出す表（累積和と CRC32 combine）
+├── src/verify.rs        DB の応答との照合（オフセット探索、トラックごとの一致、`tracks.verification` の写像）
+├── src/musicbrainz.rs   ws/2/discid の照会（UA、1 req/s、503 の再試行）と候補（リリース × medium）
+├── src/coverart.rs      Cover Art Archive のジャケット
+├── src/metadata.rs      確定フォームの DiscMetadata（検証、タグ写像 + TRACKTOTAL / MUSICBRAINZ_DISCID。D-65 / D-67）
+├── src/riplog.rs        RipReport と rip.log / disc.cue / disc.toc の描画、同梱ファイルの名前（D-67）
+├── src/record.rs        照合の記録の型（読み書きは本体の `db::verify`）
+├── src/process.rs  temp.rs
+│                        外部プロセスの実行（ExternalCommand。プロセスグループ・タイムアウト・終了コード）と一時ファイルのガード
+└── src/net.rs  offset.rs  time.rs  companion.rs
+                         設定値の型（AddressFamily・DriveOffset）、UNIX epoch 秒、同梱カバー画像の名前
 ```
