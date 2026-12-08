@@ -1,4 +1,5 @@
-//! ローカル画面の CD 取り込みの API（盤の一覧・詳細・下書き・照会・ジャケット・取り込み直し・取り消し・排出）。
+//! ローカル画面の CD 取り込みの API（盤の一覧・詳細・下書き・照会・ジャケット・取り込み直し・再照合・
+//! 取り消し・排出）。
 //! どれも `guard` の内側（セッション Cookie と、変更は CSRF の検査を通ったもの）にある。
 //! 照会とジャケットの写像はサーバの `/api/cd/lookup`・`/api/cd/cover/{release_id}` と同じ
 
@@ -61,6 +62,7 @@ fn manager_error(e: &ManagerError) -> Response {
         ManagerError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
         ManagerError::Store(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         ManagerError::Drive(_) => (StatusCode::INTERNAL_SERVER_ERROR, "drive"),
+        ManagerError::Recheck(_) => (StatusCode::INTERNAL_SERVER_ERROR, "recheck_failed"),
     };
     error(status, code, Some(e.to_string()))
 }
@@ -376,6 +378,21 @@ pub async fn rerip(State(s): State<Arc<UiState>>, Path(raw): Path<String>) -> Re
     };
     match m.rerip(&id).await {
         Ok(new) => (StatusCode::ACCEPTED, Json(serde_json::json!({ "id": new }))).into_response(),
+        Err(e) => manager_error(&e),
+    }
+}
+
+/// `POST /api/local/discs/{id}/recheck` → 200 `{ outcome, ... }`（盤なしで照合し直す。終わるまで待つ）。
+/// 吸い出し中・再照合中は 409 busy、取り込みが終わっていない盤は 409 not_done
+pub async fn recheck(State(s): State<Arc<UiState>>, Path(raw): Path<String>) -> Response {
+    let Some(m) = rips(&s) else {
+        return cd_unavailable(&s);
+    };
+    let Some(id) = DiscId::parse(&raw) else {
+        return not_found();
+    };
+    match m.recheck(&id).await {
+        Ok(out) => Json(out).into_response(),
         Err(e) => manager_error(&e),
     }
 }

@@ -31,7 +31,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::events::{summary_of, DriveView, LocalEvent};
-use super::pipeline::{rip_disc, PipelineEnv, PipelineParts};
+use super::pipeline::{rip_disc, PipelineEnv, PipelineError, PipelineParts};
+use super::recheck::{recheck, RecheckOutcome};
 use super::store::{DiscId, NewDisc, StagingStore};
 use crate::tools::{ToolInfo, ToolReport};
 
@@ -49,6 +50,7 @@ pub type FreeBytes = Arc<dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync>;
 
 const NOT_AUDIO: &str = "音楽 CD ではありません";
 const POWER_REASON: &str = "spindle-agent が CD を取り込んでいます";
+const RECHECK_POWER_REASON: &str = "spindle-agent が取り込んだ CD を照合し直しています";
 
 pub struct ManagerConfig {
     pub drive: Arc<dyn Drive>,
@@ -82,6 +84,8 @@ pub enum ManagerError {
     Store(crate::Error),
     #[error("ドライブを扱えません: {0}")]
     Drive(DriveError),
+    #[error("照合し直せません: {0}")]
+    Recheck(PipelineError),
 }
 
 impl From<crate::Error> for ManagerError {
@@ -121,6 +125,8 @@ struct Inner {
     blocked: Option<String>,
     known_disc: Option<DiscId>,
     ripping: Option<Running>,
+    /// 再照合中の盤（吸い出しと同じ「同時に 1 つ」の枠。盤の入れ替えは見ない）
+    rechecking: Option<DiscId>,
     offset: Option<(i32, OffsetSource)>,
     /// 最後に流した帯（同じなら流さない）
     view: DriveView,
@@ -190,6 +196,7 @@ impl RipManager {
                 blocked: None,
                 known_disc: None,
                 ripping: None,
+                rechecking: None,
                 offset: None,
                 view: DriveView {
                     state: DriveState::Unknown,
@@ -242,16 +249,81 @@ impl RipManager {
         lock(&self.inner).view.clone()
     }
 
-    /// 吸い出し中の盤（計画 5 の送信が `Busy` を返すのに使う）
+    /// 吸い出し中・再照合中の盤（計画 5 の送信が `Busy` を返すのに使う）
     pub fn busy_disc(&self) -> Option<DiscId> {
-        lock(&self.inner).ripping.as_ref().map(|r| r.id.clone())
+        let inner = lock(&self.inner);
+        inner
+            .ripping
+            .as_ref()
+            .map(|r| r.id.clone())
+            .or_else(|| inner.rechecking.clone())
+    }
+
+    /// 取り込み済みの盤を盤なしで照合し直す（[`recheck`]）。吸い出しと同じ「同時に 1 つ」の枠を取り、
+    /// 取られていれば `Busy`。照合し直しはタスクで走らせるので、呼び出し側（HTTP の要求）が途中で
+    /// 切れても止まらない（`wait_idle` が待つ）
+    pub async fn recheck(&self, id: &DiscId) -> Result<RecheckOutcome, ManagerError> {
+        let me = self.me.upgrade().ok_or(ManagerError::Busy)?;
+        let store = Arc::clone(&self.cfg.pipeline.store);
+        let exists = {
+            let (store, id) = (Arc::clone(&store), id.clone());
+            tokio::task::spawn_blocking(move || store.disc_dir(&id).is_dir())
+                .await
+                .map_err(|e| ManagerError::Store(joined(e).into()))?
+        };
+        if !exists {
+            return Err(ManagerError::NotFound);
+        }
+        let env = self.cfg.pipeline.env()?;
+        {
+            // tick・rerip と同じ鍵の中で枠を取る（取った後に吸い出しが始まらない）
+            let _op = self.op.lock().await;
+            let mut inner = lock(&self.inner);
+            if inner.ripping.is_some() || inner.rechecking.is_some() {
+                return Err(ManagerError::Busy);
+            }
+            inner.rechecking = Some(id.clone());
+        }
+        let slot = RecheckSlot(Arc::clone(&me));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let lookup = Arc::clone(&self.cfg.lookup);
+        let task_id = id.clone();
+        let handle = tokio::spawn(async move {
+            let res = {
+                let _power = crate::sleep::hold(RECHECK_POWER_REASON)
+                    .map_err(|e| eprintln!("警告: {e}（スリープを止めずに照合し直します）"))
+                    .ok();
+                recheck(&env, lookup, &task_id, CancellationToken::new()).await
+            };
+            emit_disc(&env, &task_id).await;
+            drop(slot);
+            // 受け手（HTTP の要求）が先に切れていれば捨てる
+            let _ = tx.send(res);
+        });
+        {
+            let mut tasks = lock(&self.tasks);
+            tasks.retain(|h| !h.is_finished());
+            tasks.push(handle);
+        }
+        let res = rx.await.map_err(|_| {
+            ManagerError::Store(
+                std::io::Error::other("照合し直しのタスクが異常終了しました").into(),
+            )
+        })?;
+        res.map_err(|e| match e {
+            PipelineError::NotDone => ManagerError::NotDone,
+            other => ManagerError::Recheck(other),
+        })
     }
 
     /// 今の盤を新しい盤としてもう一度取り込む（`from` は残す）。今の盤の TOC が `from` と同じときだけ
     pub async fn rerip(&self, from: &DiscId) -> Result<DiscId, ManagerError> {
         let _op = self.op.lock().await;
-        if lock(&self.inner).ripping.is_some() {
-            return Err(ManagerError::Busy);
+        {
+            let inner = lock(&self.inner);
+            if inner.ripping.is_some() || inner.rechecking.is_some() {
+                return Err(ManagerError::Busy);
+            }
         }
         let store = Arc::clone(&self.cfg.pipeline.store);
         let old = {
@@ -376,6 +448,10 @@ impl RipManager {
                 if r.toc != ctdb {
                     r.disturbed = true;
                 }
+                return;
+            }
+            // 再照合中は始めない（扱った TOC にもしない。終われば次の周回で判断する）
+            if inner.rechecking.is_some() {
                 return;
             }
             if inner.handled.as_deref() == Some(ctdb.as_str()) {
@@ -617,6 +693,16 @@ impl RipManager {
             inner.view = view.clone();
             self.cfg.pipeline.events.send(LocalEvent::Drive(view));
         }
+    }
+}
+
+/// 再照合の枠。落としたら（タスクが終わった・異常終了した）枠を空けて帯を流し直す
+struct RecheckSlot(Arc<RipManager>);
+
+impl Drop for RecheckSlot {
+    fn drop(&mut self) {
+        lock(&self.0.inner).rechecking = None;
+        self.0.publish();
     }
 }
 

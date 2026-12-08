@@ -495,12 +495,26 @@ async fn cover_upstream_failure_is_502() {
 
 #[cfg(feature = "fake")]
 fn fake_manager(paths: &Paths, store: Arc<StagingStore>, events: EventBus) -> Arc<RipManager> {
+    use spindle_cd::fake::{self, FakeReader};
+    fake_manager_with(
+        paths,
+        store,
+        events,
+        Arc::new(FakeReader::new(vec![fake::bytes(&fake::truth())])),
+    )
+}
+
+#[cfg(feature = "fake")]
+fn fake_manager_with(
+    paths: &Paths,
+    store: Arc<StagingStore>,
+    events: EventBus,
+    reader: Arc<dyn spindle_cd::rip::DiscReader>,
+) -> Arc<RipManager> {
     use spindle_agent::rips::manager::ManagerConfig;
     use spindle_agent::rips::pipeline::PipelineParts;
     use spindle_cd::device::DriveState;
-    use spindle_cd::fake::{self, FakeLookup, FakeReader, MemStore, ScriptedDrive};
-    use spindle_cd::rip::DiscReader;
-    let reader: Arc<dyn DiscReader> = Arc::new(FakeReader::new(vec![fake::bytes(&fake::truth())]));
+    use spindle_cd::fake::{self, FakeLookup, MemStore, ScriptedDrive};
     RipManager::new(ManagerConfig {
         drive: Arc::new(ScriptedDrive::new(
             DriveState::DiscOk,
@@ -566,4 +580,105 @@ async fn cancel_without_rip_is_409_not_ripping() {
     let v = json(res).await;
     assert!(v["drive"].is_object(), "{v}");
     assert!(v["cd_unavailable"].is_null(), "{v}");
+}
+
+/// マネージャつきの画面
+#[cfg(feature = "fake")]
+fn env_with_manager(reader: Arc<dyn spindle_cd::rip::DiscReader>) -> (Env, Arc<RipManager>) {
+    let e = env();
+    let m = fake_manager_with(
+        &e.state.paths,
+        Arc::clone(&e.state.store),
+        e.state.events.clone(),
+        reader,
+    );
+    let state = Arc::new(UiState {
+        port: e.state.port,
+        session: e.state.session.clone(),
+        catalog: CatalogStore::new(&e.state.paths.state_dir),
+        paths: e.state.paths.clone(),
+        refresh_lock: Arc::default(),
+        login_lock: Arc::default(),
+        server_factory: Box::new(|| -> spindle_agent::Result<Box<dyn Server>> {
+            Err(Error::Stop("サーバに繋がない試験".to_owned()))
+        }),
+        cloudflared: "cloudflared".into(),
+        store: Arc::clone(&e.state.store),
+        rips: Some(Arc::clone(&m)),
+        events: e.state.events.clone(),
+        musicbrainz: None,
+        coverart: None,
+        tools: tools(true, true),
+        settings: Arc::new(RipSettingsStore::new(&e.state.paths.state_dir)),
+        progress: Arc::default(),
+    });
+    (
+        Env {
+            _dir: e._dir,
+            state,
+        },
+        m,
+    )
+}
+
+/// 取り消されるまで読み終えない
+#[cfg(feature = "fake")]
+struct HangingReader;
+
+#[cfg(feature = "fake")]
+impl spindle_cd::rip::DiscReader for HangingReader {
+    fn read<'a>(
+        &'a self,
+        _toc: &'a Toc,
+        _out: &'a std::path::Path,
+        _progress: &'a (dyn Fn(u64, u64) + Send + Sync),
+        token: &'a tokio_util::sync::CancellationToken,
+    ) -> spindle_cd::BoxFuture<
+        'a,
+        Result<Vec<spindle_cd::riplog::TrackRead>, spindle_cd::rip::RipError>,
+    > {
+        Box::pin(async move {
+            token.cancelled().await;
+            Err(spindle_cd::rip::RipError::Cancelled)
+        })
+    }
+}
+
+#[cfg(feature = "fake")]
+#[tokio::test]
+async fn recheck_not_done_is_409() {
+    let (e, _m) = env_with_manager(Arc::new(HangingReader));
+    // 作ったばかりの盤は Reading（取り込みが終わっていない）
+    let id = make_disc(&e);
+    let res = send(&e, post(&e, &format!("/api/local/discs/{id}/recheck"))).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(json(res).await["error"], "not_done");
+    // 無い盤は 404
+    let res = send(&e, post(&e, "/api/local/discs/0123456789abcdef/recheck")).await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[cfg(feature = "fake")]
+#[tokio::test]
+async fn recheck_busy_is_409() {
+    let (e, m) = env_with_manager(Arc::new(HangingReader));
+    let id = make_disc(&e);
+    // ドライブの盤（fake::toc）の取り込みが始まり、読み取りで止まる
+    m.tick(1_000).await;
+    let ripping = m.busy_disc().expect("取り込みが始まっていない");
+    assert_ne!(ripping, id);
+    let res = send(&e, post(&e, &format!("/api/local/discs/{id}/recheck"))).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(json(res).await["error"], "busy");
+    m.cancel(&ripping).unwrap();
+    m.wait_idle().await;
+}
+
+#[tokio::test]
+async fn recheck_without_rip_manager_is_503() {
+    let e = env();
+    let id = make_disc(&e);
+    let res = send(&e, post(&e, &format!("/api/local/discs/{id}/recheck"))).await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json(res).await["error"], "cd_unavailable");
 }

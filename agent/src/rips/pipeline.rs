@@ -165,12 +165,12 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// 進捗の間引き（サーバと同じ規則）: 相か回が替わったとき・間隔が空いたとき・終わり（done >= total）は流す
 #[derive(Default)]
-struct ProgressThrottle {
+pub(crate) struct ProgressThrottle {
     last: Mutex<Option<(RipPhase, u32, Instant)>>,
 }
 
 impl ProgressThrottle {
-    fn due(&self, p: &RipProgress) -> bool {
+    pub(crate) fn due(&self, p: &RipProgress) -> bool {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         let finished = p.total > 0 && p.done >= p.total;
         let due = match &*last {
@@ -187,7 +187,7 @@ impl ProgressThrottle {
 }
 
 /// 同期のファイル操作を blocking のスレッドで回す
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> std::result::Result<T, PipelineError> + Send + 'static,
 ) -> std::result::Result<T, PipelineError> {
     tokio::task::spawn_blocking(f)
@@ -213,12 +213,28 @@ pub async fn assemble_generation(
     draft: &DraftFile,
     token: &CancellationToken,
 ) -> std::result::Result<Vec<TrackFile>, PipelineError> {
+    assemble_generation_with(env, id, generation, pcm, toc, report, draft, token, false).await
+}
+
+/// [`assemble_generation`] の本体。`crash_after_first_flac` は障害注入（最初の FLAC を世代に置いた
+/// 直後に `Error::Crash` で止める。本番は false）
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn assemble_generation_with(
+    env: &PipelineEnv,
+    id: &DiscId,
+    generation: u32,
+    pcm: &Path,
+    toc: &Toc,
+    report: &RipReport,
+    draft: &DraftFile,
+    token: &CancellationToken,
+    crash_after_first_flac: bool,
+) -> std::result::Result<Vec<TrackFile>, PipelineError> {
     let dir = env.store.artifact_dir(id, generation);
     let tmp = env.store.tmp_dir(id);
     let layout = toc
         .track_layout()
         .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
-    let record = env.store.load(id)?;
     let md5s = {
         let (pcm, layout) = (pcm.to_path_buf(), layout.clone());
         blocking(move || Ok(pcm_md5s(&pcm, &layout)?)).await?
@@ -291,6 +307,9 @@ pub async fn assemble_generation(
             samples: len,
             size,
         });
+        if crash_after_first_flac && tracks.len() == 1 {
+            return Err(Error::Crash("AfterFirstFlac".into()).into());
+        }
         env.events.send(LocalEvent::Progress {
             disc: id.clone(),
             progress: RipProgress {
@@ -306,7 +325,23 @@ pub async fn assemble_generation(
     if token.is_cancelled() {
         return Err(PipelineError::Cancelled);
     }
+    write_companions(env, id, &dir, toc, report, draft).await?;
+    Ok(tracks)
+}
 
+/// 世代のディレクトリ `dir` に rip.log・disc.cue・disc.toc・spindle-inbox.json を書く（FLAC の名前は
+/// TOC から。サーバの place_disc と同じ描き方）
+pub(crate) async fn write_companions(
+    env: &PipelineEnv,
+    id: &DiscId,
+    dir: &Path,
+    toc: &Toc,
+    report: &RipReport,
+    draft: &DraftFile,
+) -> std::result::Result<(), PipelineError> {
+    let record = env.store.load(id)?;
+    let files = track_file_names(toc);
+    let dir = dir.to_path_buf();
     // 同梱ファイル（サーバの place_disc と同じ描き方。タイトルの空欄は Track NN）
     let meta = draft.metadata.with_placeholder_titles();
     let states: Vec<&str> = (0..files.len())
@@ -349,8 +384,7 @@ pub async fn assemble_generation(
         std::fs::write(dir.join(SIDECAR_NAME), side)?;
         Ok(())
     })
-    .await?;
-    Ok(tracks)
+    .await
 }
 
 /// 盤を吸い、照合し、FLAC にしてステージングの新しい世代として確定する（モジュールの説明を見よ）。

@@ -99,6 +99,7 @@ pub fn router(state: Arc<UiState>) -> Router {
         .route("/api/local/discs/{id}", get(rips_api::disc))
         .route("/api/local/discs/{id}/draft", put(rips_api::put_draft))
         .route("/api/local/discs/{id}/rerip", post(rips_api::rerip))
+        .route("/api/local/discs/{id}/recheck", post(rips_api::recheck))
         .route("/api/local/discs/{id}/cancel", post(rips_api::cancel))
         .route("/api/local/drive/eject", post(rips_api::eject))
         .route("/api/local/cd/lookup", post(rips_api::lookup))
