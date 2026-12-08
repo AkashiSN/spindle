@@ -1980,6 +1980,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "spindle-cd",
  "tempfile",
  "thiserror",
  "tokio",

@@ -33,7 +33,8 @@ const USAGE: &str = "使い方:
   spindle-agent status
   spindle-agent resolve <op_id> (--delete-track <persistent_id> | --no-copy-created)
   spindle-agent abandon
-  spindle-agent ui [--port <N>] [--no-open]";
+  spindle-agent ui [--port <N>] [--no-open]
+  spindle-agent drive [--eject]";
 
 enum Command {
     Pair {
@@ -52,6 +53,9 @@ enum Command {
     Ui {
         port: Option<u16>,
         open: bool,
+    },
+    Drive {
+        eject: bool,
     },
 }
 
@@ -83,6 +87,8 @@ fn parse(args: &[String]) -> Option<Command> {
         ["status"] => Some(Command::Status),
         ["abandon"] => Some(Command::Abandon),
         ["ui", tail @ ..] => parse_ui(tail),
+        ["drive"] => Some(Command::Drive { eject: false }),
+        ["drive", "--eject"] => Some(Command::Drive { eject: true }),
         ["resolve", op_id, "--delete-track", pid] => Some(Command::Resolve {
             op_id: (*op_id).to_owned(),
             choice: Resolution::DeleteTrack((*pid).to_owned()),
@@ -300,6 +306,57 @@ fn paired_server(paths: &Paths) -> Result<HttpServer> {
     HttpServer::new(&info.url, info.insecure_http, token)
 }
 
+/// `drive [--eject]`: Mac の光学ドライブの状態を出す（確認用）か、排出する
+#[cfg(target_os = "macos")]
+fn drive_cmd(paths: &Paths, eject: bool) -> Result<()> {
+    use spindle_cd::device::Drive;
+    use spindle_cd::macdrive::MacDrive;
+
+    let drive = MacDrive::new();
+    if eject {
+        drive.eject().map_err(|e| Error::Stop(e.to_string()))?;
+        println!("排出しました");
+        return Ok(());
+    }
+    let offset = match drive.model().map_err(|e| Error::Stop(e.to_string()))? {
+        Some(model) => drive_offset(paths, &model),
+        None => None,
+    };
+    let text =
+        spindle_agent::drive::report(&drive, offset).map_err(|e| Error::Stop(e.to_string()))?;
+    print!("{text}");
+    Ok(())
+}
+
+/// AccurateRip の表から型番のオフセットを引く。ネットワークなどで取れなければ None（止めない）
+#[cfg(target_os = "macos")]
+fn drive_offset(paths: &Paths, model: &str) -> Option<i32> {
+    use spindle_cd::driveoffsets::{DriveOffsetTable, TABLE_NAME};
+
+    let dir = paths.state_dir.join("cd");
+    std::fs::create_dir_all(&dir).ok()?;
+    let ua = format!(
+        "spindle-agent/{} ( https://github.com/AkashiSN/spindle )",
+        env!("CARGO_PKG_VERSION")
+    );
+    let table = DriveOffsetTable::new(
+        "http://www.accuraterip.com/accuraterip/",
+        &ua,
+        dir.join(TABLE_NAME),
+    )
+    .ok()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(table.lookup(model)).map(|e| e.offset)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn drive_cmd(_paths: &Paths, _eject: bool) -> Result<()> {
+    Err(Error::Stop("drive は Mac だけで使えます".to_owned()))
+}
+
 fn run(cmd: Command) -> Result<()> {
     let paths = Paths::from_env()?;
     let music = open_music();
@@ -356,6 +413,7 @@ fn run(cmd: Command) -> Result<()> {
             let server = paired_server(&paths)?;
             sync::abandon(&music, &server, &paths, &fp, &mut ui)
         }
+        Command::Drive { eject } => drive_cmd(&paths, eject),
         Command::Ui { port, open } => {
             let p = paths.clone();
             spindle_agent::ui::run_ui(
@@ -420,5 +478,20 @@ mod tests {
         assert_eq!(ui(&["ui", "--port", "1", "--port", "2"]), None);
         assert_eq!(ui(&["ui", "--no-open", "--no-open"]), None);
         assert_eq!(ui(&["ui", "x"]), None);
+    }
+
+    fn drive(args: &[&str]) -> Option<bool> {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        match parse(&args)? {
+            Command::Drive { eject } => Some(eject),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn parses_drive_options() {
+        assert_eq!(drive(&["drive"]), Some(false));
+        assert_eq!(drive(&["drive", "--eject"]), Some(true));
+        assert_eq!(drive(&["drive", "--bogus"]), None);
     }
 }

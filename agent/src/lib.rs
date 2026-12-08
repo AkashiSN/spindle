@@ -8,6 +8,7 @@ pub mod adopt;
 pub mod batch;
 pub mod catalog;
 pub mod ctx;
+pub mod drive;
 pub mod exec;
 pub mod failpoint;
 pub mod local;

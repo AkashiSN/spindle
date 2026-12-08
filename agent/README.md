@@ -112,12 +112,14 @@ spindle-agent pair --adopt <URL> <コード> [--insecure-http]
 spindle-agent status
 spindle-agent resolve <op_id> (--delete-track <persistent_id> | --no-copy-created)
 spindle-agent abandon
+spindle-agent drive [--eject]
 ```
 
 - `pair --adopt`: サーバの DB を失った後、この Mac の保存先を新しい登録へ引き継ぎます（上記）
 - `status`: 登録状況と、保留中の操作を表示します
 - `resolve`: 保留した追加の操作を解決します。`sync` が表示した候補を見て、`--delete-track` でその曲を spindle の複製として消すか、複製は作られなかったときに `--no-copy-created` で add の意図を捨てます
 - `abandon`: 開いている計画を破棄します。保留中の操作が無いときだけ送れます
+- `drive`: Mac の光学ドライブの状態・型番・AccurateRip の表のオフセット・TOC・MusicBrainz Disc ID・ISRC・MCN を表示します（確認用）。`--eject` で排出します
 
 ## 置き場所
 
