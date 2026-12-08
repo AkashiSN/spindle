@@ -96,6 +96,9 @@ pub struct MacRipState {
     /// 呼ぶ。本番は None
     #[doc(hidden)]
     pub before_lock: Option<BeforeLockHook>,
+    /// 試験用: `GET /api/inbox` が件の提案を作った直後（サイドカーを読んだ後）に呼ぶ。本番は None
+    #[doc(hidden)]
+    pub after_propose: Option<BeforeLockHook>,
 }
 
 /// [`MacRipState::before_lock`] の型
@@ -156,6 +159,7 @@ impl AppState {
             cfg,
             verifier,
             before_lock: None,
+            after_propose: None,
         }));
         self
     }
@@ -169,6 +173,22 @@ impl AppState {
                 cfg: m.cfg.clone(),
                 verifier: m.verifier.clone(),
                 before_lock: Some(hook),
+                after_propose: m.after_propose.clone(),
+            }));
+        }
+        self
+    }
+
+    /// 試験用: [`MacRipState::after_propose`] を差す（[`AppState::with_macrip`] の後に呼ぶ。無ければ何もしない）
+    #[doc(hidden)]
+    pub fn with_macrip_after_propose(mut self, hook: BeforeLockHook) -> Self {
+        if let Some(m) = self.macrip.take() {
+            self.macrip = Some(Arc::new(MacRipState {
+                locks: m.locks.clone(),
+                cfg: m.cfg.clone(),
+                verifier: m.verifier.clone(),
+                before_lock: m.before_lock.clone(),
+                after_propose: Some(hook),
             }));
         }
         self

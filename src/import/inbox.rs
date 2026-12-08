@@ -560,6 +560,9 @@ pub struct Proposed {
     pub warnings: Vec<String>,
     /// CD の件（サイドカーに `rip`）の照会の材料。承認画面が MusicBrainz を引き直すのに使う（P4-21）
     pub lookup: Option<RipLookup>,
+    /// 提案を作るのに読んだサイドカー（読めなければ None）。件の表示（アップロードの記録・Mac の版）は
+    /// これから作り、読み直さない（Mac の下書きの版と中身が別々の読みで食い違わないように）
+    pub sidecar: Option<Sidecar>,
 }
 
 /// 承認画面から `POST /api/cd/lookup` を引き直す材料（P4-21）。CD 画面の照会と同じ入力
@@ -703,7 +706,16 @@ pub fn propose(
             Err(_) => None,
         }
     };
-    if let Some(name) = sidecar.as_ref().and_then(|s| s.category.as_deref()) {
+    // Mac から送った件の category は Mac の下書き（apply_mac_draft）が決める（サイドカーの category は同じ値の写し。
+    // 語彙に無いときの警告を二重に出さない）
+    let from_mac = sidecar
+        .as_ref()
+        .is_some_and(|s| s.rip.is_some() && s.mac.is_some());
+    if let Some(name) = sidecar
+        .as_ref()
+        .filter(|_| !from_mac)
+        .and_then(|s| s.category.as_deref())
+    {
         let key = canonical_key(name);
         match categories.iter().find(|(_, n)| canonical_key(n) == key) {
             Some((_, n)) => draft.category = Some(n.clone()),
@@ -806,6 +818,7 @@ pub fn propose(
         same_titles,
         warnings,
         lookup,
+        sidecar,
     })
 }
 

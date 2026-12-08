@@ -5,7 +5,8 @@
 #![cfg(target_os = "linux")]
 
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -740,7 +741,11 @@ fn req(method: Method, uri: &str) -> axum::http::request::Builder {
 
 impl App {
     async fn new() -> Self {
-        let env = env();
+        Self::new_with(env(), None).await
+    }
+
+    /// `after_propose` があれば、`GET /api/inbox` が件の提案を作った直後に呼ばせる
+    async fn new_with(env: Env, after_propose: Option<spindle::api::BeforeLockHook>) -> Self {
         let db = Arc::new(Db::open(&env.dir.path().join("spindle.db")).unwrap());
         let config = Arc::new(Config::parse(EXAMPLE).unwrap());
         let mode = auth::bootstrap(&db, Some("correct horse".to_owned()))
@@ -757,6 +762,10 @@ impl App {
                     Arc::new(spindle::import::macrip::verify_file),
                 ),
             );
+        let state = match after_propose {
+            Some(h) => state.with_macrip_after_propose(h),
+            None => state,
+        };
         let mut app = Self {
             router: api::router(state),
             db,
@@ -906,4 +915,132 @@ async fn inbox_list_shows_mac_origin() {
         v["items"][0]["mac_rip"],
         serde_json::json!({ "host": "mbp", "drive": DRIVE, "draft_rev": 1 })
     );
+}
+
+/// 一覧の提案（版 1 の中身）を作った直後に Mac が版 2 を書いても、一覧の版は中身と同じ 1 回の読みから出す
+/// （版 2 と版 1 の中身を組み合わせて返すと、その画面からの approve?draft_rev=2 が Mac の更新を上書きする）
+#[tokio::test(flavor = "multi_thread")]
+async fn list_rev_matches_proposal_when_mac_writes_between() {
+    require_flac!();
+    let e = env();
+    let armed = Arc::new(AtomicBool::new(false));
+    let result: Arc<Mutex<Option<DraftOutcome>>> = Arc::default();
+    let hook = {
+        let (inbox, armed, result) = (e.inbox.clone(), armed.clone(), result.clone());
+        Arc::new(move || {
+            if !armed.swap(false, Ordering::SeqCst) {
+                return;
+            }
+            // Mac の更新（行の無い DB でも公開先のディレクトリと mac で承認待ちと読む）
+            let r = read_receipt(&inbox, RIP).unwrap().unwrap();
+            let conn = open_memory_connection().unwrap();
+            let out = update_mac_draft(&conn, &inbox, DEV, &r, &upd(1, edited()));
+            *result.lock().unwrap() = out.ok();
+        }) as spindle::api::BeforeLockHook
+    };
+    let app = App::new_with(e, Some(hook)).await;
+    let item = published_item(&app.env, &app.db).await;
+    armed.store(true, Ordering::SeqCst);
+    let v = app.list().await;
+    assert_eq!(
+        *result.lock().unwrap(),
+        Some(DraftOutcome::Updated { rev: 2 })
+    );
+    let shown = v["items"][0]["proposal"].clone();
+    assert_eq!(shown["tracks"][0]["title"], "曲 1", "提案は版 1 の中身");
+    assert_eq!(v["items"][0]["mac_rip"]["draft_rev"], 1, "版も同じ読みの 1");
+    let (st, body) = app.approve(item.id, "?draft_rev=1", &shown).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "draft_conflict");
+    assert_eq!(app.state(item.id).await, ItemState::Pending);
+    let v = app.list().await;
+    assert_eq!(v["items"][0]["mac_rip"]["draft_rev"], 2);
+    assert_eq!(
+        v["items"][0]["proposal"]["tracks"][0]["title"],
+        "新しい曲名"
+    );
+}
+
+/// 読めないサイドカー: 版を付けた承認は 409 で何も書かない。版の無い承認は今までどおり通す
+#[tokio::test(flavor = "multi_thread")]
+async fn approve_with_unreadable_sidecar_and_draft_rev_is_conflict() {
+    require_flac!();
+    let app = App::new().await;
+    let item = published_item(&app.env, &app.db).await;
+    let shown = app.list().await["items"][0]["proposal"].clone();
+    std::fs::write(app.env.sidecar_path(), b"{ broken").unwrap();
+    let (st, body) = app.approve(item.id, "?draft_rev=1", &shown).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "draft_conflict");
+    let id = item.id;
+    let row = app
+        .db
+        .read(move |c| dbinbox::get(c, id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, ItemState::Pending);
+    assert!(row.draft.is_none(), "DB は変わらない");
+    let (st, body) = app.approve(item.id, "", &shown).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approve_with_malformed_draft_rev_is_json_bad_request() {
+    require_flac!();
+    let app = App::new().await;
+    let item = published_item(&app.env, &app.db).await;
+    let shown = app.list().await["items"][0]["proposal"].clone();
+    let (st, body) = app.approve(item.id, "?draft_rev=abc", &shown).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "bad_request");
+    assert!(body["message"].is_string());
+    assert_eq!(app.state(item.id).await, ItemState::Pending);
+}
+
+/// 承認と Mac の更新を同時に始める: どちらか一方だけが勝ち、もう一方を上書きしない
+#[tokio::test(flavor = "multi_thread")]
+async fn approve_and_mac_update_race_has_one_winner() {
+    require_flac!();
+    let (mut approved, mut updated) = (0, 0);
+    // 半分はそのまま同時に（Mac が先に着きやすい）、半分は Mac の更新を 1〜4 ms 遅らせて（承認が先に着きやすい）始め、
+    // どちらが先に書き込みのコネクションに着いても確かめる
+    for i in 0..16u64 {
+        let app = App::new().await;
+        let item = published_item(&app.env, &app.db).await;
+        let shown = app.list().await["items"][0]["proposal"].clone();
+        let ((st, body), out) = tokio::join!(app.approve(item.id, "?draft_rev=1", &shown), async {
+            if i % 2 == 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(1 + i / 2 % 4)).await;
+            }
+            update_in_tx(&app.env, &app.db, upd(1, edited())).await
+        });
+        let id = item.id;
+        let row = app
+            .db
+            .read(move |c| dbinbox::get(c, id))
+            .await
+            .unwrap()
+            .unwrap();
+        let mac = app.env.mac();
+        match (st, out) {
+            (StatusCode::ACCEPTED, DraftOutcome::ServerEdited) => {
+                approved += 1;
+                assert_eq!(row.state, ItemState::Approved);
+                assert_eq!(row.draft.as_ref().unwrap(), &shown);
+                assert_eq!(mac.draft_rev, 1, "承認の後に Mac の版は進まない");
+                assert_eq!(mac.draft, draft());
+            }
+            (StatusCode::CONFLICT, DraftOutcome::Updated { rev: 2 }) => {
+                updated += 1;
+                assert_eq!(body["error"], "draft_conflict");
+                assert_eq!(row.state, ItemState::Pending);
+                assert!(row.draft.is_none());
+                assert_eq!(mac.draft_rev, 2);
+                assert_eq!(mac.draft, edited());
+            }
+            other => panic!("両方勝つ・両方負ける組み合わせ: {other:?} {body}"),
+        }
+    }
+    eprintln!("承認が勝った {approved} 回、Mac が勝った {updated} 回");
 }
