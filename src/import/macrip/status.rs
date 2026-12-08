@@ -70,7 +70,7 @@ fn own_mac(inbox: &RootDir, rel_dir: &RelPath, g: &Generation) -> Option<MacEntr
     }
 }
 
-/// マニフェストの PCM の MD5（重複は 1 つにまとめる）
+/// マニフェストの PCM の MD5（重複は 1 つにまとめる。バインドする値の列。比べる数はファイル数）
 fn manifest_md5s(g: &Generation) -> Result<Vec<[u8; 16]>, MacRipError> {
     let mut set = BTreeSet::new();
     for f in &g.manifest.files {
@@ -90,6 +90,16 @@ fn manifest_md5s(g: &Generation) -> Result<Vec<[u8; 16]>, MacRipError> {
         set.insert(out);
     }
     Ok(set.into_iter().collect())
+}
+
+/// Library の active なトラックに、マニフェストのファイル数と同じ数の異なる `audio_md5` があるか。
+/// 同じ PCM のトラックを含む盤は数が足りず、ここでは決めない（Unconfirmed。送り直しも断る安全側）
+fn library_has_all(conn: &rusqlite::Connection, g: &Generation) -> Result<bool, MacRipError> {
+    let md5s = manifest_md5s(g)?;
+    if md5s.is_empty() {
+        return Ok(false);
+    }
+    Ok(dbinbox::active_md5_count(conn, &md5s)? == g.manifest.files.len())
 }
 
 fn resolve(
@@ -119,17 +129,15 @@ fn resolve(
         // DB を失って走査が行を pending で作り直した（DB が生きていれば書く順序によりこの組み合わせは起きない）
         Some(ItemState::Pending | ItemState::Failed) if rejected => Placement::Discarded,
         Some(ItemState::Pending | ItemState::Failed) => Placement::Pending,
-        None if rejected => Placement::Discarded,
-        // 走査の前
+        // 行が無くディレクトリが Inbox にある: 走査の前（却下を記録していれば破棄）。まだ Inbox にあるので
+        // Library に同じ音声があっても配置済みではない
+        None if dir && rejected => Placement::Discarded,
         None if dir => Placement::Pending,
-        None => {
-            let md5s = manifest_md5s(g)?;
-            if !md5s.is_empty() && dbinbox::active_md5_count(conn, &md5s)? == md5s.len() {
-                Placement::Placed
-            } else {
-                Placement::Unconfirmed
-            }
-        }
+        // 行もディレクトリも無い: Library の証拠を rejected_at より先に見る（DB を失った後の走査で
+        // 作り直された行が承認・配置され、行が期限で消えた盤を破棄と読まない）
+        None if library_has_all(conn, g)? => Placement::Placed,
+        None if rejected => Placement::Discarded,
+        None => Placement::Unconfirmed,
     };
     Ok(Resolved {
         placement,
@@ -243,30 +251,49 @@ pub fn note_rejection_locked(
     rejected: bool,
     now: i64,
 ) -> Result<(), MacRipError> {
+    set_rejected_at(inbox, guard, generation, now, |at| {
+        if rejected {
+            // 前の却下の時刻は保つ（同じ却下の記録のし直し）
+            at.get_or_insert(now);
+        } else {
+            *at = None;
+        }
+    })
+    .map(|_| ())
+}
+
+/// 鍵の中で世代 `generation` の `rejected_at` を `f` で変え、必ず書いて `seq` を上げる。
+/// 変える前の値を返す（受信記録・世代が無ければ `None`。そのとき世代には触れない）
+fn set_rejected_at(
+    inbox: &RootDir,
+    guard: &ReceiptGuard<'_>,
+    generation: u32,
+    now: i64,
+    f: impl FnOnce(&mut Option<i64>),
+) -> Result<Option<i64>, MacRipError> {
     let rip_id = guard.rip_id().to_string();
     guard.update(inbox, true, |cur| {
         let Some(r) = cur.as_mut() else {
             tracing::warn!(rip_id, generation, "却下を記録する受信記録が無い");
-            return Ok(());
+            return Ok(None);
         };
+        r.updated_at = now;
         match r
             .generations
             .iter_mut()
             .find(|g| g.generation == generation)
         {
             Some(g) => {
-                if rejected {
-                    // 前の却下の時刻は保つ（同じ却下の記録のし直し）
-                    g.rejected_at.get_or_insert(now);
-                } else {
-                    g.rejected_at = None;
-                }
+                let before = g.rejected_at;
+                f(&mut g.rejected_at);
                 g.updated_at = now;
+                Ok(before)
             }
-            None => tracing::warn!(rip_id, generation, "却下を記録する世代が受信記録に無い"),
+            None => {
+                tracing::warn!(rip_id, generation, "却下を記録する世代が受信記録に無い");
+                Ok(None)
+            }
         }
-        r.updated_at = now;
-        Ok(())
     })
 }
 
@@ -288,7 +315,11 @@ pub fn note_rejection(
 /// `transition` は DB の遷移（CAS）を行い、結果と「遷移したか」を返す（`Handle::block_on` で DB を待つ）。
 ///
 /// - 却下・破棄の要求: 遷移 → 遷移したら `rejected_at` を入れる
-/// - 再開: `rejected_at` を消す → 遷移（遷移しなかったときに消えたままでも、行が rejected なら問い合わせが補う）
+/// - 再開: `rejected_at` を消す → 遷移。遷移しなかった（CAS が外れた・件が無い・DB の失敗）なら、鍵を持ったまま
+///   消す前の値に戻す（戻す前に止まっても、行が rejected なら問い合わせが補う）
+///
+/// 遷移してよいか（今の状態）は `transition` の CAS が鍵の中で決める。呼び出し側は鍵の前に状態で絞らない
+/// （鍵の前に読んだ状態で受信記録を飛ばすと、鍵の外の CAS と鍵の中の却下が行き違う）
 pub fn transition_with_rejection<T>(
     inbox: &RootDir,
     locks: &MacRipLocks,
@@ -306,8 +337,26 @@ pub fn transition_with_rejection<T>(
             }
             Ok(out)
         } else {
-            note_rejection_locked(inbox, guard, generation, false, now)?;
-            Ok(transition()?.0)
+            let before = set_rejected_at(inbox, guard, generation, now, |at| *at = None)?;
+            let restore = || -> Result<(), MacRipError> {
+                if before.is_some() {
+                    set_rejected_at(inbox, guard, generation, now, |at| *at = before)?;
+                }
+                Ok(())
+            };
+            match transition() {
+                Ok((out, true)) => Ok(out),
+                Ok((out, false)) => {
+                    restore()?;
+                    Ok(out)
+                }
+                Err(e) => {
+                    if let Err(r) = restore() {
+                        tracing::warn!(rip_id, generation, error = %r, "再開の失敗の後に rejected_at を戻せない（問い合わせが補う）");
+                    }
+                    Err(e)
+                }
+            }
         }
     })
 }

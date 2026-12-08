@@ -29,10 +29,10 @@ use spindle::db::{open_memory_connection, Db};
 use spindle::domain::relpath::{canonical_key, RelPath};
 use spindle::fsroot::RootDir;
 use spindle::import::macrip::{
-    begin_with, note_rejection, publish_generation, published_state, query_status, read_receipt,
-    receive_chunk, rip_status, transition_with_rejection, with_receipt, BeginOutcome, FileRecord,
-    FileState, Generation, MacRipError, MacRipLocks, Placement, PublishOutcome, Published, Receipt,
-    RECEIPT_VERSION,
+    begin_with, note_rejection, note_rejection_locked, publish_generation, published_state,
+    query_status, read_receipt, receive_chunk, rip_status, transition_with_rejection, with_receipt,
+    with_rejection_lock, BeginOutcome, FileRecord, FileState, Generation, MacRipError, MacRipLocks,
+    Placement, PublishOutcome, Published, Receipt, RECEIPT_VERSION,
 };
 use spindle::import::sidecar::{MacEntry, RipEntry, Sidecar};
 use spindle_cd::sendproto::{
@@ -257,7 +257,22 @@ impl Env {
     /// 世代 1 を公開済みにした受信記録を作る（`target_confirmed`・`rejected_at` を指定）。
     /// `sidecar` が Some なら公開先のディレクトリを作り、その rip_id の `mac` を持つサイドカーを置く
     fn seed(&self, target_confirmed: bool, rejected_at: Option<i64>, sidecar: Option<&str>) {
-        let m = manifest(&fake_bytes());
+        self.seed_with(
+            manifest(&fake_bytes()),
+            target_confirmed,
+            rejected_at,
+            sidecar,
+        );
+    }
+
+    /// [`Env::seed`] のマニフェストを指定する版
+    fn seed_with(
+        &self,
+        m: RipManifest,
+        target_confirmed: bool,
+        rejected_at: Option<i64>,
+        sidecar: Option<&str>,
+    ) {
         with_receipt(&self.inbox, &self.locks, RIP, |cur| {
             *cur = Some(Receipt {
                 version: RECEIPT_VERSION,
@@ -1070,4 +1085,145 @@ async fn reject_without_macrip_state_leaves_receipt() {
     );
     assert_eq!(app.env.rejected_at(), None);
     assert_eq!(app.env.receipt().seq, seq);
+}
+
+// ------------------------------------------------------------------ 修正 1 回目
+
+/// 同じ PCM のトラックを含む盤は、Library にその音声があってもファイル数に足りないので Placed にしない
+/// （Unconfirmed。送り直しも断る安全側）
+#[test]
+fn placed_requires_one_distinct_md5_per_file() {
+    let e = env();
+    let mut m = manifest(&fake_bytes());
+    m.files[1].pcm_md5 = m.files[0].pcm_md5.clone();
+    m.content_sha256 = content_sha256(&m.toc, &m.files);
+    e.seed_with(m, true, None, None);
+    let conn = open_memory_connection().unwrap();
+    insert_track(&conn, 1, pcm_md5(0), None);
+    insert_track(&conn, 2, pcm_md5(0), None);
+    let s = e.status(&conn);
+    assert_eq!(s.state, ServerRipState::Unconfirmed);
+    assert!(!s.can_resend);
+    assert_eq!(e.placement(&conn), Placement::Unconfirmed);
+}
+
+/// 行もディレクトリも無いとき、Library の証拠を rejected_at より先に見る（DB を失った後の走査で
+/// 作り直された行を承認・配置し、行が期限で消えた盤を破棄と読まない）。ディレクトリがまだ Inbox にあれば
+/// 配置済みではないので rejected_at で破棄
+#[test]
+fn library_evidence_wins_over_rejected_at_without_row() {
+    let e = env();
+    e.seed(true, Some(NOW), None);
+    let conn = open_memory_connection().unwrap();
+    assert_eq!(e.status(&conn).state, ServerRipState::Discarded);
+    insert_track(&conn, 1, pcm_md5(0), None);
+    insert_track(&conn, 2, pcm_md5(1), None);
+    let s = e.status(&conn);
+    assert_eq!(s.state, ServerRipState::Placed);
+    assert!(!s.can_resend);
+    assert_eq!(e.placement(&conn), Placement::Placed);
+
+    e.make_dir(RIP);
+    let s = e.status(&conn);
+    assert_eq!(s.state, ServerRipState::Discarded, "まだ Inbox にある");
+    assert!(s.can_resend);
+}
+
+/// 再開で rejected_at を消した後に遷移しなかった（CAS が外れた・DB の失敗）なら、鍵の中で元の値に戻す
+#[test]
+fn failed_reopen_restores_rejected_at() {
+    let e = env();
+    e.seed(true, None, Some(RIP));
+    note_rejection(&e.inbox, &e.locks, RIP, 1, true, NOW).unwrap();
+    let seq = e.receipt().seq;
+
+    let out = transition_with_rejection(&e.inbox, &e.locks, RIP, 1, false, NOW + 1, || {
+        assert_eq!(e.rejected_at(), None, "遷移の前に消す");
+        Ok(("state", false))
+    })
+    .unwrap();
+    assert_eq!(out, "state");
+    assert_eq!(e.rejected_at(), Some(NOW), "元の時刻に戻す");
+    assert!(e.receipt().seq > seq);
+
+    let r: Result<(), MacRipError> =
+        transition_with_rejection(&e.inbox, &e.locks, RIP, 1, false, NOW + 2, || {
+            Err(MacRipError::Io(std::io::Error::other("DB の失敗")))
+        });
+    assert!(matches!(r, Err(MacRipError::Io(_))));
+    assert_eq!(e.rejected_at(), Some(NOW));
+
+    // 元から無ければ戻すものも無い（遷移しなくても seq は上がる）
+    let e2 = env();
+    e2.seed(true, None, Some(RIP));
+    let seq = e2.receipt().seq;
+    transition_with_rejection(&e2.inbox, &e2.locks, RIP, 1, false, NOW, || Ok(((), false)))
+        .unwrap();
+    assert_eq!(e2.rejected_at(), None);
+    assert!(e2.receipt().seq > seq);
+}
+
+/// 再開の要求が鍵の前に件を読んだ（pending）後、鍵の中で却下が確定する → 再開は鍵を待ち、鍵の中の CAS で
+/// rejected → pending に遷移し、受信記録の rejected_at を消して seq を上げる（DB と受信記録が食い違わない）
+#[tokio::test(flavor = "multi_thread")]
+async fn reopen_racing_with_reject_stays_consistent() {
+    let app = Arc::new(App::new().await);
+    let id = app.seed(ItemState::Pending).await;
+    let handle = tokio::runtime::Handle::current();
+    let (locked_tx, locked_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+
+    // 却下 B: 鍵を取ったまま、再開 A の要求が鍵の前の読みを終えるのを待ってから、鍵の中で確定する。
+    // 確定した直後の seq を返す
+    let b = {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            with_rejection_lock(&app.env.locks, RIP, |guard| {
+                locked_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                let db = app.db.clone();
+                let moved = handle
+                    .block_on(db.transaction(move |c| {
+                        dbinbox::transition(
+                            c,
+                            id,
+                            &[ItemState::Pending],
+                            ItemState::Rejected,
+                            None,
+                            NOW,
+                        )
+                    }))
+                    .unwrap();
+                assert!(moved);
+                note_rejection_locked(&app.env.inbox, guard, 1, true, NOW)?;
+                Ok(guard.read(&app.env.inbox)?.unwrap().seq)
+            })
+            .unwrap()
+        })
+    };
+    locked_rx.recv().unwrap();
+    let a = {
+        let app = app.clone();
+        tokio::spawn(async move { app.post(&format!("/api/inbox/{id}/reopen")).await })
+    };
+    // A は鍵の前の読み（件は pending）を終えて鍵を待つ
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!a.is_finished(), "再開は鍵を待つ");
+    go_tx.send(()).unwrap();
+    let rejected_seq = tokio::task::spawn_blocking(move || b.join().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(a.await.unwrap(), StatusCode::NO_CONTENT);
+    let row = app
+        .db
+        .read(move |c| dbinbox::get(c, id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, ItemState::Pending);
+    assert_eq!(app.env.rejected_at(), None, "再開が確定したので消えている");
+    let s = app.status().await;
+    assert_eq!(s.state, ServerRipState::PendingApproval);
+    assert!(!s.can_resend);
+    assert!(s.seq > rejected_seq, "再開で seq が上がる");
 }

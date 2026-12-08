@@ -488,22 +488,18 @@ enum Transition {
     NotFound,
 }
 
-/// 件が Mac の取り込み（サイドカーに `mac` がある）なら、その rip_id と世代。
-/// `applies` が偽（今の状態では遷移しない）か、受け口が無い・件が無いなら `None`
-async fn mac_rip_of(
-    state: &AppState,
-    id: i64,
-    applies: impl Fn(&Item) -> bool,
-) -> Result<Option<(String, u32)>, ApiError> {
+/// 件が Mac の取り込み（サイドカーに `mac` がある）なら、その rip_id と世代。受け口が無い・件が無いなら `None`。
+/// 今の状態では遷移しない件でも返す（遷移してよいかは鍵の中の CAS が決める。鍵の前の状態で絞ると、
+/// 鍵の外の CAS が鍵の中の却下と行き違う）
+async fn mac_rip_of(state: &AppState, id: i64) -> Result<Option<(String, u32)>, ApiError> {
     let (Some(_), Some(inbox)) = (state.macrip.as_ref(), state.inbox.clone()) else {
         return Ok(None);
     };
+    // 鍵の前に読むのは件の rel_dir とサイドカーの mac（rip_id と世代）だけ。どちらも公開で決まり、件の
+    // 状態遷移では変わらない（mac を持たない件が後から持つことも無い）ので、鍵の前に読んでも行き違わない
     let Some(item) = state.db.read(move |c| dbinbox::get(c, id)).await? else {
         return Ok(None);
     };
-    if !applies(&item) {
-        return Ok(None);
-    }
     tokio::task::spawn_blocking(move || {
         let dir = RelPath::parse(&item.rel_dir).ok()?;
         match Sidecar::read(&inbox, &dir) {
@@ -572,17 +568,14 @@ async fn transition(
         return Ok(r);
     }
     // Mac の取り込みの件の却下・再開は受信記録にも残す（件と rip_id を知るための読みは鍵の前でよい。
-    // 遷移そのものは鍵の中の CAS）。今の状態から遷移しない件は受信記録に触れない
+    // 遷移そのものは鍵の中の CAS。CAS が外れたら却下は記録せず、再開は消した rejected_at を戻す）
     let record = match to {
         ItemState::Rejected => Some(true),
         ItemState::Pending => Some(false),
         _ => None,
     };
     let mac = match record {
-        Some(_) => {
-            let from = from.to_vec();
-            mac_rip_of(state, id, move |item| from.contains(&item.state)).await?
-        }
+        Some(_) => mac_rip_of(state, id).await?,
         None => None,
     };
     // 遷移は CAS（今の状態が `from` のどれかのときだけ）。外れたら 404 か 409 を状態で分ける。
@@ -676,10 +669,7 @@ async fn discard_cas(state: &AppState, id: i64, request: bool) -> Result<Respons
     // 破棄の要求は Mac の取り込みの件なら受信記録にも却下を残す（遷移の後）。破棄の取り消しは行を rejected に
     // 戻すだけなので受信記録に触れない（rejected_at を消すと「最後に確定した操作が却下 ⇔ rejected_at」が崩れる）
     let mac = if request {
-        mac_rip_of(state, id, |item| {
-            item.state == ItemState::Rejected && item.discard_requested_at.is_none()
-        })
-        .await?
+        mac_rip_of(state, id).await?
     } else {
         None
     };
