@@ -50,6 +50,7 @@ async fn build(with_gc: bool) -> App {
             artwork: Arc::new(ArtworkStore::new(dir.path().join("thumbs"))),
             inbox: None,
             uploads: None,
+            macrips: None,
         }));
     }
     App {

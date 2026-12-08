@@ -239,7 +239,7 @@ fn garbage_rel(id: &UploadId, path: &str) -> Option<RelPath> {
 }
 
 /// `rel` の下の通常ファイルの合計（symlink は辿らない。読めないところは数えない）
-fn tree_bytes(root: &RootDir, rel: &RelPath) -> u64 {
+pub(super) fn tree_bytes(root: &RootDir, rel: &RelPath) -> u64 {
     let mut total = 0;
     let mut stack = vec![rel.clone()];
     while let Some(p) = stack.pop() {
@@ -264,7 +264,7 @@ fn tree_bytes(root: &RootDir, rel: &RelPath) -> u64 {
 
 /// `rel` の下を深さ優先で消す（ファイル・symlink・その他は unlink、ディレクトリは中を消してから rmdir。
 /// symlink は辿らない）。消した通常ファイルのバイト数を返す。途中で失敗したらそこで止める（残りは次の GC）
-fn remove_tree(root: &RootDir, rel: &RelPath) -> Result<u64, FsError> {
+pub(super) fn remove_tree(root: &RootDir, rel: &RelPath) -> Result<u64, FsError> {
     let mut bytes = 0;
     // (パス, 中を積み終えたか)
     let mut stack = vec![(rel.clone(), false)];
@@ -474,33 +474,7 @@ fn remove_staging(
     }
     // マニフェストを最後に消す: 途中で失敗しても次の GC がまだ「捨てた」ものとして続きを消せる
     // （先に消えると壊れたものに見え、mtime からまた retention を待つ）
-    let removed = (|| -> Result<u64, FsError> {
-        let manifest = dir
-            .join(MANIFEST_NAME)
-            .map_err(|e| FsError::Io(std::io::Error::other(e)))?;
-        let mut bytes = 0;
-        for e in inbox.read_dir(Some(&dir))? {
-            if e.name.to_str() == Some(MANIFEST_NAME) {
-                continue;
-            }
-            let child = e
-                .name
-                .to_str()
-                .ok_or_else(|| FsError::Io(std::io::Error::other("UTF-8 でない名前")))
-                .and_then(|n| {
-                    dir.join(n)
-                        .map_err(|e| FsError::Io(std::io::Error::other(e)))
-                })?;
-            bytes += remove_tree(inbox, &child)?;
-        }
-        match inbox.stat(&manifest) {
-            Ok(_) => bytes += remove_tree(inbox, &manifest)?,
-            Err(FsError::NotFound) => {}
-            Err(e) => return Err(e),
-        }
-        inbox.remove_dir(&dir)?;
-        Ok(bytes)
-    })();
+    let removed = remove_dir_record_last(inbox, &dir, MANIFEST_NAME);
     Ok(match removed {
         Ok(bytes) => {
             if let Err(e) = inbox.fsync_dir(None) {
@@ -510,4 +484,39 @@ fn remove_staging(
         }
         Err(e) => Outcome::Failed(e.to_string()),
     })
+}
+
+/// `dir` の中を `record`（マニフェスト・受信記録）以外から消し、最後に `record` を消して `dir` を rmdir する。
+/// 消した通常ファイルのバイト数を返す。途中で失敗したらそこで止める（`record` が残るので、次の GC が
+/// 同じ理由で続きを消せる）
+pub(super) fn remove_dir_record_last(
+    root: &RootDir,
+    dir: &RelPath,
+    record: &str,
+) -> Result<u64, FsError> {
+    let record_path = dir
+        .join(record)
+        .map_err(|e| FsError::Io(std::io::Error::other(e)))?;
+    let mut bytes = 0;
+    for e in root.read_dir(Some(dir))? {
+        if e.name.to_str() == Some(record) {
+            continue;
+        }
+        let child = e
+            .name
+            .to_str()
+            .ok_or_else(|| FsError::Io(std::io::Error::other("UTF-8 でない名前")))
+            .and_then(|n| {
+                dir.join(n)
+                    .map_err(|e| FsError::Io(std::io::Error::other(e)))
+            })?;
+        bytes += remove_tree(root, &child)?;
+    }
+    match root.stat(&record_path) {
+        Ok(_) => bytes += remove_tree(root, &record_path)?,
+        Err(FsError::NotFound) => {}
+        Err(e) => return Err(e),
+    }
+    root.remove_dir(dir)?;
+    Ok(bytes)
 }

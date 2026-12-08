@@ -60,6 +60,7 @@ impl Env {
                 locks: locks.clone(),
                 cfg: cfg.clone(),
             }),
+            macrips: None,
         });
         Self {
             dir,

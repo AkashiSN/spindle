@@ -123,7 +123,8 @@ impl GcHandler {
             + plan.artwork_rows.len()
             + plan.artwork_dirs.len()
             + plan.inbox.len()
-            + plan.uploads.len()) as i64;
+            + plan.uploads.len()
+            + plan.macrips.len()) as i64;
         tracing::info!(
             job_id = ctx.job.id,
             tracks = plan.tracks.len(),
@@ -134,6 +135,7 @@ impl GcHandler {
             artwork_dirs = plan.artwork_dirs.len(),
             inbox = plan.inbox.len(),
             uploads = plan.uploads.len(),
+            macrips = plan.macrips.len(),
             "GC の対象を決めた"
         );
         ctx.progress(0, total).await?;
@@ -177,6 +179,12 @@ impl GcHandler {
                 ..gc::Counts::default()
             },
         };
+        done += plan.uploads.len() as i64;
+        ctx.progress(done, total).await?;
+        // Mac の取り込みの受信記録（計画 5）。鍵は main が作った 1 つの表の clone
+        summary.macrips = gc::execute_macrips_or_skip(&self.roots, &plan, &token)
+            .await
+            .map_err(map_err)?;
         ctx.progress(total, total).await?;
         gc::log_summary(&summary);
         // 期限切れのダウンロードの zip（ジョブ行の掃除より前。待ち・実行中のものは残す）

@@ -367,6 +367,11 @@ async fn main() -> anyhow::Result<()> {
             locks: upload_locks.clone(),
             cfg: state.config.upload.clone(),
         }),
+        // 受け口の API・照合係と同じ rip_id ごとの鍵の表の clone
+        macrips: Some(spindle::gc::GcMacRips {
+            locks: macrip_locks.clone(),
+            cfg: state.config.upload.clone(),
+        }),
     });
     state = state.with_gc(Arc::clone(&gc_roots));
     // MusicBrainz の照会（P2-3）。UA 必須・1 req/s
