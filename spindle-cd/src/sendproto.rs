@@ -169,7 +169,9 @@ pub struct StatusBatchResponse {
 
 /// 下書きのハッシュ。`serde_json::to_vec` の sha256（欄の順は構造体で決まる）
 pub fn draft_sha256(d: &DiscMetadata) -> String {
-    // 文字列キーだけの構造体なので直列化は失敗しない。失敗したら空入力のハッシュになるだけ
+    // 現在の `DiscMetadata` は derive の Serialize だけの構造体・文字列・整数・enum・Option・Vec で
+    // できているので直列化は失敗しない。失敗しうる型を足すときは、この関数を `Result` にして
+    // 伝える（失敗が全部「空入力のハッシュ」に潰れてはいけない）
     let bytes = serde_json::to_vec(d).unwrap_or_default();
     hex(&Sha256::digest(&bytes))
 }
@@ -242,6 +244,73 @@ mod tests {
             "{json}"
         );
         assert_eq!(serde_json::from_str::<RipStatus>(&json).unwrap(), s);
+    }
+
+    fn golden_files() -> Vec<ManifestFile> {
+        vec![
+            file("01.flac", 10, "aa", "m1"),
+            ManifestFile {
+                samples: 2000,
+                ..file("02.flac", 20, "bb", "m2")
+            },
+        ]
+    }
+
+    #[test]
+    fn content_hash_golden() {
+        let files = golden_files();
+        assert_eq!(
+            content_sha256("TOC", &files),
+            "4d6a9fb2f6fbd80a09f959e8f2b906d98e406296afceb62b76c8545fbada5481"
+        );
+        let mut more = files.clone();
+        more[1].samples = 2001;
+        assert_ne!(content_sha256("TOC", &more), content_sha256("TOC", &files));
+        let mut swapped = files.clone();
+        swapped.swap(0, 1);
+        assert_ne!(
+            content_sha256("TOC", &swapped),
+            content_sha256("TOC", &files)
+        );
+    }
+
+    fn golden_draft() -> DiscMetadata {
+        use crate::metadata::{DiscTrackMetadata, MetadataSource};
+        DiscMetadata {
+            source: MetadataSource::Manual,
+            release_id: None,
+            release_group_id: None,
+            album: "Album".into(),
+            album_artist: "Artist".into(),
+            date: Some("2020".into()),
+            label: None,
+            catalog_number: None,
+            barcode: None,
+            disc_no: 1,
+            disc_count: 1,
+            category: Some("Rock".into()),
+            tracks: vec![DiscTrackMetadata {
+                number: 1,
+                title: "T1".into(),
+                artist: String::new(),
+                mb: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn draft_hash_golden_and_stable() {
+        let d = golden_draft();
+        let h = draft_sha256(&d);
+        assert_eq!(
+            h,
+            "1eff7ffcba8304533834496fe17d69cc2c11fee24699a92914ce443a410ab33c"
+        );
+        let back: DiscMetadata = serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
+        assert_eq!(draft_sha256(&back), h);
+        let mut changed = d.clone();
+        changed.tracks[0].title = "T2".into();
+        assert_ne!(draft_sha256(&changed), h);
     }
 
     #[test]
