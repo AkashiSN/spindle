@@ -322,7 +322,7 @@ fn publish_retry_after_crash_returns_existing() {
 
 **Files:**
 - Create: `src/import/macrip/status.rs`
-- Modify: `src/db/inbox.rs`（`pub fn active_md5_count(conn: &Connection, md5s: &[[u8; 16]]) -> Result<usize>`。`?` を個数分並べたバインドで、`missing_since IS NULL` の active なトラックの異なる `audio_md5` の数）、`src/api/inbox.rs`（`reject` / `discard` の遷移が成功した後、件のサイドカーに `mac` があれば `note_rejection(.., true)`、`reopen` / `undiscard` の後は `false`）
+- Modify: `src/db/inbox.rs`（`pub fn active_md5_count(conn: &Connection, md5s: &[[u8; 16]]) -> Result<usize>`。`?` を個数分並べたバインドで、`missing_since IS NULL` の active なトラックの異なる `audio_md5` の数）、`src/api/inbox.rs`（件のサイドカーに `mac` があれば、`reject` / `discard` / `reopen` / `undiscard` を `with_rejection_lock` の中で行う: 却下・破棄の要求は DB の遷移が成功した後に `note_rejection(.., true)`、再開・破棄の取り消しは DB の遷移の前に `note_rejection(.., false)`）
 - Test: `tests/macrip_status.rs`
 
 **Interfaces:**
@@ -330,6 +330,9 @@ fn publish_retry_after_crash_returns_existing() {
   - `pub fn published_state(conn: &Connection, inbox: &RootDir, g: &Generation) -> Result<Placement, MacRipError>`
   - `pub fn rip_status(conn: &Connection, inbox: &RootDir, rip_id: &str, receipt: Option<&Receipt>) -> Result<RipStatus, MacRipError>`
   - `pub fn note_rejection(inbox: &RootDir, locks: &MacRipLocks, rip_id: &str, generation: u32, rejected: bool, now: i64) -> Result<(), MacRipError>`（受信記録の `Generation.rejected_at` を入れる / 消す。却下を DB の外（ファイル）に残し、DB を失っても・Inbox から件が消えた後でも「破棄」と言えるようにする）。**書く順序**: 却下・破棄の要求は DB の遷移が成功した**後**に入れ、再開・破棄の取り消しは DB の遷移の**前**に消す。どちらも途中で止まれば、行が rejected のときだけ状態の問い合わせが入れ直す（補い）。こうして「rejected_at がある ⇔ 最後に確定した操作が却下」が DB の全損のとき以外は崩れない
+  - **直列化**: 却下・再開の一連（受信記録の更新 + DB の遷移）と、状態の問い合わせの「DB の行を読む → rejected_at を補う」は、rip_id ごとの同じ鍵（`MacRipLocks`）の中で行う。`note_rejection` は鍵を自分で取らず、鍵を持った呼び出し側から呼ぶ形にする（`note_rejection_locked(inbox, guard: &ReceiptGuard, ..)`）。`pub fn with_rejection_lock<T>(locks: &MacRipLocks, rip_id: &str, f: impl FnOnce(&ReceiptGuard) -> Result<T, MacRipError>) -> Result<T, MacRipError>`
+  - **鍵の順序**: 先に rip_id の鍵、その中で DB（`db.transaction` / `db.read`。単一の書き込みコネクションを待つ）。DB のトランザクションの中から rip_id の鍵を取らない（逆順を作らない）。下書きの更新（Task 7）・公開（Task 4）も同じ順序。std の Mutex なので鍵を持つ処理は `spawn_blocking` の中で、DB の呼び出しは `Handle::block_on` で待つ
+  - 問い合わせ側の補いは、鍵の中で読み直した行が rejected のときだけ行う（鍵の外で読んだ古い行では書かない）
 
 規則:
 
@@ -350,7 +353,7 @@ fn publish_retry_after_crash_returns_existing() {
 draft（PendingApproval のとき）= { rev: サイドカーの mac.draft_rev, sha256: mac.draft_sha256, server_edited: 行の draft が Some }
 ```
 
-- [ ] **Step 1: 失敗するテストを書く** — `status_unknown_without_receipt`、`status_pending_after_publish_before_scan`、`status_follows_inbox_row_states`（pending → approved → placed → rejected を行で作る）、`status_placed_after_row_expiry_uses_library_md5`（行を消し・ディレクトリを消し・tracks に同じ `audio_md5` の active 行 → Placed）、`status_survives_db_loss`（新しい `:memory:` DB にマイグレーションだけ → 公開済みでディレクトリがあれば PendingApproval、無く Library の行も無ければ Unconfirmed（Discarded にしない）、`rejected_at` のある受信記録なら Discarded。受信記録はそのまま）、`reject_and_reopen_record_rejection_in_receipt`（API の却下 → `rejected_at` が入る、再開 → 消える。再開は DB の遷移の前に消す）、`rejected_dir_kept_survives_db_loss_before_and_after_scan`（却下してディレクトリは残したまま新しい DB → 走査の前（行なし）も後（行が pending で作り直される）も Discarded、`resend: true` で新しい世代が ` (2)` 付きで公開できる）、`status_discard_pending_is_discarded_with_timestamp`、`server_edited_when_row_has_saved_draft`
+- [ ] **Step 1: 失敗するテストを書く** — `status_unknown_without_receipt`、`status_pending_after_publish_before_scan`、`status_follows_inbox_row_states`（pending → approved → placed → rejected を行で作る）、`status_placed_after_row_expiry_uses_library_md5`（行を消し・ディレクトリを消し・tracks に同じ `audio_md5` の active 行 → Placed）、`status_survives_db_loss`（新しい `:memory:` DB にマイグレーションだけ → 公開済みでディレクトリがあれば PendingApproval、無く Library の行も無ければ Unconfirmed（Discarded にしない）、`rejected_at` のある受信記録なら Discarded。受信記録はそのまま）、`reject_and_reopen_record_rejection_in_receipt`（API の却下 → `rejected_at` が入る、再開 → 消える。再開は DB の遷移の前に消す）、`reopen_and_status_backfill_do_not_interleave`（再開の「rejected_at を消す」と「DB を pending にする」の間で状態の問い合わせを走らせる（再開側に障害注入の待ちを入れ、別スレッドで問い合わせ）→ 問い合わせは再開が終わるまで待ち、終わった後の受信記録に rejected_at は無く、状態は PendingApproval。`resend: true` は StillInInbox）、`rejected_dir_kept_survives_db_loss_before_and_after_scan`（却下してディレクトリは残したまま新しい DB → 走査の前（行なし）も後（行が pending で作り直される）も Discarded、`resend: true` で新しい世代が ` (2)` 付きで公開できる）、`status_discard_pending_is_discarded_with_timestamp`、`server_edited_when_row_has_saved_draft`
 - [ ] **Step 2: 落ちることを確かめる** — Linux（Docker）: `cargo test --test macrip_status`
 - [ ] **Step 3: 実装する**
 - [ ] **Step 4: 通す**（同じコマンド）
