@@ -125,7 +125,6 @@ root の下に `.spindle-device` と、バッチ中だけ `.moving/` ができ�
 - **ssh 越しで Keychain が使えない**（`User interaction is not allowed`）: ssh のセッションではログイン Keychain に触れません。Mac の Terminal.app で実行するか、環境変数 `SPINDLE_AGENT_SECRETS=file` を付けてトークンを state のディレクトリのファイル（0600）に置きます。pair はコードを使う前にこれを確かめて止まるので、同じコードでやり直せます。`SPINDLE_AGENT_SECRETS=file` は pair の後も毎回付けてください
 - **「トークンがありません」で止まった**: pair をまだしていないか、pair のときと `SPINDLE_AGENT_SECRETS` の指定が違います。同じ指定で実行するか、pair し直します
 - **ミュージック.app が応答しない**: `osascript` は 1 回 120 秒で打ち切ります（プレイリストの中身の入れ替えだけは曲数に応じて延ばします。1 曲あたり 100 ms）。ミュージック.app を起動して落ち着いてから `sync` し直します。途中で止まっても、次の `sync` が回復して続きを行います
-
 - **「Cloudflare Access の後ろにあります」で止まった**: 出先の回線などで、サーバの手前の Cloudflare Access に止められています。表示された `cloudflared access login <URL>` を実行してログインし、もう一度実行します。`cloudflared` が無い、または見つからないと言われたら、入れるか `SPINDLE_AGENT_CLOUDFLARED` にパスを指定します。ログイン済みでも止まるときは、期限切れの可能性があるので同じコマンドでログインし直します
 
 環境変数 `SPINDLE_AGENT_STATE_DIR` / `SPINDLE_AGENT_ROOT` で state と root の場所を変えられます（試験用）。

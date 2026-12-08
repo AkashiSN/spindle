@@ -124,6 +124,6 @@ fn cloudflared_timeout_is_error() {
     let prog = fake(dir.path(), "sleep 5");
     let c = Cloudflared::new(prog, Duration::from_millis(200));
     let e = c.token("https://nas").unwrap_err();
-    assert!(matches!(&e, Error::Server(_)), "{e:?}");
+    assert!(matches!(&e, Error::Stop(_)), "{e:?}");
     assert!(e.to_string().contains("cloudflared"), "{e}");
 }

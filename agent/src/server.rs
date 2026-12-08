@@ -223,12 +223,24 @@ impl HttpServer {
         if !is_access_challenge(res.status(), res.headers()) {
             return Ok(res);
         }
-        if !may || attached {
+        if !may {
             return Err(login_stop(&app));
         }
+        // 付けたトークンが弾かれた（期限切れ）: 捨てて 1 回だけ取り直す。同じ値なら進めない
+        let old = if attached {
+            self.access_token
+                .lock()
+                .map_err(|_| Error::Server("Access トークンを書けない".to_owned()))?
+                .take()
+        } else {
+            None
+        };
         let Some(t) = self.access.token(&app)? else {
             return Err(login_stop(&app));
         };
+        if old.as_deref() == Some(t.as_str()) {
+            return Err(login_stop(&app));
+        }
         *self
             .access_token
             .lock()

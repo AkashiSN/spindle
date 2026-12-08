@@ -365,6 +365,7 @@ const MANIFEST: &str = r#"{"device_uuid":"u","device_name":"n","generation":1,"p
 #[derive(Clone)]
 struct FakeTokens {
     value: Option<String>,
+    seq: Arc<Mutex<Vec<String>>>,
     calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -374,6 +375,7 @@ impl FakeTokens {
         (
             Self {
                 value: value.map(str::to_owned),
+                seq: Arc::new(Mutex::new(Vec::new())),
                 calls: calls.clone(),
             },
             calls,
@@ -384,6 +386,10 @@ impl FakeTokens {
 impl AccessTokens for FakeTokens {
     fn token(&self, app: &str) -> spindle_agent::Result<Option<String>> {
         self.calls.lock().unwrap().push(app.to_owned());
+        let mut q = self.seq.lock().unwrap();
+        if !q.is_empty() {
+            return Ok(Some(q.remove(0)));
+        }
         Ok(self.value.clone())
     }
 }
@@ -504,6 +510,7 @@ fn pair_goes_through_access_without_bearer() {
     let (s, _) = with_fake(&url, None, Some("jwt-secret"));
     s.pair("123456", None).unwrap();
     let reqs = h.join().unwrap();
+    assert!(reqs[1].contains("\"code\":\"123456\""), "{}", reqs[1]);
     assert!(has(&reqs[1], "cf-access-token: jwt-secret"), "{}", reqs[1]);
     assert!(!has(&reqs[1], "authorization:"), "{}", reqs[1]);
 }
@@ -528,4 +535,60 @@ fn access_token_is_not_sent_over_http_by_default() {
     assert!(matches!(s.manifest(), Err(Error::AccessLogin { .. })));
     assert!(calls.lock().unwrap().is_empty());
     assert_eq!(h.join().unwrap().len(), 1);
+}
+
+fn with_seq(url: &str, seq: &[&str]) -> (HttpServer, Arc<Mutex<Vec<String>>>) {
+    let (mut f, calls) = FakeTokens::new(None);
+    f.seq = Arc::new(Mutex::new(seq.iter().map(|s| (*s).to_owned()).collect()));
+    let s = HttpServer::new(url, true, Some("tok".into()))
+        .unwrap()
+        .with_access(Box::new(f))
+        .allow_access_over_http_for_tests();
+    (s, calls)
+}
+
+#[test]
+fn expired_cached_token_is_refetched_once() {
+    let (url, h) = mock_seq(vec![
+        access_302(),
+        ("200 OK", vec![], MANIFEST),
+        access_302(),
+        ("200 OK", vec![], MANIFEST),
+    ]);
+    let (s, calls) = with_seq(&url, &["jwt-old", "jwt-new"]);
+    s.manifest().unwrap();
+    s.manifest().unwrap();
+    let reqs = h.join().unwrap();
+    assert!(has(&reqs[2], "cf-access-token: jwt-old"), "{}", reqs[2]);
+    assert!(has(&reqs[3], "cf-access-token: jwt-new"), "{}", reqs[3]);
+    assert_eq!(calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn same_token_after_rejection_stops() {
+    let (url, h) = mock_seq(vec![
+        access_302(),
+        ("200 OK", vec![], MANIFEST),
+        access_302(),
+    ]);
+    let (s, calls) = with_seq(&url, &["jwt-old", "jwt-old"]);
+    s.manifest().unwrap();
+    assert!(matches!(s.manifest(), Err(Error::AccessLogin { .. })));
+    assert_eq!(h.join().unwrap().len(), 3);
+    assert_eq!(calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn access_401_is_not_repair() {
+    let (url, h) = mock_seq(vec![(
+        "401 Unauthorized",
+        vec![(
+            "www-authenticate",
+            "Cloudflare-Access resource_metadata=\"x\"".to_owned(),
+        )],
+        "",
+    )]);
+    let (s, _) = with_fake(&url, Some("tok"), None);
+    assert!(matches!(s.manifest(), Err(Error::AccessLogin { .. })));
+    h.join().unwrap();
 }

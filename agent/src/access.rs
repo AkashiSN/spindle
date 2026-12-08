@@ -101,7 +101,7 @@ impl AccessTokens for Cloudflared {
                         self.program.display()
                     ))
                 } else {
-                    Error::Server(format!(
+                    Error::Stop(format!(
                         "cloudflared を起動できない（{}）: {e}",
                         self.program.display()
                     ))
@@ -115,7 +115,7 @@ impl AccessTokens for Cloudflared {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(Error::Server(with_stderr(
+                return Err(Error::Stop(with_stderr(
                     format!("cloudflared が応答しない（{} 秒）", self.timeout.as_secs()),
                     &snapshot(&err),
                 )));
@@ -123,7 +123,7 @@ impl AccessTokens for Cloudflared {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(Error::Server(with_stderr(
+                return Err(Error::Stop(with_stderr(
                     format!("cloudflared の終了を待てない: {e}"),
                     &snapshot(&err),
                 )));
