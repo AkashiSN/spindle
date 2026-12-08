@@ -12,6 +12,8 @@ export type GcPreview = {
   artwork_dirs: GcSection
   /** アップロードの一時置き場（SPEC §7.12「GC」）。放置の破棄扱いも 1 件に数える */
   uploads: GcSection
+  /** Mac の取り込みの受信記録（消えた・壊れた・放置） */
+  macrips: GcSection
 }
 
 export type ArchiveState = 'held' | 'restored' | 'deleted'
@@ -60,6 +62,7 @@ const GC_LABELS: Array<[GcRow['key'], string, boolean]> = [
   ['artwork_rows', 'アートワークの行（参照なし）', false],
   ['artwork_dirs', 'サムネイルのディレクトリ（行なし）', true],
   ['uploads', 'アップロードの一時置き場（捨てた・壊れた・古い展開。放置は破棄扱い）', true],
+  ['macrips', 'Mac の取り込みの受信記録（消えた・壊れた・放置。放置は破棄扱い）', true],
 ]
 
 export function gcPreviewRows(p: GcPreview): GcRow[] {

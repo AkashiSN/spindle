@@ -177,6 +177,14 @@ export type UploadInfo = {
   origins: string[]
 }
 
+/** Mac で取り込んだ件の出どころと、サイドカーの下書きの版（`GET /api/inbox` の `mac_rip`） */
+export type MacRipInfo = { host: string; drive: string | null; draft_rev: number }
+
+export function macRipLabel(m: MacRipInfo | null | undefined): string | null {
+  if (m == null) return null
+  return `Mac で取り込み（${m.host} / ${m.drive ?? '不明'}）`
+}
+
 export type InboxItem = {
   id: number
   rel_dir: string
@@ -201,6 +209,8 @@ export type InboxItem = {
   destination: InboxDestination | null
   /** CD の件の照会の材料（P4-21）。CD でない件は null（旧サーバでは無い） */
   rip?: RipLookup | null
+  /** Mac の spindle-agent から送られた取り込みの出どころ。そうでない件は null（旧サーバでは無い） */
+  mac_rip?: MacRipInfo | null
   /** CD 取り込みの吸い出しの記録（ログ・cue・toc。D-106）。無ければ空か未定義 */
   rip_files?: string[]
   /** ブラウザからのアップロードの記録（アップロードで置いた件だけ）。無ければ null か未定義 */
@@ -397,6 +407,34 @@ export function refreshedDraft(base: InboxDraft, draft: InboxDraft, fresh: Inbox
   const same = (a: InboxDraft, b: InboxDraft) => JSON.stringify(a) === JSON.stringify(b)
   if (same(base, fresh) || !same(draft, base)) return null
   return fresh
+}
+
+/**
+ * 画面が持っている下書き。`baseRev` は、この下書き（`base`）を作った時点の Mac の下書きの版。
+ * 承認はこの版を送る（一覧の取り直しで item だけが新しい版になっても、利用者の編集は前の版から作ったもの）
+ */
+export type HeldDraft = { draft: InboxDraft; base: InboxDraft; baseRev: number | null }
+
+export function heldFrom(item: InboxItem): HeldDraft {
+  const d = draftFrom(item)
+  return { draft: d, base: d, baseRev: item.mac_rip?.draft_rev ?? null }
+}
+
+/** 利用者が直していないときだけ、新しい下書きと版を一緒に進める。直していれば held をそのまま返す */
+export function heldOnRefresh(held: HeldDraft, item: InboxItem): HeldDraft {
+  const fresh = draftFrom(item)
+  const next = refreshedDraft(held.base, held.draft, fresh)
+  if (next == null) return held
+  return { draft: next, base: fresh, baseRev: item.mac_rip?.draft_rev ?? null }
+}
+
+/** 明示の読み込み直し（編集を捨てる） */
+export function heldReload(item: InboxItem): HeldDraft {
+  return heldFrom(item)
+}
+
+export function approveQuery(held: HeldDraft): string {
+  return held.baseRev == null ? '' : `?draft_rev=${held.baseRev}`
 }
 
 /** パス照合の鍵（サーバの canonical_key の近似: NFD + casefold）。表示には使わない */

@@ -49,7 +49,12 @@ import {
   rejudgeWatchFinish,
   rejudgeWatchSettle,
   REJUDGE_SETTLE_TIMEOUT_MS,
-  refreshedDraft,
+  approveQuery,
+  heldFrom,
+  heldOnRefresh,
+  heldReload,
+  macRipLabel,
+  type HeldDraft,
   sameTitleCount,
   stageText,
   stateLabel,
@@ -254,18 +259,17 @@ function ItemForm({
   // React の作法。App.tsx の settleFilterTotal と同じ）
   // 提案だけが変わった（走査の後に CD の表の画像が取れた等。D-91）ときは、人がまだ触っていなければ取り込む
   const fresh = useMemo(() => draftFrom(item), [item])
-  const [draft, setDraft] = useState<InboxDraft>(fresh)
-  const [base, setBase] = useState<InboxDraft>(fresh)
+  const [held, setHeld] = useState<HeldDraft>(() => heldFrom(item))
+  const draft = held.draft
+  const setDraft = (u: InboxDraft | ((d: InboxDraft) => InboxDraft)) =>
+    setHeld((h) => ({ ...h, draft: typeof u === 'function' ? u(h.draft) : u }))
   const [fileKey, setFileKey] = useState(() => filesKey(item))
   const currentKey = filesKey(item)
   if (currentKey !== fileKey) {
     setFileKey(currentKey)
-    setDraft(fresh)
-    setBase(fresh)
-  } else if (base !== fresh) {
-    const next = refreshedDraft(base, draft, fresh)
-    setBase(fresh)
-    if (next != null) setDraft(next)
+    setHeld(heldReload(item))
+  } else if (held.base !== fresh) {
+    setHeld(heldOnRefresh(held, item))
   }
   const [submitError, setSubmitError] = useState<string | null>(null)
 
@@ -298,7 +302,7 @@ function ItemForm({
 
   const approve = async () => {
     setSubmitError(null)
-    const msg = await inbox.approve(item.id, draftForSubmit(draft))
+    const msg = await inbox.approve(item.id, draftForSubmit(draft), approveQuery(held))
     if (msg != null) setSubmitError(msg)
   }
 
@@ -379,6 +383,7 @@ function ItemForm({
             <dt>出どころ</dt>
             <dd>
               {source}
+              {macRipLabel(item.mac_rip) != null && ` · ${macRipLabel(item.mac_rip)}`}
               {item.upload != null &&
                 `（${formatDateTime(item.upload.uploaded_at)}、${item.upload.origins.join(', ')}）`}
             </dd>
@@ -488,7 +493,25 @@ function ItemForm({
             </code>
           </div>
         )}
-        {submitError != null && <p className="error">{submitError}</p>}
+        {submitError != null && (
+          <p className="error">
+            {submitError}
+            {item.mac_rip != null && (
+              <>
+                {' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSubmitError(null)
+                    setHeld(heldReload(item))
+                  }}
+                >
+                  読み込み直す
+                </button>
+              </>
+            )}
+          </p>
+        )}
         <div className="op-row">
           {editable && (
             <button

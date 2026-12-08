@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
+  approveQuery,
+  heldFrom,
+  heldOnRefresh,
+  heldReload,
+  macRipLabel,
   canRejudge,
   pluginVersionLabel,
   rejudgeConfirmText,
@@ -1206,5 +1211,48 @@ describe('再判定', () => {
       const t = rejudgeWatchSettle(w, atFinish, 1000 + REJUDGE_SETTLE_TIMEOUT_MS)
       expect(t.landed.map((l) => [l.watch.id, l.settle])).toEqual([[7, 'timeout']])
     })
+  })
+})
+
+describe('macRipLabel', () => {
+  it('ホストとドライブを出す', () => {
+    expect(macRipLabel({ host: 'mbp', drive: 'PIONEER BD-RW   BDR-UD02', draft_rev: 1 })).toBe(
+      'Mac で取り込み（mbp / PIONEER BD-RW   BDR-UD02）',
+    )
+    expect(macRipLabel({ host: 'mbp', drive: null, draft_rev: 1 })).toBe('Mac で取り込み（mbp / 不明）')
+    expect(macRipLabel(null)).toBeNull()
+    expect(macRipLabel(undefined)).toBeNull()
+  })
+})
+
+describe('held draft（承認の版）', () => {
+  const rev = (n: number, title = 'x') =>
+    item({
+      mac_rip: { host: 'mbp', drive: null, draft_rev: n },
+      draft: { ...proposal, tracks: proposal.tracks.map((t, i) => (i === 0 ? { ...t, title } : t)) },
+    })
+
+  it('held_rev_is_not_advanced_by_refresh_while_editing', () => {
+    const held = heldFrom(rev(1))
+    const edited = { ...held, draft: { ...held.draft, album: '直した' } }
+    const next = heldOnRefresh(edited, rev(2, 'y'))
+    expect(next.baseRev).toBe(1)
+    expect(next.draft.album).toBe('直した')
+    expect(approveQuery(next)).toBe('?draft_rev=1')
+  })
+
+  it('held_follows_refresh_when_not_editing', () => {
+    const next = heldOnRefresh(heldFrom(rev(1)), rev(2, 'y'))
+    expect(next.baseRev).toBe(2)
+    expect(next.draft.tracks[0]!.title).toBe('y')
+    expect(approveQuery(next)).toBe('?draft_rev=2')
+  })
+
+  it('reload_takes_latest_rev', () => {
+    expect(heldReload(rev(3)).baseRev).toBe(3)
+  })
+
+  it('Mac でない件は版を送らない', () => {
+    expect(approveQuery(heldFrom(item()))).toBe('')
   })
 })
