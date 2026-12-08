@@ -86,6 +86,8 @@ pub enum ManagerError {
     Drive(DriveError),
     #[error("照合し直せません: {0}")]
     Recheck(PipelineError),
+    #[error("照会に失敗したため照合し直せませんでした。回線を確かめてもう一度押してください")]
+    LookupFailed,
 }
 
 impl From<crate::Error> for ManagerError {
@@ -274,6 +276,14 @@ impl RipManager {
         if !exists {
             return Err(ManagerError::NotFound);
         }
+        // 吸い出しと同じ空き容量の確認（作り直しで作業用の PCM と FLAC の一式ができる）
+        let free = self
+            .free_bytes(&store)
+            .await
+            .map_err(|e| ManagerError::Blocked(format!("Mac の空き容量を調べられません（{e}）")))?;
+        if free < MIN_FREE_BYTES {
+            return Err(ManagerError::Blocked(space_message(free)));
+        }
         let env = self.cfg.pipeline.env()?;
         {
             // tick・rerip と同じ鍵の中で枠を取る（取った後に吸い出しが始まらない）
@@ -312,6 +322,7 @@ impl RipManager {
         })?;
         res.map_err(|e| match e {
             PipelineError::NotDone => ManagerError::NotDone,
+            PipelineError::LookupFailed => ManagerError::LookupFailed,
             other => ManagerError::Recheck(other),
         })
     }

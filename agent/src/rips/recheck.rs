@@ -12,6 +12,10 @@
 //! どちらも確定は StagingStore::commit_generation の 1 回だけ。a<N>/ は消さない
 //! ```
 //!
+//! 音声が同じで、今の記録に結果がある照会が今回は失敗したときは確定しない（`LookupFailed`。通信が
+//! 落ちただけで照合 OK の盤を「未照合」に落とさない）。記録の `encoder` は、作り直したときは実際の
+//! エンコードの設定、hard link のときは元のまま。
+//!
 //! 盤の状態（`Done`）は変えない。失敗したら作業用の `tmp/` を消し、確定しなかった世代を外すだけで、
 //! 前の世代のまま残る
 
@@ -25,9 +29,10 @@ use spindle_cd::encode::ENCODE_TIMEOUT;
 use spindle_cd::offset::DriveOffset;
 use spindle_cd::process::{ExternalCommand, PathStyle, ProcessError};
 use spindle_cd::rip::{
-    rip_core, DiscReader, ProgressFn, RipError, RipLookup, RipOutcome, RipProgress,
+    rip_core, DiscReader, OffsetMethod, OffsetStore, OffsetStoreError, ProgressFn, RipError,
+    RipLookup, RipOutcome, RipProgress,
 };
-use spindle_cd::riplog::{OffsetSource, RipReport, TrackRead};
+use spindle_cd::riplog::{LookupKind, OffsetSource, RipReport, TrackRead};
 use spindle_cd::sidecar::{RipSidecar, SIDECAR_NAME};
 use spindle_cd::temp::TempGuard;
 use spindle_cd::time::now_epoch;
@@ -37,13 +42,43 @@ use spindle_cd::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
 use super::events::LocalEvent;
-use super::offsets::FileOffsetStore;
 use super::pipeline::{
     assemble_generation_with, blocking, write_companions, PipelineEnv, PipelineError,
     ProgressThrottle,
 };
 use super::store::{new_rip_id, CommitStep, DiscId, RipState};
 use crate::Error;
+
+/// 何も覚えていない・何も覚えないオフセットの置き場（再照合は `Samples(0)` の手動なので、rip_core は
+/// 読みも学習もしない。万一呼ばれても学習値を書き換えない）
+struct NoOffsets;
+
+impl OffsetStore for NoOffsets {
+    fn learned<'a>(
+        &'a self,
+        _drive_model: &'a str,
+    ) -> BoxFuture<'a, Result<Option<i32>, OffsetStoreError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn learn<'a>(
+        &'a self,
+        _drive_model: &'a str,
+        _offset: i32,
+        _method: OffsetMethod,
+        _confidence: u32,
+    ) -> BoxFuture<'a, Result<(), OffsetStoreError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// 照会のどれかが失敗した結果で、今の記録の照合を上書きしてしまうか（音声が同じとき）。今の記録に
+/// 結果がある手法が、今回は照会に失敗した（結果が無い・照会の失敗に載った）なら true
+fn lost_lookup(current: &RipReport, fresh: &RipReport) -> bool {
+    let failed = |kind: LookupKind| fresh.lookup_failures.iter().any(|f| f.kind == kind);
+    (current.ctdb.is_some() && (fresh.ctdb.is_none() || failed(LookupKind::Ctdb)))
+        || (current.accuraterip.is_some()
+            && (fresh.accuraterip.is_none() || failed(LookupKind::Accuraterip)))
+}
 
 /// 盤の代わりのドライブ（保存した TOC と型番を返すだけ。排出は何もしない）
 pub struct OfflineDrive {
@@ -333,12 +368,6 @@ async fn run(
         .iter()
         .map(|t| current.join(&t.name))
         .collect();
-    let state_dir = env
-        .store
-        .root()
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| env.store.root().to_path_buf());
     let mut core = env.core_env(
         id,
         Arc::new(StagedPcmReader {
@@ -354,14 +383,17 @@ async fn run(
         }),
         lookup,
         // Samples(0)（手動）なので読みも学習もしない
-        Arc::new(FileOffsetStore::new(&state_dir)),
+        Arc::new(NoOffsets),
         PathBuf::from(&original.device),
     );
     // 保存した FLAC はオフセットを適用済み。手動の 0 なので学習も表の参照もしない
     core.drive_offset = DriveOffset::Samples(0);
     core.retries = 0;
 
-    let disc_no = env.store.load_draft(id)?.metadata.disc_no;
+    let disc_no = {
+        let (store, id) = (Arc::clone(&env.store), id.clone());
+        blocking(move || Ok(store.load_draft(&id)?.metadata.disc_no)).await?
+    };
     let (events, disc) = (env.events.clone(), id.clone());
     let throttle = ProgressThrottle::default();
     let progress: ProgressFn = Arc::new(move |p: RipProgress| {
@@ -376,14 +408,26 @@ async fn run(
         rip_core(&core, &toc, disc_no, progress, token.clone()).await?;
     // 直した・ずれを当てた PCM は保存した FLAC と違う（照合した音声で作り直す）
     let changed = fresh.repaired_words.is_some() || fresh.offset_source == OffsetSource::Detected;
-    let report = merge_recheck(&original, fresh);
+    // 音声が同じなのに照会が落ちた: 照合できていた盤を「未照合」で上書きしない（今の世代のまま）
+    if !changed && lost_lookup(&original, &fresh) {
+        return Err(PipelineError::LookupFailed);
+    }
+    // 作り直すときは今回のエンコードの設定（hard link のときは元のまま）
+    let encoder = changed.then(|| fresh.encoder.clone());
+    let mut report = merge_recheck(&original, fresh);
+    if let Some(encoder) = encoder {
+        report.encoder = encoder;
+    }
     let verdict = disc_verdict(&toc, &report);
 
     let (g, dir) = {
         let (store, r) = (Arc::clone(&env.store), record.clone());
         blocking(move || Ok(store.begin_generation(&r)?)).await?
     };
-    let draft = env.store.load_draft(id)?;
+    let draft = {
+        let (store, id) = (Arc::clone(&env.store), id.clone());
+        blocking(move || Ok(store.load_draft(&id)?)).await?
+    };
     let mut next = record.clone();
     if changed {
         next.tracks = assemble_generation_with(

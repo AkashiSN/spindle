@@ -14,11 +14,15 @@ use spindle_agent::rips::recheck::{
 use spindle_agent::rips::settings::RipSettingsStore;
 use spindle_agent::rips::store::{CommitStep, DiscId, DiscRecord, NewDisc, RipState, StagingStore};
 use spindle_agent::tools::{Tool, ToolInfo, ToolReport};
+use spindle_cd::accuraterip::ArDiscEntry;
+use spindle_cd::ctdb::CtdbEntry;
 use spindle_cd::device::{DiscIds, DriveState};
+use spindle_cd::driveoffsets::DriveEntry;
 use spindle_cd::fake::{self, FakeDrive, FakeLookup, FakeReader, MemStore, ScriptedDrive};
 use spindle_cd::flacinfo::flac_streaminfo_md5;
+use spindle_cd::repair::DbSyndromes;
 use spindle_cd::require_flac;
-use spindle_cd::rip::{DiscReader, RipError};
+use spindle_cd::rip::{DiscReader, RipError, RipLookup};
 use spindle_cd::riplog::{
     LookupFailure, LookupKind, OffsetSource, RipOrigin, RipReport, TrackCrcs, TrackRead,
 };
@@ -26,6 +30,7 @@ use spindle_cd::sidecar::RipSidecar;
 use spindle_cd::toc::Toc;
 use spindle_cd::verdict::DiscVerdict;
 use spindle_cd::BoxFuture;
+use spindle_cd::LookupError;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -170,6 +175,8 @@ async fn recheck_after_lookup_failure_becomes_ok() {
         (old.read_offset, old.offset_source)
     );
     assert!(matches!(new.origin, Some(RipOrigin::Mac { .. })));
+    // hard link のときは元の encoder
+    assert_eq!(new.encoder, old.encoder);
     let tmp = env.store.tmp_dir(id);
     assert!(!tmp.exists() || std::fs::read_dir(tmp).unwrap().next().is_none());
 
@@ -435,12 +442,23 @@ fn manager(
     drive: Arc<ScriptedDrive>,
     reader: Arc<dyn DiscReader>,
 ) -> Arc<RipManager> {
-    let free: FreeBytes = Arc::new(|_p: &Path| Ok(100 << 30));
+    manager_with(dir, store, drive, reader, verifying(), 100 << 30)
+}
+
+fn manager_with(
+    dir: &Path,
+    store: Arc<StagingStore>,
+    drive: Arc<ScriptedDrive>,
+    reader: Arc<dyn DiscReader>,
+    lookup: Arc<dyn RipLookup>,
+    free: u64,
+) -> Arc<RipManager> {
+    let free: FreeBytes = Arc::new(move |_p: &Path| Ok(free));
     RipManager::new(ManagerConfig {
         drive,
         device_path: Arc::new(|| Ok(PathBuf::from("/dev/fake"))),
         reader: Arc::new(move |_d: &Path| Arc::clone(&reader)),
-        lookup: verifying(),
+        lookup,
         table: None,
         offsets: Arc::new(MemStore::default()),
         pipeline: PipelineParts {
@@ -552,4 +570,161 @@ async fn recheck_of_not_done_disc_is_not_done() {
         m.recheck(&missing).await,
         Err(ManagerError::NotFound)
     ));
+}
+
+#[tokio::test]
+async fn recheck_reencode_records_actual_encoder() {
+    require_flac!();
+    // -8（既定）で吸った盤を、-5 に変えてから修復つきで照合し直す
+    let at = (750 * fake::SECTOR as usize + 1000) * 2;
+    let d = done_disc(&scratched(&truth(), at), FakeLookup::failing()).await;
+    assert_eq!(
+        sidecar(&d.env.store, &d.id, 1).rip.report.encoder,
+        "flac -8 --verify"
+    );
+    let env = PipelineEnv {
+        settings: RipSettings {
+            flac_compression: 5,
+            ..RipSettings::default()
+        },
+        ..new_env(d.dir.path())
+    };
+    let out = recheck(&env, Arc::new(repairing()), &d.id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(matches!(out, RecheckOutcome::Repaired { .. }), "{out:?}");
+    let report = sidecar(&env.store, &d.id, 2).rip.report;
+    assert_eq!(report.encoder, "flac -5 --verify");
+    let log = std::fs::read_to_string(env.store.artifact_dir(&d.id, 2).join("rip.log")).unwrap();
+    assert!(log.contains("エンコーダ: flac -5 --verify"), "{log}");
+}
+
+#[tokio::test]
+async fn recheck_lookup_outage_keeps_verified() {
+    require_flac!();
+    let d = done_disc_with(FakeLookup::verifying(&truth()).unwrap()).await;
+    let (env, id) = (&d.env, &d.id);
+    let before = env.store.load(id).unwrap();
+    assert_eq!(before.verdict.as_ref().unwrap().verdict, DiscVerdict::Ok);
+    let res = recheck(
+        env,
+        Arc::new(FakeLookup::failing()),
+        id,
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(res, Err(PipelineError::LookupFailed)), "{res:?}");
+    let after = env.store.load(id).unwrap();
+    assert_eq!(after, before);
+    assert_eq!(after.verdict.as_ref().unwrap().verdict, DiscVerdict::Ok);
+    assert!(!env.store.artifact_dir(id, 2).exists());
+    let tmp = env.store.tmp_dir(id);
+    assert!(!tmp.exists() || std::fs::read_dir(tmp).unwrap().next().is_none());
+    // 片方だけ落ちても確定しない（今の記録には AccurateRip の結果がある）
+    let half = FakeLookup {
+        ar: None,
+        ..FakeLookup::verifying(&truth()).unwrap()
+    };
+    let res = recheck(env, Arc::new(half), id, CancellationToken::new()).await;
+    assert!(matches!(res, Err(PipelineError::LookupFailed)), "{res:?}");
+    assert_eq!(env.store.load(id).unwrap(), before);
+}
+
+/// `release` が取り消されるまで照会を返さない（再照合が枠を持ったままになる）
+struct GatedLookup {
+    release: CancellationToken,
+    inner: FakeLookup,
+}
+
+impl RipLookup for GatedLookup {
+    fn ctdb<'a>(&'a self, toc: &'a Toc) -> BoxFuture<'a, Result<Vec<CtdbEntry>, LookupError>> {
+        Box::pin(async move {
+            self.release.cancelled().await;
+            self.inner.ctdb(toc).await
+        })
+    }
+    fn accuraterip<'a>(
+        &'a self,
+        toc: &'a Toc,
+    ) -> BoxFuture<'a, Result<Vec<ArDiscEntry>, LookupError>> {
+        self.inner.accuraterip(toc)
+    }
+    fn syndromes<'a>(
+        &'a self,
+        entry: &'a CtdbEntry,
+        npar: usize,
+    ) -> BoxFuture<'a, Result<DbSyndromes, LookupError>> {
+        self.inner.syndromes(entry, npar)
+    }
+    fn table_offset<'a>(&'a self, model: &'a str) -> BoxFuture<'a, Option<DriveEntry>> {
+        self.inner.table_offset(model)
+    }
+}
+
+#[tokio::test]
+async fn recheck_holds_slot_against_second_recheck_and_auto_rip() {
+    require_flac!();
+    let d = done_disc_with(FakeLookup::failing()).await;
+    let release = CancellationToken::new();
+    // ドライブには取り込んでいない別の盤（枠が空いていれば自動で吸い始める）
+    let other = Toc::from_audio_sample_counts([750 * fake::SECTOR, 1500 * fake::SECTOR]).unwrap();
+    let drive = Arc::new(ScriptedDrive::new(DriveState::DiscOk, vec![other]));
+    let m = manager_with(
+        d.dir.path(),
+        Arc::clone(&d.env.store),
+        drive,
+        Arc::new(HangingReader),
+        Arc::new(GatedLookup {
+            release: release.clone(),
+            inner: FakeLookup::verifying(&truth()).unwrap(),
+        }),
+        100 << 30,
+    );
+    let first = {
+        let (m, id) = (Arc::clone(&m), d.id.clone());
+        tokio::spawn(async move { m.recheck(&id).await })
+    };
+    // 枠を取るまで待つ
+    for _ in 0..500 {
+        if m.busy_disc().is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(m.busy_disc(), Some(d.id.clone()));
+    // 2 つ目の再照合は Busy
+    assert!(matches!(m.recheck(&d.id).await, Err(ManagerError::Busy)));
+    // 盤が入っていても自動では吸い始めない
+    m.tick(1_000).await;
+    assert!(m.drive_view().ripping.is_none());
+    assert_eq!(d.env.store.list().unwrap().len(), 1);
+    release.cancel();
+    let out = first.await.unwrap().unwrap();
+    assert!(matches!(out, RecheckOutcome::Updated(_)), "{out:?}");
+    assert_eq!(m.busy_disc(), None);
+    // 枠が空いたら、次の周回で吸い始める
+    m.tick(1_001).await;
+    let ripping = m.drive_view().ripping.expect("取り込みが始まっていない");
+    m.cancel(&ripping).unwrap();
+    m.wait_idle().await;
+}
+
+#[tokio::test]
+async fn recheck_refused_without_free_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(StagingStore::new(dir.path()));
+    let id = make_disc(&store, &fake::toc().unwrap(), RipState::Done);
+    let m = manager_with(
+        dir.path(),
+        Arc::clone(&store),
+        Arc::new(ScriptedDrive::new(DriveState::NoDisc, Vec::new())),
+        Arc::new(HangingReader),
+        verifying(),
+        1 << 30,
+    );
+    match m.recheck(&id).await {
+        Err(ManagerError::Blocked(msg)) => assert!(msg.contains("空き容量"), "{msg}"),
+        other => panic!("Blocked でない: {other:?}"),
+    }
+    assert_eq!(m.busy_disc(), None);
 }

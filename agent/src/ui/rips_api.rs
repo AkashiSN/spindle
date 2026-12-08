@@ -63,6 +63,7 @@ fn manager_error(e: &ManagerError) -> Response {
         ManagerError::Store(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         ManagerError::Drive(_) => (StatusCode::INTERNAL_SERVER_ERROR, "drive"),
         ManagerError::Recheck(_) => (StatusCode::INTERNAL_SERVER_ERROR, "recheck_failed"),
+        ManagerError::LookupFailed => (StatusCode::BAD_GATEWAY, "lookup_failed"),
     };
     error(status, code, Some(e.to_string()))
 }
@@ -383,7 +384,8 @@ pub async fn rerip(State(s): State<Arc<UiState>>, Path(raw): Path<String>) -> Re
 }
 
 /// `POST /api/local/discs/{id}/recheck` → 200 `{ outcome, ... }`（盤なしで照合し直す。終わるまで待つ）。
-/// 吸い出し中・再照合中は 409 busy、取り込みが終わっていない盤は 409 not_done
+/// 吸い出し中・再照合中は 409 busy、取り込みが終わっていない盤は 409 not_done、空き容量が足りなければ
+/// 409 blocked、照会に失敗したら 502 lookup_failed（今の照合の結果のまま）
 pub async fn recheck(State(s): State<Arc<UiState>>, Path(raw): Path<String>) -> Response {
     let Some(m) = rips(&s) else {
         return cd_unavailable(&s);

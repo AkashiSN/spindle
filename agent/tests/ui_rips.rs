@@ -682,3 +682,57 @@ async fn recheck_without_rip_manager_is_503() {
     assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json(res).await["error"], "cd_unavailable");
 }
+
+#[cfg(feature = "fake")]
+#[tokio::test]
+async fn recheck_success_body() {
+    use spindle_agent::rips::pipeline::{rip_disc, PipelineEnv};
+    use spindle_cd::fake::{self, FakeDrive, FakeLookup, FakeReader, MemStore};
+    spindle_cd::require_flac!();
+    let (e, m) = env_with_manager(Arc::new(HangingReader));
+    // 照会に失敗した取り込み済みの盤（画面のマネージャの照会は照合できる）
+    let env = PipelineEnv {
+        store: Arc::clone(&e.state.store),
+        flac: PathBuf::from("flac"),
+        settings: agent_proto::RipSettings::default(),
+        host: "test-mac".into(),
+        events: EventBus::new(),
+    };
+    let r = env
+        .store
+        .create(NewDisc {
+            toc: fake::toc().unwrap(),
+            ids: DiscIds::default(),
+            drive_model: Some(fake::DRIVE.into()),
+            host: "test-mac".into(),
+            now: 10,
+        })
+        .unwrap();
+    let core = env.core_env(
+        &r.id,
+        Arc::new(FakeReader::new(vec![fake::bytes(&fake::truth())])),
+        Arc::new(FakeDrive {
+            toc: fake::toc().unwrap(),
+        }),
+        Arc::new(FakeLookup::failing()),
+        Arc::new(MemStore::default()),
+        PathBuf::from("/dev/fake"),
+    );
+    rip_disc(
+        &env,
+        &core,
+        &r.id,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let res = send(&e, post(&e, &format!("/api/local/discs/{}/recheck", r.id))).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let v = json(res).await;
+    assert_eq!(v["outcome"], "updated", "{v}");
+    assert_eq!(v["verdict"], "ok", "{v}");
+    assert_eq!(v["tracks"].as_array().map(Vec::len), Some(3), "{v}");
+    assert!(v["failed_lookups"].as_array().unwrap().is_empty(), "{v}");
+    assert!(v.get("rip_id").is_none(), "{v}");
+    m.wait_idle().await;
+}

@@ -562,7 +562,7 @@ POST /api/local/drive/eject       → 200。409 busy（吸い出し中）
 - Produces:
   - `pub struct OfflineDrive { pub toc: Toc, pub model: Option<String> }`、`impl Drive`（`status` = `DiscOk`、`read_toc` = 保存した TOC、`read_ids` = 空、`eject` = Ok、`model` = 保存した型番）
   - `pub struct StagedPcmReader { pub flac: PathBuf, pub files: Vec<PathBuf> }`、`impl DiscReader`（各 FLAC を `flac -d --force-raw-format --endian=little --sign=signed -o <tmp> -- <file>` でデコードし、順に `out` へ連結。タイムアウト `ENCODE_TIMEOUT`。`TrackRead` は全部 0）
-  - `pub fn merge_recheck(original: &RipReport, fresh: RipReport) -> RipReport`（元の記録から `drive`・`device`・`read_offset`・`offset_source`・`started_at`・`attempts`・`attempt_slips`・`reads`・`encoder`・`origin` を残し、`crcs`・`ctdb`・`accuraterip`・`lookup_failures`・`finished_at` を新しい方に、`repaired_words` は新しい方が Some ならそれ、無ければ元のもの。新しい方の `offset_source` が `Detected` なら `read_offset` = 元の `read_offset` + 新しい方の `read_offset`、`offset_source = Detected`）
+  - `pub fn merge_recheck(original: &RipReport, fresh: RipReport) -> RipReport`（元の記録から `drive`・`device`・`read_offset`・`offset_source`・`started_at`・`attempts`・`attempt_slips`・`reads`・`encoder`・`origin` を残し（`encoder` は、音声を作り直したときは実際の encoder、hard link のときは元の encoder。作り直しの判断は `recheck` が行い、merge の後で差し替える）、`crcs`・`ctdb`・`accuraterip`・`lookup_failures`・`finished_at` を新しい方に、`repaired_words` は新しい方が Some ならそれ、無ければ元のもの。新しい方の `offset_source` が `Detected` なら `read_offset` = 元の `read_offset` + 新しい方の `read_offset`、`offset_source = Detected`）
   - `pub enum RecheckOutcome { Unchanged(VerdictSummary), Updated(VerdictSummary), Repaired { verdict: VerdictSummary, rip_id: String } }`（オフセットを検出して PCM を動かした場合も `Repaired`）
   - `pub enum RecheckStep { AfterFirstFlac, Commit(CommitStep) }`（障害注入）
   - `pub async fn recheck(env: &PipelineEnv, lookup: Arc<dyn RipLookup>, id: &DiscId, token: CancellationToken) -> Result<RecheckOutcome, PipelineError>`（本番。`recheck_with(.., &|_| false)` を呼ぶ）、`pub async fn recheck_with(env: &PipelineEnv, lookup: Arc<dyn RipLookup>, id: &DiscId, token: CancellationToken, fault: &dyn Fn(RecheckStep) -> bool) -> Result<RecheckOutcome, PipelineError>`（Done でなければ `PipelineError::NotDone`）
@@ -571,8 +571,11 @@ POST /api/local/drive/eject       → 200。409 busy（吸い出し中）
 手順:
 
 ```text
-Done の盤だけ（それ以外は NotDone → 409 not_done）。RipCoreEnv は env.core_env で作ってから下の欄を差し替える（device・tmp_dir・encoder_label もそこで入る）。RipCoreEnv { reader: StagedPcmReader, drive: OfflineDrive, lookup, offsets: 本物の FileOffsetStore（下の理由で読み書きされない）,
+Done の盤だけ（それ以外は NotDone → 409 not_done）。RipCoreEnv は env.core_env で作ってから下の欄を差し替える（device・tmp_dir・encoder_label もそこで入る）。RipCoreEnv { reader: StagedPcmReader, drive: OfflineDrive, lookup, offsets: 何もしない OffsetStore（下の理由で読み書きされない。学習値を書き換えない）,
   drive_offset: DriveOffset::Samples(0)（オフセットは適用済み。Manual なので学習も表の参照もしない）, retries: 0 } で rip_core
+（RipManager::recheck は枠を取る前に吸い出しと同じ空き容量を確かめる。MIN_FREE_BYTES 未満なら Blocked → 409 blocked）
+音声が変わらず、今の記録に結果がある手法の照会が今回は失敗した（結果が None・lookup_failures に載った）: 確定しない。
+  PipelineError::LookupFailed → 502 lookup_failed（「照会に失敗したため照合し直せませんでした。回線を確かめてもう一度押してください」）。今の世代のまま
 どちらの結果も Task 5 の世代の切り替えで反映する（ファイルを 1 本ずつ入れ替えない）:
 修復なし・オフセット検出なし: begin_generation → a<N>/ の FLAC を a<N+1>/ へ hard link、merge_recheck した report で rip.log / disc.cue / disc.toc /
   spindle-inbox.json を a<N+1>/ に書く → commit_generation（verdict だけ変わる。rip_id・tracks は同じ）→ Updated（結論が同じなら Unchanged）
