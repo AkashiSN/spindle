@@ -2,6 +2,7 @@
 
 pub mod cover;
 pub mod inbox;
+pub mod macrip;
 pub mod placement;
 pub mod scanner;
 pub mod sidecar;
