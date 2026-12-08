@@ -28,6 +28,7 @@ pub mod record;
 pub mod repair;
 pub mod rip;
 pub mod riplog;
+pub mod sendproto;
 pub mod sidecar;
 pub mod temp;
 pub mod time;
