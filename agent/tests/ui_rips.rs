@@ -390,6 +390,34 @@ async fn events_stream_emits_disc_updates() {
 }
 
 #[tokio::test]
+async fn slow_events_client_gets_resync_after_lag() {
+    let e = env();
+    let id = make_disc(&e);
+    let res = send(&e, get(&e, "/api/local/events")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let r = e.state.store.load(&id).unwrap();
+    let d = e.state.store.load_draft(&id).unwrap();
+    // 本文を読まない間に容量（256）を超えて流す
+    for _ in 0..300 {
+        e.state.events.send(LocalEvent::Disc(summary_of(&r, &d)));
+    }
+    let mut stream = res.into_body().into_data_stream();
+    let mut seen = String::new();
+    let found = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = stream.next().await {
+            seen.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+            if seen.contains("event: resync") && seen.contains("event: disc") {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert_eq!(found, Ok(true), "{seen}");
+    assert!(seen.contains("event: resync\ndata: {}"), "{seen}");
+}
+
+#[tokio::test]
 async fn status_reports_missing_tools_with_hints() {
     let mut o = opts();
     o.tools = tools(true, false);

@@ -329,7 +329,12 @@ pub fn run_ui(
 ) -> Result<()> {
     let _lock = ui_lock(&paths.state_dir)?;
     // 見張りより前に 1 回だけ（ロックを取った後: 別の ui が吸っている盤を「中断」にしない）
-    for id in services.store.recover()? {
+    // 回復に失敗しても画面は開く（目録は見られる）。盤ごとの失敗は recover の中で警告になる
+    let recovered = services.store.recover().unwrap_or_else(|e| {
+        eprintln!("警告: 取り込んだ盤の回復に失敗しました（{e}）");
+        Vec::new()
+    });
+    for id in recovered {
         if services
             .store
             .load(&id)

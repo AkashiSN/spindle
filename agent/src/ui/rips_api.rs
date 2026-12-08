@@ -27,7 +27,7 @@ use spindle_cd::LookupError;
 use super::{error, UiState};
 use crate::rips::events::{summary_of, DiscSummary, LocalEvent};
 use crate::rips::manager::{ManagerError, RipManager};
-use crate::rips::store::{DiscId, DiscRecord, DraftFile, Listed, RipState, TypedIds};
+use crate::rips::store::{DiscId, DiscRecord, DraftFile, Listed, RipState, StagingStore, TypedIds};
 
 /// 取り込みの機能が無い（Mac 以外・ドライブを扱えない）ときの 503
 fn cd_unavailable(s: &UiState) -> Response {
@@ -253,25 +253,47 @@ pub async fn put_draft(
         if let Err(e) = body.metadata.validate(&toc) {
             return bad_request(e.to_string());
         }
-        let saved = s.store.update_draft(&id, |d| {
-            d.metadata = body.metadata;
-            if let Some(base) = body.base {
-                d.base = base;
-            }
-            d.typed = body.typed;
-            d.rev = d.rev.saturating_add(1);
-            d.updated_at = now_epoch();
-            Ok(())
-        });
-        match saved {
-            Ok(d) => {
-                s.events.send(LocalEvent::Disc(summary_of(&record, &d)));
+        match save_draft(&s.store, &id, body, &|| {}) {
+            Ok((d, summary)) => {
+                if let Some(summary) = summary {
+                    s.events.send(LocalEvent::Disc(summary));
+                }
                 Json(d).into_response()
             }
             Err(e) => internal(e.to_string()),
         }
     })
     .await
+}
+
+/// 下書きを rev+1 で保存し、流す一覧の 1 件を返す。一覧の 1 件は保存の**後に** disc.json を読み直して作る
+/// （保存の前に読んだ記録だと、その間に吸い出しが Done にした盤を古い Reading で上書きして見せてしまう）。
+/// 読み直せなければ一覧の 1 件は流さない。`after_save` は保存と読み直しの間の試験用の差し込み口（本番は何もしない）
+fn save_draft(
+    store: &StagingStore,
+    id: &DiscId,
+    body: DraftBody,
+    after_save: &dyn Fn(),
+) -> crate::Result<(DraftFile, Option<DiscSummary>)> {
+    let d = store.update_draft(id, |d| {
+        d.metadata = body.metadata;
+        if let Some(base) = body.base {
+            d.base = base;
+        }
+        d.typed = body.typed;
+        d.rev = d.rev.saturating_add(1);
+        d.updated_at = now_epoch();
+        Ok(())
+    })?;
+    after_save();
+    let summary = match store.load(id) {
+        Ok(r) => Some(summary_of(&r, &d)),
+        Err(e) => {
+            eprintln!("警告: 盤 {id} を読み直せないので一覧の更新を流しません（{e}）");
+            None
+        }
+    };
+    Ok((d, summary))
 }
 
 // ------------------------------------------------------------ 照会・ジャケット
@@ -387,5 +409,54 @@ pub async fn eject(State(s): State<Arc<UiState>>) -> Response {
     match m.eject().await {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => manager_error(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rips::store::NewDisc;
+
+    #[test]
+    fn draft_save_summary_reflects_disc_committed_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StagingStore::new(dir.path());
+        let toc = Toc::parse("1 3 30150 150 10150 20150").unwrap();
+        let r = store
+            .create(NewDisc {
+                toc,
+                ids: DiscIds::default(),
+                drive_model: None,
+                host: "test-mac".into(),
+                now: 10,
+            })
+            .unwrap();
+        store
+            .update(&r.id, |r| {
+                r.state = RipState::Reading;
+                Ok(())
+            })
+            .unwrap();
+        let mut metadata = store.load_draft(&r.id).unwrap().metadata;
+        metadata.album = "新しい名前".into();
+        let body = DraftBody {
+            metadata,
+            base: None,
+            typed: TypedIds::default(),
+        };
+        // 保存と一覧の 1 件の間に吸い出しが Done を確定した
+        let (d, summary) = save_draft(&store, &r.id, body, &|| {
+            store
+                .update(&r.id, |r| {
+                    r.state = RipState::Done;
+                    Ok(())
+                })
+                .unwrap();
+        })
+        .unwrap();
+        let summary = summary.unwrap();
+        assert_eq!(summary.state, RipState::Done);
+        assert_eq!(summary.album, "新しい名前");
+        assert_eq!(d.rev, 1);
     }
 }

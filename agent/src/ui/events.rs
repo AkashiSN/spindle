@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use spindle_cd::rip::RipProgress;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -23,6 +24,8 @@ use crate::rips::store::{DiscId, RipState};
 
 /// SSE の keep-alive の間隔
 pub const KEEP_ALIVE: Duration = Duration::from_secs(15);
+/// 受け手が遅れて出来事を落としたときに流す event 名（data は `{}`）
+pub const RESYNC: &str = "resync";
 
 /// 盤ごとの最後の進捗（取り込み中の盤だけ。終わった盤の分は消す）
 #[derive(Default)]
@@ -90,7 +93,8 @@ fn event_of(e: &LocalEvent) -> Option<Event> {
     }
 }
 
-/// `GET /api/local/events`: 繋いだ時点のドライブの帯を先に 1 つ流し、以後の出来事を流す
+/// `GET /api/local/events`: 繋いだ時点のドライブの帯を先に 1 つ流し、以後の出来事を流す。
+/// 遅れて落とした分があれば `resync` を 1 つ流して続ける
 pub async fn events(State(s): State<Arc<UiState>>) -> Response {
     // 帯より先に購読する（その間の出来事を落とさない）
     let rx = s.events.subscribe();
@@ -98,7 +102,14 @@ pub async fn events(State(s): State<Arc<UiState>>) -> Response {
         .rips
         .as_ref()
         .and_then(|m| event_of(&LocalEvent::Drive(m.drive_view())));
-    let live = BroadcastStream::new(rx).filter_map(|r| r.ok().and_then(|e| event_of(&e)));
+    // 遅れて出来事を落としたら `resync` を流す（画面は一覧と開いている盤を取り直す。Done を見落とさない）
+    let live = BroadcastStream::new(rx).filter_map(|r| match r {
+        Ok(e) => event_of(&e),
+        Err(BroadcastStreamRecvError::Lagged(n)) => {
+            eprintln!("警告: 画面への出来事を {n} 件落としたので resync を流します");
+            Some(Event::default().event(RESYNC).data("{}"))
+        }
+    });
     let stream = tokio_stream::iter(first)
         .chain(live)
         .map(Ok::<_, Infallible>);
