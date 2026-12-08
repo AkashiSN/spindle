@@ -29,7 +29,7 @@ fn fixture(reads: Vec<Vec<u8>>, store: MemStore) -> Fixture {
     let t = truth();
     let store = Arc::new(store);
     let lookup = Arc::new(FakeLookup {
-        ctdb: Some(vec![ctdb_entry(&t)]),
+        ctdb: Some(vec![ctdb_entry(&t).unwrap()]),
         ar: Some(Vec::new()),
         syndromes: None,
         table: None,
@@ -38,7 +38,9 @@ fn fixture(reads: Vec<Vec<u8>>, store: MemStore) -> Fixture {
     let env = RipCoreEnv {
         reader: Arc::new(FakeReader::new(reads)),
         lookup: lookup.clone(),
-        drive: Arc::new(FakeDrive { toc: toc() }),
+        drive: Arc::new(FakeDrive {
+            toc: toc().unwrap(),
+        }),
         offsets: store.clone(),
         drive_offset: DriveOffset::Auto,
         retries: 2,
@@ -61,7 +63,7 @@ async fn run(f: &Fixture) -> (Result<RipOutcome, RipCoreError>, Seen) {
     let s = Arc::clone(&seen);
     let r = rip_core(
         &f.env,
-        &toc(),
+        &toc().unwrap(),
         1,
         Arc::new(move |p| s.lock().unwrap().push(p)),
         CancellationToken::new(),
@@ -97,7 +99,7 @@ async fn rip_core_learns_offset_through_store() {
     assert_eq!((ctdb.outcome, ctdb.offset), (Outcome::Verified, 0));
     assert!(ctdb.tracks.iter().all(|t| t.matched));
     // 当てた後の CRC は正しいデータの CRC（オフセット 0）
-    let want = table(&t);
+    let want = table(&t).unwrap();
     for (i, c) in report.crcs.iter().enumerate() {
         assert_eq!(c.ctdb, want.ctdb_track(i, 0).unwrap());
     }

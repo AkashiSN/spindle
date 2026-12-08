@@ -171,7 +171,7 @@ mod tests {
     #[test]
     fn verdict_lookup_failure_is_unverified_not_not_in_db() {
         let s = disc_verdict(
-            &toc(),
+            &toc().unwrap(),
             &report(None, Some(not_found()), vec![failure(LookupKind::Ctdb)]),
         );
         assert_eq!(s.verdict, DiscVerdict::Unverified);
@@ -182,7 +182,7 @@ mod tests {
     fn verdict_ok_when_every_track_matches_some_method_at_offset_zero() {
         let ctdb = method(Outcome::Mismatch, 0, [true, true, false]);
         let ar = method(Outcome::Mismatch, 0, [false, false, true]);
-        let s = disc_verdict(&toc(), &report(Some(ctdb), Some(ar), Vec::new()));
+        let s = disc_verdict(&toc().unwrap(), &report(Some(ctdb), Some(ar), Vec::new()));
         assert_eq!(s.verdict, DiscVerdict::Ok);
         assert!(s.tracks.iter().all(|t| t.ok));
         assert_eq!(
@@ -196,7 +196,7 @@ mod tests {
     fn verdict_ok_ignores_failed_other_method() {
         let ctdb = method(Outcome::Verified, 0, [true; 3]);
         let s = disc_verdict(
-            &toc(),
+            &toc().unwrap(),
             &report(Some(ctdb), None, vec![failure(LookupKind::Accuraterip)]),
         );
         assert_eq!(s.verdict, DiscVerdict::Ok);
@@ -206,7 +206,10 @@ mod tests {
     #[test]
     fn verdict_match_at_nonzero_offset_is_not_ok() {
         let ctdb = method(Outcome::Verified, 6, [true; 3]);
-        let s = disc_verdict(&toc(), &report(Some(ctdb), Some(not_found()), Vec::new()));
+        let s = disc_verdict(
+            &toc().unwrap(),
+            &report(Some(ctdb), Some(not_found()), Vec::new()),
+        );
         assert_eq!(s.verdict, DiscVerdict::PartialMismatch);
         assert!(s.tracks.iter().all(|t| !t.ok));
     }
@@ -214,7 +217,7 @@ mod tests {
     #[test]
     fn verdict_both_not_found_is_not_in_db() {
         let s = disc_verdict(
-            &toc(),
+            &toc().unwrap(),
             &report(Some(not_found()), Some(not_found()), Vec::new()),
         );
         assert_eq!(s.verdict, DiscVerdict::NotInDb);
@@ -223,7 +226,7 @@ mod tests {
 
     #[test]
     fn verdict_old_report_without_failures_treats_none_as_unverified() {
-        let s = disc_verdict(&toc(), &report(None, None, Vec::new()));
+        let s = disc_verdict(&toc().unwrap(), &report(None, None, Vec::new()));
         assert_eq!(s.verdict, DiscVerdict::Unverified);
         assert_eq!(
             s.failed_lookups,
@@ -236,7 +239,7 @@ mod tests {
         // 候補があって合わないなら、もう片方が落ちていても「一部不一致」
         let ar = method(Outcome::Mismatch, 0, [true, false, false]);
         let s = disc_verdict(
-            &toc(),
+            &toc().unwrap(),
             &report(None, Some(ar), vec![failure(LookupKind::Ctdb)]),
         );
         assert_eq!(s.verdict, DiscVerdict::PartialMismatch);
@@ -244,7 +247,7 @@ mod tests {
 
     #[test]
     fn render_log_prints_mac_origin_only_when_present() {
-        let t = toc();
+        let t = toc().unwrap();
         let meta = crate::metadata::DiscMetadata {
             source: crate::metadata::MetadataSource::Manual,
             release_id: None,

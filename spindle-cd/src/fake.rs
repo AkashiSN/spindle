@@ -1,8 +1,8 @@
 //! 試験用の偽物（機能 `fake`）。吸い出しの中核（`rip_core`）を、実機のドライブ・ネットワーク・DB
 //! 無しで回すためのもの。`spindle-cd` の試験と `spindle-agent` の試験が共有する。
 //!
-//! ライブラリのコードなので `unwrap()` / `expect()` は使わない。定数から作る組み立て（TOC・CRC 表）が
-//! 失敗するのはこのファイルの定数を壊したときだけなので、その場合は [`must`] が理由を出して異常終了する
+//! ライブラリのコードなので `unwrap()` / `expect()` は使わない。失敗しうる組み立て（TOC・CRC 表・
+//! 照会の項）は [`FakeResult`] を返し、試験側が unwrap する
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -25,26 +25,19 @@ use crate::{BoxFuture, LookupError};
 pub const SECTOR: u64 = 588;
 pub const DRIVE: &str = "TEST DRIVE";
 
-/// 定数から作る組み立ての失敗（起こるのはこのファイルの定数を壊したときだけ）。理由を出して止まる
-fn must<T, E: std::fmt::Display>(r: Result<T, E>, what: &str) -> T {
-    match r {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("spindle_cd::fake: {what}: {e}");
-            std::process::abort()
-        }
-    }
-}
+/// 偽物の組み立ての失敗（TOC・CRC 表など。試験側が unwrap する）
+pub type FakeResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub fn toc() -> Toc {
-    must(
-        Toc::from_audio_sample_counts([750 * SECTOR, 600 * SECTOR, 900 * SECTOR]),
-        "TOC",
-    )
+pub fn toc() -> FakeResult<Toc> {
+    Ok(Toc::from_audio_sample_counts([
+        750 * SECTOR,
+        600 * SECTOR,
+        900 * SECTOR,
+    ])?)
 }
 
 /// 決定的な擬似乱数のインターリーブ i16（正しいデータ）
@@ -61,11 +54,11 @@ pub fn truth() -> Vec<i16> {
         .collect()
 }
 
-pub fn table(pcm: &[i16]) -> CrcTable {
-    let layout = must(toc().track_layout(), "レイアウト");
+pub fn table(pcm: &[i16]) -> FakeResult<CrcTable> {
+    let layout = toc()?.track_layout()?;
     let mut s = CrcSampler::new(&layout);
-    must(s.push(pcm), "CRC の入力");
-    must(s.finish(), "CRC の確定")
+    s.push(pcm)?;
+    Ok(s.finish()?)
 }
 
 /// ドライブのずれで `d` サンプル遅れて（負なら早く）読めたデータ
@@ -89,32 +82,34 @@ pub fn bytes(pcm: &[i16]) -> Vec<u8> {
 }
 
 /// 正しいデータの CTDB エントリ（パリティあり）
-pub fn ctdb_entry(pcm: &[i16]) -> CtdbEntry {
-    let t = table(pcm);
-    CtdbEntry {
+pub fn ctdb_entry(pcm: &[i16]) -> FakeResult<CtdbEntry> {
+    let t = table(pcm)?;
+    let toc = toc()?;
+    Ok(CtdbEntry {
         id: 1,
         confidence: 7,
         crc32: t.ctdb_disc(0).unwrap_or_default(),
         track_crcs: (0..3)
             .map(|i| t.ctdb_track(i, 0).unwrap_or_default())
             .collect(),
-        toc: toc().ctdb_toc(),
+        toc: toc.ctdb_toc(),
         npar: 8,
         stride: 5880,
         has_parity: Some("http://example.invalid/parity".into()),
         syndrome: None,
         parity: None,
-    }
+    })
 }
 
 /// 正しいデータの AccurateRip のエントリ（v1。信頼度 5）
-pub fn ar_entry(pcm: &[i16]) -> ArDiscEntry {
-    let layout = must(toc().track_layout(), "レイアウト");
+pub fn ar_entry(pcm: &[i16]) -> FakeResult<ArDiscEntry> {
+    let toc = toc()?;
+    let layout = toc.track_layout()?;
     let mut calc = ArCalculator::new(&layout);
-    must(calc.push(pcm), "AccurateRip の入力");
-    let crcs = must(calc.finish(), "AccurateRip の確定");
-    ArDiscEntry {
-        id: toc().accuraterip_id(),
+    calc.push(pcm)?;
+    let crcs = calc.finish()?;
+    Ok(ArDiscEntry {
+        id: toc.accuraterip_id(),
         tracks: crcs
             .iter()
             .map(|c| ArTrackEntry {
@@ -123,16 +118,13 @@ pub fn ar_entry(pcm: &[i16]) -> ArDiscEntry {
                 crc450: c.crc450.unwrap_or(0),
             })
             .collect(),
-    }
+    })
 }
 
-pub fn db_syndromes(pcm: &[i16]) -> DbSyndromes {
-    let mut s = must(
-        SyndromeSampler::new(pcm.len() as u64 / 2, 8),
-        "シンドローム",
-    );
-    must(s.push(pcm), "シンドロームの入力");
-    DbSyndromes::from_table(&must(s.finish(), "シンドロームの確定"))
+pub fn db_syndromes(pcm: &[i16]) -> FakeResult<DbSyndromes> {
+    let mut s = SyndromeSampler::new(pcm.len() as u64 / 2, 8)?;
+    s.push(pcm)?;
+    Ok(DbSyndromes::from_table(&s.finish()?))
 }
 
 /// flac が無ければ skip する（本体の `tests/cd_place.rs` と同じ動き）。`flac` が要る試験の先頭に置く
@@ -228,14 +220,14 @@ pub struct FakeLookup {
 
 impl FakeLookup {
     /// `pcm` から作った CTDB と AccurateRip の項を持つ（その PCM を吸えば照合が通る）
-    pub fn verifying(pcm: &[i16]) -> FakeLookup {
-        FakeLookup {
-            ctdb: Some(vec![ctdb_entry(pcm)]),
-            ar: Some(vec![ar_entry(pcm)]),
+    pub fn verifying(pcm: &[i16]) -> FakeResult<FakeLookup> {
+        Ok(FakeLookup {
+            ctdb: Some(vec![ctdb_entry(pcm)?]),
+            ar: Some(vec![ar_entry(pcm)?]),
             syndromes: None,
             table: None,
             table_calls: AtomicUsize::new(0),
-        }
+        })
     }
 
     /// CTDB も AccurateRip も照会に失敗する（`Status(503)`）
