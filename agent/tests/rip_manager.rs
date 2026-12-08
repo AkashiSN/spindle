@@ -658,6 +658,16 @@ async fn swap_unseen_by_tick_is_caught_before_eject() {
     r.m.wait_idle().await;
     assert_eq!(r.store.load(&a).unwrap().state, RipState::Done);
     assert_eq!(r.drive.eject_calls(), 0);
+    // 帯は B を指し、A を取り込み済みとは出さない
+    let v = r.m.drive_view();
+    assert_eq!(v.tracks.len(), 2, "見張りの TOC が B に替わっている");
+    assert!(v.known_disc.is_none());
+    // 次の周回で B を新しい盤として始める（入れ直さなくても）
+    r.m.tick(now()).await;
+    let b = r.m.busy_disc().expect("B の取り込みが始まっていない");
+    assert_ne!(b, a);
+    assert_eq!(r.store.load(&b).unwrap().toc, other_toc().ctdb_toc());
+    r.m.wait_idle().await;
 }
 
 #[tokio::test]

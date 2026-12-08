@@ -573,10 +573,18 @@ impl RipManager {
             toc.to_owned(),
         );
         let res = tokio::task::spawn_blocking(move || {
+            // 違う盤・読めない盤なら、見張りが使い回している TOC も捨てて読み直す（そのままだと
+            // snapshot が取り込んだ盤のままで、替わった盤を自動で取り込めない）
             match drive.read_toc() {
                 Ok(t) if t.ctdb_toc() == want => {}
-                Ok(_) => return Ok(false),
-                Err(e) => return Err(e),
+                Ok(_) => {
+                    monitor.invalidate_toc_and_poll(drive.as_ref(), now_epoch());
+                    return Ok(false);
+                }
+                Err(e) => {
+                    monitor.invalidate_toc_and_poll(drive.as_ref(), now_epoch());
+                    return Err(e);
+                }
             }
             monitor.eject_and_poll(drive.as_ref(), now_epoch())?;
             Ok(true)
