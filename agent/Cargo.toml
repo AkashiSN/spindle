@@ -42,4 +42,5 @@ tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10.1"
 security-framework = "3.7.0"

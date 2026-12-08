@@ -24,8 +24,10 @@ pub mod rediscover;
 pub mod rips;
 pub mod secrets;
 pub mod server;
+pub mod sleep;
 pub mod state;
 pub mod sync;
+pub mod tools;
 pub mod ui;
 
 /// エージェントのエラー。`Stop` はユーザへの案内付きで止めるもの（終了コード 1）

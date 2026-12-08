@@ -134,7 +134,7 @@ async fn status(State(s): State<Arc<UiState>>) -> Response {
             device_name: state.server.as_ref().map(|i| i.device_name.clone()),
             catalog_fetched_at: fetched_at,
             tools: Tools {
-                cloudflared: cloudflared_available(),
+                cloudflared: crate::tools::locate(crate::tools::Tool::Cloudflared).available(),
             },
         })
     })
@@ -152,21 +152,6 @@ async fn status(State(s): State<Arc<UiState>>) -> Response {
             Some(e.to_string()),
         ),
     }
-}
-
-/// `SPINDLE_AGENT_CLOUDFLARED` があればそのファイル、無ければ PATH に実行できる `cloudflared` があるか
-fn cloudflared_available() -> bool {
-    if let Some(p) = std::env::var_os("SPINDLE_AGENT_CLOUDFLARED").filter(|v| !v.is_empty()) {
-        return is_executable(Path::new(&p));
-    }
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|d| is_executable(&d.join("cloudflared")))
-    })
-}
-
-fn is_executable(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 /// 32 バイトの乱数の 16 進

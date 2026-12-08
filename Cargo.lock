@@ -1970,6 +1970,7 @@ dependencies = [
  "agent-proto",
  "axum",
  "caseless",
+ "core-foundation",
  "getrandom 0.4.3",
  "mime_guess",
  "reqwest",
