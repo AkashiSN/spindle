@@ -12,6 +12,7 @@ pub mod crctable;
 pub mod ctdb;
 pub mod device;
 pub mod driveoffsets;
+pub mod macdrive;
 pub mod metadata;
 pub mod musicbrainz;
 pub mod net;

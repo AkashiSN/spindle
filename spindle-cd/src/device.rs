@@ -237,7 +237,12 @@ fn subchannel_text(resp: &[u8; SUBCHANNEL_LEN], format: u8, len: usize) -> Optio
     if resp[4] != format || resp[8] & 0x80 == 0 {
         return None;
     }
-    let raw = &resp[9..9 + len + 1];
+    id_text(&resp[9..9 + len + 1], len)
+}
+
+/// ISRC / MCN の文字列検査。NUL 以降と前後の空白を落とし、ちょうど `len` 文字・ASCII 英数字・
+/// 全部 `0` でないときだけ大文字にして返す（Linux の READ SUB-CHANNEL と Mac の ioctl で共用）
+pub(crate) fn id_text(raw: &[u8], len: usize) -> Option<String> {
     let text = std::str::from_utf8(raw).ok()?.trim_end_matches('\0').trim();
     if text.len() != len
         || !text.is_ascii()
