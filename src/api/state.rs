@@ -8,6 +8,7 @@ use crate::domain::selection::SelectionStore;
 use crate::edit::Editor;
 use crate::fsroot::RootDir;
 use crate::gc::GcRoots;
+use crate::import::macrip::MacRipLocks;
 use crate::import::upload::{StagedReadCache, UploadLocks};
 use crate::jobs::handlers::download::DownloadStore;
 use crate::jobs::Jobs;
@@ -71,6 +72,8 @@ pub struct AppState {
     /// ライブラリのダウンロードの zip の置き場（main が download ジョブと共有する 1 つ）。
     /// 無いと `/api/downloads*` は 503
     pub downloads: Option<Arc<DownloadStore>>,
+    /// Mac の取り込みの受け口（鍵・上限）。無ければ Inbox の却下・再開は受信記録に触れない
+    pub macrip: Option<Arc<MacRipState>>,
 }
 
 /// アップロードの API が共有するもの
@@ -80,6 +83,13 @@ pub struct UploadsState {
     pub cfg: UploadConfig,
     /// ③ の表示のタグと指紋の覚え（画面が 2 秒ごとに取り直しても読み直さない）
     pub cache: StagedReadCache,
+}
+
+/// Mac の取り込みの受け口が共有するもの（計画 5）
+pub struct MacRipState {
+    /// main が作った 1 つの鍵の表の clone（GC と同じ表を指す。別に作らない）
+    pub locks: MacRipLocks,
+    pub cfg: UploadConfig,
 }
 
 /// ドライブとその監視状態の組
@@ -120,7 +130,14 @@ impl AppState {
             verify_logs: None,
             uploads: None,
             downloads: None,
+            macrip: None,
         }
+    }
+
+    /// Mac の取り込みの受け口を有効にする。`locks` は GC と共有する 1 つの表の clone を渡す
+    pub fn with_macrip(mut self, locks: MacRipLocks, cfg: UploadConfig) -> Self {
+        self.macrip = Some(Arc::new(MacRipState { locks, cfg }));
+        self
     }
 
     /// アップロードの API を有効にする。`locks` は upload ジョブと共有する 1 つの表の clone を渡す

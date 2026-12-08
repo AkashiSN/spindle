@@ -19,6 +19,7 @@ use crate::fsroot::{FileKind, RootDir};
 use crate::import::inbox::{
     destination, embedded_picture, propose, Destination, InboxDraft, RipLookup, SameTitle,
 };
+use crate::import::macrip::{transition_with_rejection, MacRipError};
 use crate::import::sidecar::{FileEntry, Sidecar, UploadEntry};
 use crate::jobs::handlers::inbox::new_inbox_job;
 use crate::jobs::handlers::inbox_rejudge::{new_inbox_rejudge_job, rejudge_active};
@@ -487,6 +488,79 @@ enum Transition {
     NotFound,
 }
 
+/// 件が Mac の取り込み（サイドカーに `mac` がある）なら、その rip_id と世代。
+/// `applies` が偽（今の状態では遷移しない）か、受け口が無い・件が無いなら `None`
+async fn mac_rip_of(
+    state: &AppState,
+    id: i64,
+    applies: impl Fn(&Item) -> bool,
+) -> Result<Option<(String, u32)>, ApiError> {
+    let (Some(_), Some(inbox)) = (state.macrip.as_ref(), state.inbox.clone()) else {
+        return Ok(None);
+    };
+    let Some(item) = state.db.read(move |c| dbinbox::get(c, id)).await? else {
+        return Ok(None);
+    };
+    if !applies(&item) {
+        return Ok(None);
+    }
+    tokio::task::spawn_blocking(move || {
+        let dir = RelPath::parse(&item.rel_dir).ok()?;
+        match Sidecar::read(&inbox, &dir) {
+            Ok(s) => s.and_then(|s| s.mac).map(|m| (m.rip_id, m.generation)),
+            Err(e) => {
+                tracing::warn!(dir = %item.rel_dir, error = %e, "件のサイドカーを読めない（受信記録には触れない）");
+                None
+            }
+        }
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("サイドカーの読み込みが異常終了: {e}")))
+}
+
+/// 件が Mac の取り込みなら、DB の遷移 `cas` を rip_id の鍵の中で受信記録の却下の記録と決まった順序で行う
+/// （[`transition_with_rejection`]。`rejected` は却下・破棄の要求、偽は再開）。そうでなければ `cas` だけを行う
+async fn with_mac_record<T, F, Fut>(
+    state: &AppState,
+    mac: Option<(String, u32)>,
+    rejected: bool,
+    moved: fn(&T) -> bool,
+    cas: F,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, crate::db::DbError>>,
+{
+    let (Some((rip_id, generation)), Some(mr), Some(inbox)) =
+        (mac, state.macrip.clone(), state.inbox.clone())
+    else {
+        return Ok(cas().await?);
+    };
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        transition_with_rejection(
+            &inbox,
+            &mr.locks,
+            &rip_id,
+            generation,
+            rejected,
+            now_epoch(),
+            || {
+                let out = handle.block_on(cas())?;
+                let m = moved(&out);
+                Ok((out, m))
+            },
+        )
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("却下の記録が異常終了: {e}")))?
+    .map_err(|e| match e {
+        MacRipError::Db(e) => ApiError::Db(*e),
+        e => ApiError::Internal(format!("受信記録に却下を記録できない: {e}")),
+    })
+}
+
 async fn transition(
     state: &AppState,
     id: i64,
@@ -497,13 +571,27 @@ async fn transition(
     if let Some(r) = unavailable(state) {
         return Ok(r);
     }
+    // Mac の取り込みの件の却下・再開は受信記録にも残す（件と rip_id を知るための読みは鍵の前でよい。
+    // 遷移そのものは鍵の中の CAS）。今の状態から遷移しない件は受信記録に触れない
+    let record = match to {
+        ItemState::Rejected => Some(true),
+        ItemState::Pending => Some(false),
+        _ => None,
+    };
+    let mac = match record {
+        Some(_) => {
+            let from = from.to_vec();
+            mac_rip_of(state, id, move |item| from.contains(&item.state)).await?
+        }
+        None => None,
+    };
     // 遷移は CAS（今の状態が `from` のどれかのときだけ）。外れたら 404 か 409 を状態で分ける。
     // 件の再判定が queued / running なら動かさない（同じトランザクションで見るので投入と競合しない）
     let from = from.to_vec();
     let ytmusic = state.config.ytmusic.enabled;
-    let moved = state
-        .db
-        .transaction(move |c| {
+    let db = state.db.clone();
+    let cas = move || async move {
+        db.transaction(move |c| {
             if dbinbox::get(c, id)?.is_none() {
                 return Ok(Transition::NotFound);
             }
@@ -518,7 +606,16 @@ async fn transition(
                 },
             )
         })
-        .await?;
+        .await
+    };
+    let moved = with_mac_record(
+        state,
+        mac,
+        record.unwrap_or(false),
+        |t: &Transition| matches!(t, Transition::Done),
+        cas,
+    )
+    .await?;
     Ok(match moved {
         Transition::Done => StatusCode::NO_CONTENT.into_response(),
         Transition::State => error_response(StatusCode::CONFLICT, "state"),
@@ -576,9 +673,19 @@ async fn discard_cas(state: &AppState, id: i64, request: bool) -> Result<Respons
     if let Some(r) = unavailable(state) {
         return Ok(r);
     }
-    let moved = state
-        .db
-        .transaction(move |c| {
+    // 破棄の要求は Mac の取り込みの件なら受信記録にも却下を残す（遷移の後）。破棄の取り消しは行を rejected に
+    // 戻すだけなので受信記録に触れない（rejected_at を消すと「最後に確定した操作が却下 ⇔ rejected_at」が崩れる）
+    let mac = if request {
+        mac_rip_of(state, id, |item| {
+            item.state == ItemState::Rejected && item.discard_requested_at.is_none()
+        })
+        .await?
+    } else {
+        None
+    };
+    let db = state.db.clone();
+    let cas = move || async move {
+        db.transaction(move |c| {
             let done = if request {
                 dbinbox::request_discard(c, id, now_epoch())?
             } else {
@@ -589,7 +696,9 @@ async fn discard_cas(state: &AppState, id: i64, request: bool) -> Result<Respons
             }
             Ok(dbinbox::get(c, id)?.map(|_| false))
         })
-        .await?;
+        .await
+    };
+    let moved = with_mac_record(state, mac, true, |m: &Option<bool>| *m == Some(true), cas).await?;
     Ok(match moved {
         Some(true) => StatusCode::NO_CONTENT.into_response(),
         Some(false) => error_response(StatusCode::CONFLICT, "state"),

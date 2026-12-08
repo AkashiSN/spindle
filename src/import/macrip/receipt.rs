@@ -12,6 +12,7 @@
 //! - 書き込みは tmp + fsync + rename（[`RootDir::create_tmp`] → [`RootDir::replace_file`]）
 //! - 書くたびに `seq` を 1 上げる。状態の問い合わせの応答に載せ、agent が古い応答を捨てる順序づけに使う
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -65,6 +66,15 @@ pub enum MacRipError {
     Io(#[from] std::io::Error),
     #[error("受信記録が読めない: {0}")]
     Json(#[from] serde_json::Error),
+    /// 状態の算出・却下の記録と遷移の途中の DB の失敗（大きいので箱に入れる）
+    #[error(transparent)]
+    Db(Box<crate::db::DbError>),
+}
+
+impl From<crate::db::DbError> for MacRipError {
+    fn from(e: crate::db::DbError) -> Self {
+        MacRipError::Db(Box::new(e))
+    }
 }
 
 impl From<RelPathError> for MacRipError {
@@ -445,26 +455,87 @@ fn with_receipt_impl<T>(
     f: impl FnOnce(&mut Option<Receipt>, &mut ReceiptSaver<'_>) -> Result<T, MacRipError>,
 ) -> Result<T, MacRipError> {
     with_lock_state(locks, rip_id, |state| {
-        let before = read_receipt(inbox, rip_id)?;
-        let mut saver = ReceiptSaver {
-            inbox,
-            rip_id,
-            state,
-            hook,
-            persisted: before.clone(),
-        };
-        let mut cur = before;
-        let out = f(&mut cur, &mut saver)?;
-        match cur {
-            None if saver.persisted.is_some() => Err(MacRipError::BadRequest(
-                "受信記録は with_receipt では消さない".into(),
-            )),
-            None => Ok(out),
-            Some(mut r) => {
-                saver.persist(&mut r, force)?;
-                Ok(out)
-            }
+        update_locked(inbox, rip_id, state, force, hook, f)
+    })
+}
+
+/// 鍵を持った状態で受信記録を読み、`f` で変えて書く（[`with_receipt_impl`] と [`ReceiptGuard::update`] の中身）
+fn update_locked<T>(
+    inbox: &RootDir,
+    rip_id: &str,
+    state: &mut LockState,
+    force: bool,
+    hook: Hook<'_>,
+    f: impl FnOnce(&mut Option<Receipt>, &mut ReceiptSaver<'_>) -> Result<T, MacRipError>,
+) -> Result<T, MacRipError> {
+    let before = read_receipt(inbox, rip_id)?;
+    let mut saver = ReceiptSaver {
+        inbox,
+        rip_id,
+        state,
+        hook,
+        persisted: before.clone(),
+    };
+    let mut cur = before;
+    let out = f(&mut cur, &mut saver)?;
+    match cur {
+        None if saver.persisted.is_some() => Err(MacRipError::BadRequest(
+            "受信記録は with_receipt では消さない".into(),
+        )),
+        None => Ok(out),
+        Some(mut r) => {
+            saver.persist(&mut r, force)?;
+            Ok(out)
         }
+    }
+}
+
+/// rip_id の鍵を持っていることの証し（[`with_receipt_guard`] が `f` に渡す）。鍵を持ったまま、受信記録の
+/// 読み書きと DB の操作（鍵 → DB の順序）を 1 つの直列化の単位にしたいとき（却下・再開の記録と遷移、
+/// 状態の問い合わせの補い）に使う
+pub struct ReceiptGuard<'a> {
+    rip_id: &'a str,
+    state: RefCell<&'a mut LockState>,
+}
+
+impl ReceiptGuard<'_> {
+    pub fn rip_id(&self) -> &str {
+        self.rip_id
+    }
+
+    /// 鍵の中で受信記録を読む
+    pub fn read(&self, inbox: &RootDir) -> Result<Option<Receipt>, MacRipError> {
+        read_receipt(inbox, self.rip_id)
+    }
+
+    /// 鍵の中で [`with_receipt`]（`force` なら [`with_receipt_forced`]）と同じ更新をする。
+    /// `f` の中から同じ証しで入れ子に呼ぶと Err
+    pub fn update<T>(
+        &self,
+        inbox: &RootDir,
+        force: bool,
+        f: impl FnOnce(&mut Option<Receipt>) -> Result<T, MacRipError>,
+    ) -> Result<T, MacRipError> {
+        let mut state = self
+            .state
+            .try_borrow_mut()
+            .map_err(|_| MacRipError::BadRequest("受信記録の更新を入れ子にはできない".into()))?;
+        update_locked(inbox, self.rip_id, &mut state, force, &no_hook, |r, _| f(r))
+    }
+}
+
+/// rip_id ごとの鍵を取り、その証し（[`ReceiptGuard`]）を `f` に渡す。不正な id では鍵の表に項を作らない
+pub fn with_receipt_guard<T>(
+    locks: &MacRipLocks,
+    rip_id: &str,
+    f: impl FnOnce(&ReceiptGuard<'_>) -> Result<T, MacRipError>,
+) -> Result<T, MacRipError> {
+    with_lock_state(locks, rip_id, |state| {
+        let guard = ReceiptGuard {
+            rip_id,
+            state: RefCell::new(state),
+        };
+        f(&guard)
     })
 }
 
