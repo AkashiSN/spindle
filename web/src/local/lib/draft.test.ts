@@ -8,6 +8,7 @@ import {
   changedFields,
   copyNotation,
   discDraftFromMetadata,
+  fieldLabel,
   isEmptyMetadata,
   metadataFromDiscDraft,
 } from './draft'
@@ -118,6 +119,20 @@ describe('changedFields', () => {
     d.disc_no = 2
     d.category = ''
     expect([...changedFields(meta(), d)].sort()).toEqual(['album', 'disc_no', 'label'])
+  })
+  it('枚数の変更も直した欄', () => {
+    const d = meta()
+    d.disc_count = 2
+    expect([...changedFields(meta(), d)]).toEqual(['disc_count'])
+  })
+})
+
+describe('fieldLabel', () => {
+  it('アルバムの欄と曲の欄', () => {
+    expect(fieldLabel('album_artist')).toBe('アルバムアーティスト')
+    expect(fieldLabel('disc_count')).toBe('枚数')
+    expect(fieldLabel('tracks.2.title')).toBe('3 行目のタイトル')
+    expect(fieldLabel('tracks.0.artist')).toBe('1 行目のアーティスト')
   })
 })
 

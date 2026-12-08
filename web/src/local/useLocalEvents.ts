@@ -2,8 +2,8 @@
 // 遅れて落とした出来事があったときの resync（data は `{}`）。
 //
 // EventSource は 401 を見せないので、onerror で /api/local/status を 1 回呼ぶ（401 なら apiFetch が
-// onUnauthorized で知らせる）。そのうえで 3 秒後に繋ぎ直す。繋ぎ直したら途中の出来事を落としている
-// かもしれないので resync と同じ扱い（一覧と開いている盤を取り直す）にする
+// onUnauthorized で知らせる）。そのうえで 3 秒後に繋ぎ直す。繋がるたびに（最初も）resync と同じ扱いで
+// 取り直す（最初の取得と SSE が繋がるまでの間・切れていた間の出来事を落としているかもしれない）
 
 import { useEffect, useRef } from 'react'
 import { apiFetch } from '../api/client'
@@ -15,7 +15,7 @@ export interface LocalEventHandlers {
   onDisc: (d: DiscSummary) => void
   onDraftSaved: (id: string, rev: number) => void
   onProgress: (disc: string, p: RipProgress) => void
-  /** 出来事を落とした・繋ぎ直した。一覧と開いている盤を取り直す */
+  /** 出来事を落とした・繋がった。一覧・開いている盤・ドライブを取り直す */
   onResync: () => void
 }
 
@@ -43,19 +43,12 @@ export function useLocalEvents(enabled: boolean, handlers: LocalEventHandlers): 
     let es: EventSource | null = null
     let timer: ReturnType<typeof setTimeout> | null = null
     let closed = false
-    /** 1 度でも切れたら、次に繋がったとき取り直す */
-    let lost = false
 
     const connect = () => {
       if (closed) return
       const src = new EventSource('/api/local/events')
       es = src
-      src.onopen = () => {
-        if (lost) {
-          lost = false
-          ref.current.onResync()
-        }
-      }
+      src.onopen = () => ref.current.onResync()
       src.addEventListener('drive', (e) => {
         const d = parse(e)
         if (d) ref.current.onDrive(d as unknown as DriveView)
@@ -79,7 +72,6 @@ export function useLocalEvents(enabled: boolean, handlers: LocalEventHandlers): 
         src.close()
         if (es === src) es = null
         if (closed) return
-        lost = true
         apiFetch<unknown>('/api/local/status').catch(() => {
           // 401 は onUnauthorized が知らせる。ほかの失敗（エージェントが止まった）は繋ぎ直しで待つ
         })

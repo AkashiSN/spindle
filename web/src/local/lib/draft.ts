@@ -66,7 +66,7 @@ export function metadataFromDiscDraft(d: DiscDraft): DiscMetadata {
   }
 }
 
-/** 「直した欄」のキー: `album` など ＋ `tracks.<i>.title` / `tracks.<i>.artist`（i は 0 始まりの行） */
+/** 「直した欄」のキー: `album`・`disc_no`・`disc_count` など ＋ `tracks.<i>.title` / `tracks.<i>.artist`（i は 0 始まりの行） */
 export function changedFields(base: DiscMetadata, d: DiscMetadata): Set<string> {
   const out = new Set<string>()
   const text = (v: string | null | undefined) => v ?? ''
@@ -78,6 +78,7 @@ export function changedFields(base: DiscMetadata, d: DiscMetadata): Set<string> 
     ['catalog_number', text(base.catalog_number), text(d.catalog_number)],
     ['barcode', text(base.barcode), text(d.barcode)],
     ['disc_no', base.disc_no, d.disc_no],
+    ['disc_count', base.disc_count, d.disc_count],
     ['category', text(base.category), text(d.category)],
   ]
   for (const [k, a, b] of pairs) if (a !== b) out.add(k)
@@ -135,4 +136,23 @@ export function isEmptyMetadata(m: DiscMetadata): boolean {
     blank(m.barcode) &&
     m.tracks.every((t) => blank(t.title) && blank(t.artist))
   )
+}
+
+const FIELD_LABELS: Record<string, string> = {
+  album: 'アルバム',
+  album_artist: 'アルバムアーティスト',
+  date: '日付',
+  label: 'レーベル',
+  catalog_number: '品番',
+  barcode: 'JAN/UPC',
+  disc_no: 'ディスク番号',
+  disc_count: '枚数',
+  category: 'category',
+}
+
+/** `changedFields` のキーを画面の欄の名前に（`tracks.2.title` → 「3 行目のタイトル」） */
+export function fieldLabel(key: string): string {
+  const m = /^tracks\.(\d+)\.(title|artist)$/.exec(key)
+  if (m) return `${Number(m[1]) + 1} 行目の${m[2] === 'title' ? 'タイトル' : 'アーティスト'}`
+  return FIELD_LABELS[key] ?? key
 }

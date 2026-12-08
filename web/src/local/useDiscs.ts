@@ -1,30 +1,40 @@
 // 左の「取り込んだ盤」と真ん中の盤の詳細、ドライブの帯の状態。SSE（useLocalEvents）で更新する。
 //
-// - disc: 一覧の 1 件を差し替える（無い盤なら一覧を取り直す）。開いている盤なら詳細も取り直す。
+// - disc: 一覧の 1 件を差し替える（無い盤なら先頭に足して一覧も取り直す）。開いている盤なら詳細も取り直す。
 //   盤の状態が変わるのはこの出来事だけ（Mac には Place の進捗が無く、取り込みは disc の Done / Failed などで終わる）
 // - progress: 取り込み中の盤の進み具合（相は progress の phase から）
 // - draft_saved: 状態を持たないので、その盤を取り直して一覧の 1 件と（開いていれば）詳細を差し替える
-// - resync / 繋ぎ直し: 一覧と開いている盤を取り直す
+// - resync / 繋がった: 一覧・開いている盤・ドライブ（/api/local/status）を取り直す
+//
+// 古い応答で新しい状態を上書きしない: 出来事と取得の始まりに通し番号（tick）を振り、盤ごと・ドライブごとに
+// 「いま見えている状態がいつの時点のものか」を覚える。取得の応答は、始めた時点がそれより新しいときだけ当てる
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { RipProgress } from '../lib/cdRip'
 import { Latest } from '../lib/latest'
-import { getDisc, getDiscs, type DiscDetail, type DiscList, type DiscSummary, type DriveView } from './api'
+import {
+  getDisc,
+  getDiscs,
+  getStatus,
+  type DiscDetail,
+  type DiscList,
+  type DiscSummary,
+  type DriveView,
+} from './api'
 import { useLocalEvents } from './useLocalEvents'
 
 function isRipping(d: Pick<DiscSummary, 'state'>): boolean {
   return d.state === 'reading' || d.state === 'encoding'
 }
 
-function upsert(list: DiscList, d: DiscSummary): DiscList {
-  return { ...list, discs: list.discs.map((x) => (x.id === d.id ? d : x)) }
-}
-
 export interface DiscsState {
   list: DiscList | null
   listError: string | null
   drive: DriveView | null
-  setDrive: (d: DriveView | null) => void
+  /** 起動時の /api/local/status の drive を入れる（それより新しい出来事があれば無視する） */
+  seedDrive: (d: DriveView | null, startedAt: number) => void
+  /** 取得を始める時点の通し番号（seedDrive に渡す） */
+  now: () => number
   /** 取り込み中の盤の最後の進み具合（盤の id → 進捗） */
   progress: Record<string, RipProgress>
   selectedId: string | null
@@ -41,9 +51,9 @@ function message(e: unknown): string {
 }
 
 export function useDiscs(enabled: boolean): DiscsState {
-  const [list, setList] = useState<DiscList | null>(null)
+  const [list, setListState] = useState<DiscList | null>(null)
   const [listError, setListError] = useState<string | null>(null)
-  const [drive, setDrive] = useState<DriveView | null>(null)
+  const [drive, setDriveState] = useState<DriveView | null>(null)
   const [progress, setProgress] = useState<Record<string, RipProgress>>({})
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [detail, setDetail] = useState<DiscDetail | null>(null)
@@ -51,63 +61,55 @@ export function useDiscs(enabled: boolean): DiscsState {
   const selectedRef = useRef<string | null>(null)
   const listGen = useRef(new Latest())
   const detailGen = useRef(new Latest())
-  /** 一度でも自動で盤を選んだか（最初の一覧で選ぶ。以後は利用者の選択を動かさない） */
+  /** 一度でも自動で盤を選んだか（最初の一覧で選ぶ） */
   const autoSelected = useRef(false)
   const listRef = useRef<DiscList | null>(null)
+  /** 通し番号と、盤ごと・ドライブの「見えている状態の時点」 */
+  const tick = useRef(0)
+  const fresh = useRef(new Map<string, number>())
+  const driveFresh = useRef(0)
 
-  /** 盤を取り直し、一覧の 1 件と（開いていれば）詳細を差し替える */
-  const fetchDisc = useCallback((discId: string) => {
-    const open = selectedRef.current === discId
-    const gen = open ? detailGen.current.next() : null
-    getDisc(discId)
-      .then((d) => {
-        setList((l) => {
-          const next = l == null ? l : upsert(l, d.summary)
-          listRef.current = next
-          return next
-        })
-        if (d.progress != null) setProgress((p) => ({ ...p, [discId]: d.progress! }))
-        if (gen != null && detailGen.current.isCurrent(gen) && selectedRef.current === discId) {
-          setDetail(d)
-          setDetailError(null)
-        }
-      })
-      .catch((e: unknown) => {
-        if (gen != null && detailGen.current.isCurrent(gen) && selectedRef.current === discId) setDetailError(message(e))
-      })
+  const next = useCallback(() => ++tick.current, [])
+  const setList = useCallback((f: (l: DiscList | null) => DiscList | null) => {
+    const l = f(listRef.current)
+    listRef.current = l
+    setListState(l)
   }, [])
 
-  const applyList = useCallback((l: DiscList) => {
-    listRef.current = l
-    setList(l)
-    setListError(null)
-    if (!autoSelected.current) {
-      autoSelected.current = true
-      if (selectedRef.current == null) {
-        const first = l.discs.find(isRipping) ?? l.discs[0]
-        if (first) {
-          selectedRef.current = first.id
-          setSelectedId(first.id)
-          fetchDisc(first.id)
-        }
-      }
-    }
-  }, [fetchDisc])
-
-  const reloadList = useCallback(() => {
-    const id = listGen.current.next()
-    getDiscs()
-      .then((l) => {
-        if (listGen.current.isCurrent(id)) applyList(l)
-      })
-      .catch((e: unknown) => {
-        if (listGen.current.isCurrent(id)) setListError(message(e))
-      })
-  }, [applyList])
-
-  const reloadDetail = useCallback(() => {
-    if (selectedRef.current != null) fetchDisc(selectedRef.current)
-  }, [fetchDisc])
+  /** 盤を取り直し、一覧の 1 件と進捗と（開いていれば）詳細を差し替える */
+  const fetchDisc = useCallback(
+    (discId: string) => {
+      const start = next()
+      const open = selectedRef.current === discId
+      const gen = open ? detailGen.current.next() : null
+      getDisc(discId)
+        .then((d) => {
+          // 取得を始めた後に出来事か新しい応答が当たっていれば、一覧の行と進捗はそちらを残す
+          if (start > (fresh.current.get(discId) ?? 0)) {
+            fresh.current.set(discId, start)
+            setList((l) =>
+              l == null ? l : { ...l, discs: l.discs.map((x) => (x.id === discId ? d.summary : x)) },
+            )
+            setProgress((p) => {
+              if (d.progress != null) return { ...p, [discId]: d.progress }
+              if (!(discId in p)) return p
+              const rest = { ...p }
+              delete rest[discId]
+              return rest
+            })
+          }
+          if (gen != null && detailGen.current.isCurrent(gen) && selectedRef.current === discId) {
+            setDetail(d)
+            setDetailError(null)
+          }
+        })
+        .catch((e: unknown) => {
+          if (gen != null && detailGen.current.isCurrent(gen) && selectedRef.current === discId)
+            setDetailError(message(e))
+        })
+    },
+    [next, setList],
+  )
 
   const select = useCallback(
     (id: string | null) => {
@@ -123,6 +125,65 @@ export function useDiscs(enabled: boolean): DiscsState {
     [fetchDisc],
   )
 
+  /** 何も開いていなければ取り込み中の盤を開く */
+  const openRipping = useCallback(
+    (id: string | null) => {
+      if (id != null && selectedRef.current == null) select(id)
+    },
+    [select],
+  )
+
+  const reloadList = useCallback(() => {
+    const gen = listGen.current.next()
+    const start = next()
+    getDiscs()
+      .then((got) => {
+        if (!listGen.current.isCurrent(gen)) return
+        const cur = listRef.current
+        const curById = new Map((cur?.discs ?? []).map((d) => [d.id, d]))
+        const newer = (id: string) => (fresh.current.get(id) ?? 0) > start
+        // 取得を始めた後に出来事で変わった行は今の行を残す。応答に無い行も、出来事で足したものなら残す
+        const discs = got.discs.map((d) => (newer(d.id) && curById.has(d.id) ? curById.get(d.id)! : d))
+        const ids = new Set(discs.map((d) => d.id))
+        const kept = (cur?.discs ?? []).filter((d) => !ids.has(d.id) && newer(d.id))
+        for (const d of got.discs) if (!newer(d.id)) fresh.current.set(d.id, start)
+        const merged: DiscList = { discs: [...kept, ...discs], broken: got.broken }
+        setList(() => merged)
+        setListError(null)
+        if (selectedRef.current == null) {
+          const ripping = merged.discs.find(isRipping)
+          if (ripping) select(ripping.id)
+          else if (!autoSelected.current && merged.discs[0]) select(merged.discs[0].id)
+        }
+        autoSelected.current = true
+      })
+      .catch((e: unknown) => {
+        if (listGen.current.isCurrent(gen)) setListError(message(e))
+      })
+  }, [next, setList, select])
+
+  const reloadDetail = useCallback(() => {
+    if (selectedRef.current != null) fetchDisc(selectedRef.current)
+  }, [fetchDisc])
+
+  const applyDrive = useCallback(
+    (d: DriveView | null, start: number) => {
+      if (start <= driveFresh.current) return
+      driveFresh.current = start
+      setDriveState(d)
+    },
+    [],
+  )
+
+  const reloadDrive = useCallback(() => {
+    const start = next()
+    getStatus()
+      .then((s) => applyDrive(s.drive, start))
+      .catch(() => {
+        // 401 は onUnauthorized が知らせる。ほかは次の出来事で追いつく
+      })
+  }, [next, applyDrive])
+
   // 最初の一覧
   useEffect(() => {
     if (enabled) reloadList()
@@ -130,37 +191,40 @@ export function useDiscs(enabled: boolean): DiscsState {
 
   useLocalEvents(enabled, {
     onDrive: (d) => {
-      setDrive(d)
+      applyDrive(d, next())
       // 新しい取り込みが始まった（一覧にまだ無い）
       if (d.ripping != null && !(listRef.current?.discs ?? []).some((x) => x.id === d.ripping)) reloadList()
+      openRipping(d.ripping)
     },
     onDisc: (d) => {
+      fresh.current.set(d.id, next())
       const known = (listRef.current?.discs ?? []).some((x) => x.id === d.id)
-      if (known) {
-        setList((l) => {
-          const next = l == null ? l : upsert(l, d)
-          listRef.current = next
-          return next
-        })
-      } else {
-        reloadList()
-        // 新しい盤の取り込みが始まり、何も開いていなければその盤を開く
-        if (selectedRef.current == null && isRipping(d)) select(d.id)
-      }
+      setList((l) => {
+        if (l == null) return l
+        return known
+          ? { ...l, discs: l.discs.map((x) => (x.id === d.id ? d : x)) }
+          : { ...l, discs: [d, ...l.discs] }
+      })
+      if (!known) reloadList()
       if (!isRipping(d))
         setProgress((p) => {
           if (!(d.id in p)) return p
-          const next = { ...p }
-          delete next[d.id]
-          return next
+          const rest = { ...p }
+          delete rest[d.id]
+          return rest
         })
+      else openRipping(d.id)
       if (selectedRef.current === d.id) fetchDisc(d.id)
     },
-    onDraftSaved: (id) => fetchDisc(id),
+    onDraftSaved: (id) => {
+      fresh.current.set(id, next())
+      fetchDisc(id)
+    },
     onProgress: (disc, p) => setProgress((cur) => ({ ...cur, [disc]: p })),
     onResync: () => {
       reloadList()
       reloadDetail()
+      reloadDrive()
     },
   })
 
@@ -168,7 +232,8 @@ export function useDiscs(enabled: boolean): DiscsState {
     list,
     listError,
     drive,
-    setDrive,
+    seedDrive: applyDrive,
+    now: next,
     progress,
     selectedId,
     select,

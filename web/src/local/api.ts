@@ -242,10 +242,13 @@ export function getDisc(id: string, signal?: AbortSignal): Promise<DiscDetail> {
   return apiFetch<DiscDetail>(`/api/local/discs/${encodeURIComponent(id)}`, { signal })
 }
 
-/** 下書きを保存する（rev を 1 つ上げて返る）。400 bad_request は TOC と合わない内容 */
+/**
+ * 下書きを保存する（rev を 1 つ上げて返る）。400 bad_request は TOC と合わない内容。
+ * `base_rev`（編集の元にした rev）が今の rev と違えば 409 draft_conflict で、下書きは変わらない
+ */
 export function putDraft(
   id: string,
-  body: { metadata: DiscMetadata; base?: DiscMetadata; typed: TypedIds },
+  body: { metadata: DiscMetadata; base?: DiscMetadata; typed: TypedIds; base_rev?: number },
 ): Promise<DraftFile> {
   return apiFetch<DraftFile>(`/api/local/discs/${encodeURIComponent(id)}/draft`, {
     method: 'PUT',

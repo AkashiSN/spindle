@@ -10,6 +10,7 @@
 // 盤を初めて開いたとき、下書きが空なら一度だけ自動で照会する
 
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
+import { ApiError } from '../api/client'
 import { CdCandidates } from '../components/CdCandidates'
 import { useCdLookup, type CdLookupState } from '../hooks/useCdLookup'
 import {
@@ -51,6 +52,7 @@ import {
   changedFields,
   copyNotation,
   discDraftFromMetadata,
+  fieldLabel,
   isEmptyMetadata,
   metadataFromDiscDraft,
   type CopyTarget,
@@ -65,6 +67,38 @@ const OFFSET_SOURCE_LABELS: Record<OffsetSource, string> = {
 }
 
 const REPLACE_CONFIRM = '直した内容を候補で置き換えますか'
+
+/** 弾かれた保存の内容。`rev` は弾かれたときの元の rev（読み込み直しが済んだかの目安） */
+type DraftSnapshot = { form: DiscDraft; base: DiscMetadata; typed: TypedIds; rev: number }
+
+/**
+ * 下書きの保存の順番待ち（盤ごと・モジュールに 1 つ）。画面を開き直しても前の保存の後に並ぶので、
+ * 閉じたときの保存が開き直した後の新しい保存を上書きしない。job は reject しないこと
+ */
+const saveQueues = new Map<string, Promise<void>>()
+
+function enqueueSave(id: string, job: () => Promise<void>): void {
+  const next = (saveQueues.get(id) ?? Promise.resolve()).then(job)
+  saveQueues.set(id, next)
+  void next.then(() => {
+    if (saveQueues.get(id) === next) saveQueues.delete(id)
+  })
+}
+
+/** 保存が draft_conflict で弾かれた盤の、この画面の内容（画面を閉じた後に弾かれた分も、次に開いたときに出す） */
+const conflicts = new Map<string, DraftSnapshot>()
+
+function isDraftConflict(e: unknown): boolean {
+  return e instanceof ApiError && e.code === 'draft_conflict'
+}
+
+/** 控えの値（`changedFields` のキーで引く）。空は「（空）」 */
+function snapshotValue(m: DiscMetadata, key: string): string {
+  const t = /^tracks\.(\d+)\.(title|artist)$/.exec(key)
+  const v = t ? m.tracks[Number(t[1])]?.[t[2] as 'title' | 'artist'] : (m as unknown as Record<string, unknown>)[key]
+  const text = v == null ? '' : String(v)
+  return text === '' ? '（空）' : text
+}
 
 /** 自動の照会を済ませた盤（この画面を開いている間。開き直しで何度も引かない） */
 const autoLooked = new Set<string>()
@@ -116,11 +150,15 @@ export function DiscPane({
   const [base, setBase] = useState<DiscMetadata>(detail.draft.base)
   const [typed, setTypedState] = useState<TypedIds>(detail.draft.typed)
   const [knownRev, setKnownRev] = useState(detail.draft.rev)
+  /** 保存の元にした rev（base_rev）。保存の順番待ちの中で読むので ref。保存が通るたび・下書きを取り込むたびに進む */
+  const baseRev = useRef(detail.draft.rev)
   /** 利用者の変更の通し番号と、保存し終えた番号（違えば保存していない変更がある） */
   const [edit, setEdit] = useState(0)
   const [saved, setSaved] = useState(0)
   const [inFlight, setInFlight] = useState(0)
   const [save, setSave] = useState<SaveState>({ kind: 'idle' })
+  /** 保存が draft_conflict で弾かれたときの、この画面の内容（当て直すか捨てるかを利用者が選ぶ） */
+  const [conflict, setConflict] = useState<DraftSnapshot | null>(() => conflicts.get(detail.summary.id) ?? null)
   const [busy, setBusy] = useState<'recheck' | 'cancel' | 'rerip' | null>(null)
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null)
   const cd = useCdLookup('/api/local/cd/lookup')
@@ -133,6 +171,11 @@ export function DiscPane({
     setBase(detail.draft.base)
     setTypedState(detail.draft.typed)
   }
+
+  // 取り込んだ下書きの rev を保存の元にする（自分の保存はその場で進める）
+  useEffect(() => {
+    baseRev.current = knownRev
+  }, [knownRev])
 
   // reducer の品番・JAN（候補の食い違いの注意と「さらに広げて探す」が使う）をいつも手元に揃える
   const setCdTyped = cd.setTyped
@@ -148,26 +191,48 @@ export function DiscPane({
   useEffect(() => {
     latest.current = { form, base, typed, edit }
   })
-  const queue = useRef<Promise<void>>(Promise.resolve())
   const problems = validateDraft(form)
+
+  /** 保存が弾かれた（ほかの画面が先に保存した）。この画面の内容を控えて、下書きを読み込み直す */
+  const onReloadRef = useRef(onReload)
+  useEffect(() => {
+    onReloadRef.current = onReload
+  })
+  const onConflict = useCallback(() => {
+    const cur = latest.current
+    const mine: DraftSnapshot = { form: cur.form, base: cur.base, typed: cur.typed, rev: baseRev.current }
+    conflicts.set(id, mine)
+    setConflict(mine)
+    // 保存していない変更は控えに移したので、読み込み直した下書きを取り込めるようにする
+    setSaved(cur.edit)
+    setSave({ kind: 'idle' })
+    onReloadRef.current()
+  }, [id])
 
   const flush = useCallback(() => {
     const snap = latest.current
     setInFlight((n) => n + 1)
     setSave({ kind: 'saving' })
-    queue.current = queue.current.then(async () => {
+    enqueueSave(id, async () => {
       try {
-        const d = await putDraft(id, { metadata: metadataFromDiscDraft(snap.form), base: snap.base, typed: snap.typed })
+        const d = await putDraft(id, {
+          metadata: metadataFromDiscDraft(snap.form),
+          base: snap.base,
+          typed: snap.typed,
+          base_rev: baseRev.current,
+        })
+        baseRev.current = d.rev
         setKnownRev(d.rev)
         setSaved((cur) => Math.max(cur, snap.edit))
         setSave(latest.current.edit === snap.edit ? { kind: 'saved' } : { kind: 'saving' })
       } catch (e) {
-        setSave({ kind: 'error', text: `保存できませんでした: ${discError(e)}` })
+        if (isDraftConflict(e)) onConflict()
+        else setSave({ kind: 'error', text: `保存できませんでした: ${discError(e)}（5 秒後にもう一度保存します）` })
       } finally {
         setInFlight((n) => n - 1)
       }
     })
-  }, [id])
+  }, [id, onConflict])
 
   const dirty = edit !== saved
   const valid = problems.length === 0
@@ -176,8 +241,16 @@ export function DiscPane({
     const t = setTimeout(flush, 1000)
     return () => clearTimeout(t)
   }, [dirty, valid, edit, flush])
+  // 保存に失敗したら 5 秒後にもう一度
+  const failed = save.kind === 'error'
+  useEffect(() => {
+    if (!failed || !dirty || !valid) return
+    const t = setTimeout(flush, 5000)
+    return () => clearTimeout(t)
+  }, [failed, dirty, valid, flush])
 
-  // 別の盤へ移る・画面を閉じるときに、保存していない変更を送っておく
+  // 別の盤へ移る・画面を閉じるときに、保存していない変更を送っておく（盤ごとの順番待ちに載せるので、
+  // 開き直した画面の保存と順序が入れ替わらない。弾かれたら控えを残し、次に開いたときに出す）
   const pending = useRef({ dirty, valid })
   useEffect(() => {
     pending.current = { dirty, valid }
@@ -186,19 +259,36 @@ export function DiscPane({
     () => () => {
       const p = pending.current
       const snap = latest.current
-      // 進行中の保存の後に送る（古い内容が後から届いて上書きしないように）
-      if (p.dirty && p.valid)
-        queue.current = queue.current
-          .then(() => putDraft(id, { metadata: metadataFromDiscDraft(snap.form), base: snap.base, typed: snap.typed }))
-          .then(
-            () => undefined,
-            () => {
-              // 画面から外れた後なので出す場所が無い（次に開いたとき保存前の下書きに戻る）
-            },
-          )
+      if (!(p.dirty && p.valid)) return
+      enqueueSave(id, async () => {
+        try {
+          await putDraft(id, {
+            metadata: metadataFromDiscDraft(snap.form),
+            base: snap.base,
+            typed: snap.typed,
+            base_rev: baseRev.current,
+          })
+        } catch (e) {
+          if (isDraftConflict(e)) conflicts.set(id, { form: snap.form, base: snap.base, typed: snap.typed, rev: baseRev.current })
+          // ほかの失敗は画面から外れた後なので出す場所が無い（次に開いたとき保存前の下書きに戻る）
+        }
+      })
     },
     [id],
   )
+
+  const reapplyMine = () => {
+    if (conflict == null) return
+    conflicts.delete(id)
+    setConflict(null)
+    setBase(conflict.base)
+    setTypedState(conflict.typed)
+    change(conflict.form)
+  }
+  const discardMine = () => {
+    conflicts.delete(id)
+    setConflict(null)
+  }
 
   // ---------------------------------------------------------------- 「表記を写す」
   useEffect(() => {
@@ -496,6 +586,15 @@ export function DiscPane({
             {save.kind === 'saving' ? '保存しています…' : save.kind === 'saved' && !dirty ? '保存しました' : ''}
           </span>
         </div>
+        {conflict != null && (
+          <ConflictNote
+            mine={metadataFromDiscDraft(conflict.form)}
+            current={metadataFromDiscDraft(form)}
+            reloaded={knownRev > conflict.rev}
+            onReapply={reapplyMine}
+            onDiscard={discardMine}
+          />
+        )}
         {save.kind === 'error' && (
           <p className="message error" role="alert">
             {save.text}
@@ -507,3 +606,57 @@ export function DiscPane({
   )
 }
 
+
+/** 保存が弾かれたときの知らせ。この画面の内容のうち、読み込み直した下書きと違う欄を見せる */
+function ConflictNote({
+  mine,
+  current,
+  reloaded,
+  onReapply,
+  onDiscard,
+}: {
+  mine: DiscMetadata
+  current: DiscMetadata
+  /** 読み込み直した下書きをフォームに取り込み終えた */
+  reloaded: boolean
+  onReapply: () => void
+  onDiscard: () => void
+}) {
+  const keys = [...changedFields(current, mine)]
+  if (!reloaded) {
+    return (
+      <div className="conflict" role="alert">
+        <p>ほかの画面で下書きが保存されました。読み込み直しています…</p>
+      </div>
+    )
+  }
+  return (
+    <div className="conflict" role="alert">
+      <p>ほかの画面で下書きが保存されました。読み込み直しました</p>
+      {keys.length > 0 ? (
+        <>
+          <p className="note">保存できなかったこの画面の変更（当て直すと次の欄がこの値になります）:</p>
+          <ul>
+            {keys.map((k) => (
+              <li key={k}>
+                {fieldLabel(k)}: {snapshotValue(mine, k)}
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        <p className="note">この画面の内容は読み込み直した下書きと同じです</p>
+      )}
+      <div className="row">
+        {keys.length > 0 && (
+          <button type="button" onClick={onReapply}>
+            この画面の変更を当て直す
+          </button>
+        )}
+        <button type="button" onClick={onDiscard}>
+          {keys.length > 0 ? '捨てる' : '閉じる'}
+        </button>
+      </div>
+    </div>
+  )
+}

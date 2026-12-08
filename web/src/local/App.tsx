@@ -85,20 +85,32 @@ export function App() {
   const cdUnavailable = status?.cd_unavailable ?? null
   const cdEnabled = status != null && cdUnavailable == null
   const discs = useDiscs(cdEnabled)
-  const { setDrive, select, reloadList } = discs
+  const { seedDrive, now, select, reloadList } = discs
+  const [statusError, setStatusError] = useState<string | null>(null)
+  /** 読み込みの試行の番号（「もう一度読み込む」と自動の再試行で進める） */
+  const [statusTry, setStatusTry] = useState(0)
 
   useEffect(() => {
     const ac = new AbortController()
+    const start = now()
     getStatus(ac.signal)
       .then((s) => {
         setStatus(s)
-        setDrive(s.drive)
+        setStatusError(null)
+        seedDrive(s.drive, start)
       })
-      .catch(() => {
-        // 帯の接続先表示が出ないだけ。401 は onUnauthorized で知らせる
+      .catch((e: unknown) => {
+        // 401 は onUnauthorized で知らせる。ほかの失敗は理由を出し、5 秒後に読み直す
+        if (!ac.signal.aborted) setStatusError(discError(e))
       })
     return () => ac.abort()
-  }, [setDrive])
+  }, [seedDrive, now, statusTry])
+
+  useEffect(() => {
+    if (statusError == null || sessionLost) return
+    const t = setTimeout(() => setStatusTry((n) => n + 1), 5000)
+    return () => clearTimeout(t)
+  }, [statusError, sessionLost, statusTry])
 
   const setOpen = useCallback((open: boolean) => {
     setLibraryOpen(open)
@@ -195,6 +207,14 @@ export function App() {
         <div className="session-lost" role="alert">
           この画面の接続が切れました（spindle-agent ui が止まったか、起動し直されたためです）。ターミナルで spindle-agent ui
           を起動し直してください
+        </div>
+      )}
+      {status == null && statusError != null && (
+        <div className="drive-line" role="alert">
+          <span className="warn">画面の状態を読み込めませんでした: {statusError}（5 秒ごとに読み直します）</span>
+          <button type="button" onClick={() => setStatusTry((n) => n + 1)}>
+            もう一度読み込む
+          </button>
         </div>
       )}
       {status != null && (

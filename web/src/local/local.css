@@ -919,3 +919,24 @@ table.tracks td.cell .find {
   padding: 0 6px;
   font-size: 11px;
 }
+
+/* 下書きの保存が弾かれた（ほかの画面が先に保存した） */
+.conflict {
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  background: var(--warn-bg);
+}
+.conflict p {
+  margin: 0 0 4px;
+}
+.conflict ul {
+  margin: 0 0 6px;
+  padding-left: 18px;
+  font-size: 12px;
+}
+.conflict .row {
+  display: flex;
+  gap: 8px;
+}
