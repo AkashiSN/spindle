@@ -55,18 +55,18 @@ mkdir -p ~/.local/bin && cp spindle-agent ~/.local/bin/
 
 選曲を変えたときは、端末タブで変えてからもう一度 `sync` します。
 
-### 出先から（Cloudflare Access）
+### LAN 外から（Cloudflare Access）
 
-出先の回線から `https://musics.akashisn.info` のような公開の URL へつなぐと、サーバの手前の Cloudflare Access がログインを求めます。エージェントは Access のログインを自分では行わず、`cloudflared` が持つトークンを借ります。出先では最初に一度、次を実行してください。
+LAN 外から `https://spindle.example.com` のような公開 URL へつなぐと、サーバの手前の Cloudflare Access がログインを求めます。エージェントは Access のログインを自分では行わず、`cloudflared` が持つトークンを借ります。LAN 外では最初に一度、次を実行してください。
 
 ```sh
-cloudflared access login https://musics.akashisn.info
+cloudflared access login https://spindle.example.com
 ```
 
 ブラウザが開くので Google でログインします。そのあとは `spindle-agent sync` などがそのまま通ります（トークンは `cloudflared` が保管し、期限が切れたらもう一度ログインします）。ログイン前に実行すると、次のように案内して止まります。
 
 ```
-spindle は Cloudflare Access の後ろにあります。cloudflared access login https://musics.akashisn.info でログインしてから、もう一度実行してください
+spindle への接続に Cloudflare Access のログインが必要です。cloudflared access login https://spindle.example.com でログインしてから、もう一度実行してください
 ```
 
 - 家の LAN から直接つなぐときは Access を通らないので、`cloudflared` もログインも要りません
@@ -97,13 +97,13 @@ spindle-agent ui [--port <N>] [--no-open]
 
 この Mac の中だけで動く画面を開きます。サーバ（spindle）の画面ではありません。見分けがつくように、上の帯を琥珀色にして常に「Mac（ローカル）」「サーバではありません」と出します。
 
-- 起動すると `127.0.0.1` の 47821 番で待ち受け、既定のブラウザで開きます。47821 が使われていれば空いているポートで開き、その旨を表示します（そのときはライブラリの列の開閉の状態を引き継ぎません）。`--port <N>` なら N 番だけを使い、使われていれば止まります。`--no-open` ならブラウザを開かず、開く URL を表示します
+- 起動すると `127.0.0.1` の 47821 番で待ち受け、既定のブラウザで開きます。47821 が使われていれば空いているポートで開き、その旨を表示します（そのときはライブラリ列の開閉状態を引き継ぎません）。`--port <N>` なら N 番だけを使い、使われていれば止まります。`--no-open` ならブラウザを開かず、開く URL を表示します
 - URL には起動ごとの乱数が付いていて、開いたブラウザだけが操作できます。止めるには Ctrl-C。起動し直したら、前に開いたタブは使えないので新しい URL を開いてください
-- 今の画面で使えるのは右の列の「ライブラリ」だけです。サーバのライブラリの写し（アルバム・曲目・品番・JAN と縮小画像）を Mac に置き、アーティスト・アルバム・曲名・品番・JAN で検索します。見出しにはいつ取得した写しかを出します（「サーバの写し（2026/12/08 01:20 時点）」）
+- 今の画面で使えるのは右の列の「ライブラリ」だけです。サーバのライブラリの写し（アルバム・曲目・品番・JAN とサムネイル）を Mac に置き、アーティスト・アルバム・曲名・品番・JAN で検索します。見出しにはいつ取得した写しかを出します（「サーバのライブラリの写し（2026/12/08 01:20 時点）」）
 - 写しは「ライブラリを更新」を押したときだけサーバから取ります。自動では取りません。画像は手元に無いものだけを取ります（サーバの中身が変わっていなくても、前に取れなかった画像は取り直します）
-- 出先で Cloudflare Access のログインが要るときは「Cloudflare へのログインが必要です」の小窓が出ます。「Cloudflare にログイン」を押すとブラウザでログインが開き（`cloudflared access login` と同じ）、済めば自動で更新をやり直します
+- LAN 外から使っていて Cloudflare Access のログインが要るときは「Cloudflare へのログインが必要です」のダイアログが出ます。「Cloudflare にログイン」を押すとブラウザでログインが開き（`cloudflared access login` と同じ）、済めば自動で更新をやり直します
 - ライブラリの列は ✕ で畳めます（右端に細い「ライブラリ」の帯が残り、押すと開きます）。開閉はブラウザが覚えます（ポートごとに覚えるので、ポートが変わると開いた状態に戻ります）
-- 左の「取り込んだ盤」と真ん中は、CD の取り込みを入れるまで空のままです。再生はしません
+- 左の「取り込んだ盤」と真ん中は、CD 取り込みの機能が入るまで空のままです。再生はしません
 
 ### その他のコマンド
 
@@ -142,6 +142,6 @@ root の下に `.spindle-device` と、バッチ中だけ `.moving/` ができ�
 - **ssh 越しで Keychain が使えない**（`User interaction is not allowed`）: ssh のセッションではログイン Keychain に触れません。Mac の Terminal.app で実行するか、環境変数 `SPINDLE_AGENT_SECRETS=file` を付けてトークンを state のディレクトリのファイル（0600）に置きます。pair はコードを使う前にこれを確かめて止まるので、同じコードでやり直せます。`SPINDLE_AGENT_SECRETS=file` は pair の後も毎回付けてください
 - **「トークンがありません」で止まった**: pair をまだしていないか、pair のときと `SPINDLE_AGENT_SECRETS` の指定が違います。同じ指定で実行するか、pair し直します
 - **ミュージック.app が応答しない**: `osascript` は 1 回 120 秒で打ち切ります（プレイリストの中身の入れ替えだけは曲数に応じて延ばします。1 曲あたり 100 ms）。ミュージック.app を起動して落ち着いてから `sync` し直します。途中で止まっても、次の `sync` が回復して続きを行います
-- **「Cloudflare Access の後ろにあります」で止まった**: 出先の回線などで、サーバの手前の Cloudflare Access に止められています。表示された `cloudflared access login <URL>` を実行してログインし、もう一度実行します。`cloudflared` が無い、または見つからないと言われたら、入れるか `SPINDLE_AGENT_CLOUDFLARED` にパスを指定します。ログイン済みでも止まるときは、期限切れの可能性があるので同じコマンドでログインし直します
+- **「Cloudflare Access のログインが必要です」で止まった**: LAN 外から接続していて、サーバの手前の Cloudflare Access に止められています。表示された `cloudflared access login <URL>` を実行してログインし、もう一度実行します。`cloudflared` が無い、または見つからないと言われたら、インストールするか `SPINDLE_AGENT_CLOUDFLARED` にパスを指定します。ログイン済みでも止まるときは、期限切れの可能性があるので同じコマンドでログインし直します
 
 環境変数 `SPINDLE_AGENT_STATE_DIR` / `SPINDLE_AGENT_ROOT` で state と root の場所を変えられます（試験用）。

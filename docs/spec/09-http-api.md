@@ -184,8 +184,8 @@ GET    /api/agent/catalog                         If-None-Match 可 → 200 { ge
                                                   「ライブラリ」（サーバの目録の写し）。active なアルバムと active なトラックだけ。並びはカテゴリの
                                                   sort_key → アルバムアーティスト → アルバム、曲はディスク番号 → トラック番号。ETag は albums の
                                                   JSON の sha256（generated_at を含めない）。差分は返さず、変われば全体を返す（D-121）
-GET    /api/agent/artwork/:hash                   → 200 image/webp（256px の縮小画像。原画像は返さない。immutable で長くキャッシュ可）。
-                                                  400 bad_request（64 桁の 16 進でない）、404 not_found（縮小画像が無い）、503 artwork_unavailable
+GET    /api/agent/artwork/:hash                   → 200 image/webp（256px のサムネイル。原画像は返さない。immutable で長くキャッシュ可）。
+                                                  400 bad_request（64 桁の 16 進でない）、404 not_found（サムネイルが無い）、503 artwork_unavailable
 // CatalogAlbum = { id, category, albumartist, album, date, catalog_numbers: [品番], barcodes: [JAN], artwork: sha256 | null,
 //                  tracks: [{ disc_no, track_no, title, artist, duration_ms }] }
 //                （品番と JAN はトラックのタグを重複なしの昇順に集めた一覧。D-121）

@@ -238,7 +238,7 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
   「引き継ぎ」）、`sync`、`status`（引き継ぎが途中なら `adopt_pending` を出す）、
   `resolve`、`abandon`、`ui`（下の「ローカル画面」）。多重起動は state のディレクトリの `lock`（`flock`）で防ぐ。平文の http は
   `--insecure-http` なしでは拒む
-- **Cloudflare Access の後ろ**（出先）: サーバの手前に Cloudflare Access があると、認証前の要求は 3xx（`Location` の
+- **Cloudflare Access のログインが要るとき**（LAN 外）: サーバの手前に Cloudflare Access があると、認証前の要求は 3xx（`Location` の
   ホストが `cloudflareaccess.com` の下）か `WWW-Authenticate: Cloudflare-Access` で返る。エージェントはリダイレクトを追わず、
   これを見たら `cloudflared access token -app=<origin>`（15 秒で打ち切る。`SPINDLE_AGENT_CLOUDFLARED` で場所を変えられる）で
   トークンを取り、`cf-access-token` を付けて**一度だけ**送り直す。トークンは https のときだけ付け、取れなければ
@@ -370,19 +370,19 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
   同梱する。起動ごとの 32 バイトの乱数を URL（`/?k=`）で渡し、入口でポートごとの名前のセッション Cookie（`HttpOnly`・
   `SameSite=Strict`）に移して URL から消す。`/api/local/*` はすべて（読み取りも）その Cookie を求め、全要求の Host を
   `127.0.0.1:<port>` / `localhost:<port>` の許可リストで確かめ（DNS rebinding）、変更の要求はサーバと同じ CSRF の規則
-  （`Origin` があれば完全一致、無ければ `Sec-Fetch-Site`）を通す。CORS は開けず、全応答に `Referrer-Policy: no-referrer` と
+  （`Origin` があれば完全一致、無ければ `Sec-Fetch-Site`）を通す。CORS は許可せず、全応答に `Referrer-Policy: no-referrer` と
   `frame-ancestors 'none'` を付ける。`ui` の多重起動は state の `ui.lock` で防ぐ
   - **見分け**: 上の帯を琥珀色（`#b45309`。サーバの青と別）にし、常に「Mac（ローカル）」「サーバではありません」と出す
-  - **作業台**: 3 列。左「取り込んだ盤」と真ん中は CD 取り込みの段で中身を入れる（今は枠だけ）。右「ライブラリ」は畳め、
+  - **画面構成**: 3 列。左「取り込んだ盤」と真ん中は CD 取り込みの段で中身を入れる（今は枠だけ）。右「ライブラリ」は畳め、
     起動時は開いている。開閉はブラウザの `localStorage` に覚える（オリジンごとなので、既定のポートを固定して起動をまたいで残す）。畳むと右端に細い帯が残る。再生はしない
-  - **ライブラリ**: サーバの目録（`GET /api/agent/catalog`）の写しを state の `catalog.json` に、縮小画像（256px）を
+  - **ライブラリ**: サーバの目録（`GET /api/agent/catalog`）の写しを state の `catalog.json` に、サムネイル（256px）を
     `thumbs/<sha256>.webp` に置く。取得は「ライブラリを更新」を押したときだけ（自動では取らない）。`If-None-Match` で
     変わっていなければ取得時刻だけ進め、画像はどちらの場合も手元に無いものだけ取る（取れなかったものは数えて次の更新で
-    取り直す）。見出しに「ライブラリ　サーバの写し（<取得日時> 時点）」を常に出す。画面の文言では「目録」と言わない。
+    取り直す）。見出しに「ライブラリ　サーバのライブラリの写し（<取得日時> 時点）」を常に出す。画面の文言では「目録」と言わない。
     検索は画面の中で、空白で区切った語がすべて当たるアルバム（アルバムアーティスト・アルバム・曲名・曲のアーティスト・
     品番・JAN を NFKC + 小文字で比べ、品番と JAN は両側から英数字以外を除いて比べる）
-  - **Cloudflare Access**: 更新が Access のログインを求められたら（409 `access_login`）、小窓の「Cloudflare にログイン」で
-    `cloudflared access login <origin>` を走らせ（5 分で打ち切る）、済めば更新をやり直す。更新とログインはそれぞれ同時に 1 本
+  - **Cloudflare Access**: 更新で Access のログインを求められたら（409 `access_login`）、ダイアログの「Cloudflare にログイン」で
+    `cloudflared access login <origin>` を走らせ（5 分で打ち切る）、済めば更新をやり直す。更新とログインは同時にそれぞれ 1 つまで
 - **配布**: macOS（arm64）のバイナリは CI で作り、**署名・公証せず** tar.gz を GitHub
   Release に置く（README に `xattr -d com.apple.quarantine` と Automation の許可を書く。[D-101](../../decisions/D-101.md)）。
   ローカル画面は CI の web ジョブが作った `web/dist-local` を受け取ってから release ビルドに同梱する（空の画面を出さない）

@@ -47,7 +47,7 @@ src/
 ├── cd/                  CD 取り込みのうち本体（DB・Inbox・ジョブ）に依存する部分。共通部分は `spindle-cd`（下記）にあり、
 │   │                    既存の `spindle::cd::…` のパスはここで再公開する（D-120）
 │   ├── mod.rs           `spindle-cd` の再公開
-│   ├── rip.rs           吸い出しの glue: DbOffsetStore（学習したオフセットを DB の `drive_offsets` に置く OffsetStore）と
+│   ├── rip.rs           吸い出しのつなぎ込み: DbOffsetStore（学習したオフセットを DB の `drive_offsets` に置く OffsetStore）と
 │   │                    rip_disc（メタデータの検証 → `spindle-cd` の rip_core → place_disc → 進捗）
 │   └── place.rs         配置（分割 MD5 → flac → pathgen::plan → library 排他 → tmp + RENAME_NOREPLACE →
 │                        1 トランザクション登録 → rg / transcode。MD5 で冪等。D-67）
@@ -121,7 +121,7 @@ agent/                   ワークスペースのクレート `spindle-agent`（
 ├── tests/               エンジンの試験（偽のミュージック.app・サーバ、中断点からの回復。実機の JXA・Keychain は #[ignore]）
 └── README.md            導入・前提・困ったとき
 
-spindle-cd/              ワークスペースのクレート。CD 取り込みの共通部分（本体と、後に Mac のエージェントが同じコードを通す）。
+spindle-cd/              ワークスペースのクレート。CD 取り込みの共通部分（本体と、今後は Mac のエージェントも同じコードを使う）。
                          axum / rusqlite に依存しない。照会と吸い出しは async（tokio）のまま（D-120）
 ├── src/lib.rs           TrackLayout（サンプル単位のトラック列）、照会用 HTTP クライアント、BoxFuture
 ├── src/device.rs        Drive トレイト、DriveMonitor とポーラ。ioctl（CDROM_DRIVE_STATUS / READ TOC / LOCKDOOR + EJECT）と
@@ -144,6 +144,7 @@ spindle-cd/              ワークスペースのクレート。CD 取り込み�
 ├── src/process.rs  temp.rs
 │                        外部プロセスの実行（ExternalCommand。プロセスグループ・タイムアウト・終了コード）と一時ファイルのガード
 ├── src/net.rs  offset.rs  time.rs  companion.rs
-│                        設定値の型（AddressFamily・DriveOffset）、UNIX epoch 秒、同梱カバー画像の名前
+│                        設定値の型（net.rs: AddressFamily、offset.rs: DriveOffset）、UNIX epoch 秒（time.rs）、
+│                        同梱カバー画像の名前（companion.rs）
 └── tests/               rip_core.rs（吸い出しの中核を偽の Drive と OffsetStore で通す）、support/（その偽物）
 ```
