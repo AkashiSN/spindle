@@ -191,8 +191,11 @@ pub enum CommitStep {
 }
 
 /// ファイルごとのプロセス内の鍵。同じ state_dir に StagingStore が複数あっても同じ鍵を取るよう、
-/// プロセス全体で 1 つの表に置く（ファイルの排他ロックは使わない。不変条件 5）
-fn file_lock(path: &Path) -> Arc<Mutex<()>> {
+/// プロセス全体で 1 つの表に置く（ファイルの排他ロックは使わない。不変条件 5）。
+/// `write_durable` の tmp 名（`.<name>.tmp`）が固定なので、同じファイルの書き手は必ずこの鍵を取る。
+/// 鍵は**書かれたとおりのパス**（正規化しない）。state_dir は 1 通りの書き方で渡すこと
+/// （symlink や `..` を挟んだ別の書き方は別の鍵になる）
+pub(crate) fn file_lock(path: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(Default::default);
     let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -361,9 +364,16 @@ impl StagingStore {
         let lock = file_lock(&self.record_path(id));
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut r = self.load(id)?;
+        let artifacts = r.artifacts;
         f(&mut r)?;
         if r.id != *id || r.version != RECORD_VERSION {
             return Err(invalid(format!("{id} の id / 版は書き換えられません")));
+        }
+        // 成果物の世代を切り替えるのは commit_generation だけ（唯一の確定点）
+        if r.artifacts != artifacts {
+            return Err(invalid(format!(
+                "{id} の成果物の世代は update では変えられません（commit_generation で確定する）"
+            )));
         }
         self.write_record(&r)?;
         Ok(r)
@@ -576,7 +586,9 @@ impl StagingStore {
 
     /// 起動時の回復（取り込みを動かす前に 1 回だけ呼ぶ）。`Reading` / `Encoding` の盤を `Interrupted`
     /// にし、確定していない世代 `a<M>/`（M > artifacts）を外し、全盤の `tmp/` を空にする。
-    /// 返り値は直した盤（状態か世代を直したもの）。読めない盤は `tmp/` の掃除だけして残す
+    /// 返り値は直した盤（状態か世代を直したもの）。状態は `Done` のままで確定していない世代だけを
+    /// 外した盤も入る（「中断」の通知には `state == Interrupted` で絞ること）。
+    /// 読めない盤は `tmp/` の掃除だけして残す。1 枚の失敗は警告にしてほかの盤の回復を続ける
     pub fn recover(&self) -> Result<Vec<DiscId>> {
         let rd = match std::fs::read_dir(&self.root) {
             Ok(rd) => rd,
@@ -596,35 +608,46 @@ impl StagingStore {
         ids.sort();
         let mut fixed = Vec::new();
         for id in ids {
-            self.clear_tmp(&id)?;
-            let lock = file_lock(&self.record_path(&id));
-            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut r = match self.load(&id) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("警告: 盤 {id} を読めないので回復を飛ばします（{e}）");
-                    continue;
-                }
-            };
-            let mut changed = false;
-            for g in self.generations(&id)? {
-                if g > r.artifacts {
-                    self.abandon(&id, g)?;
-                    changed = true;
-                }
+            // 1 枚の失敗でほかの盤の回復を止めない（警告を出して次へ）
+            if let Err(e) = self.clear_tmp(&id) {
+                eprintln!("警告: 盤 {id} の作業用ファイルを消せません（{e}）");
             }
-            if matches!(r.state, RipState::Reading | RipState::Encoding) {
-                r.state = RipState::Interrupted;
-                r.error = Some(INTERRUPTED_MESSAGE.into());
-                r.updated_at = now_epoch();
-                self.write_record(&r)?;
-                changed = true;
-            }
-            if changed {
-                fixed.push(id);
+            match self.recover_disc(&id) {
+                Ok(true) => fixed.push(id),
+                Ok(false) => {}
+                Err(e) => eprintln!("警告: 盤 {id} を回復できないので飛ばします（{e}）"),
             }
         }
         Ok(fixed)
+    }
+
+    /// 1 枚の回復。世代を外せなくても状態の直しは試みる。直したら true
+    fn recover_disc(&self, id: &DiscId) -> Result<bool> {
+        let lock = file_lock(&self.record_path(id));
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = self.load(id)?;
+        let mut changed = false;
+        match self.generations(id) {
+            Ok(gs) => {
+                for g in gs.into_iter().filter(|&g| g > r.artifacts) {
+                    match self.abandon(id, g) {
+                        Ok(()) => changed = true,
+                        Err(e) => {
+                            eprintln!("警告: 盤 {id} の確定していない a{g} を外せません（{e}）")
+                        }
+                    }
+                }
+            }
+            Err(e) => eprintln!("警告: 盤 {id} の成果物の世代を数えられません（{e}）"),
+        }
+        if matches!(r.state, RipState::Reading | RipState::Encoding) {
+            r.state = RipState::Interrupted;
+            r.error = Some(INTERRUPTED_MESSAGE.into());
+            r.updated_at = now_epoch();
+            self.write_record(&r)?;
+            changed = true;
+        }
+        Ok(changed)
     }
 
     /// 同じ CTDB 形式の TOC の盤のうち `Done` の一番新しいもの（失敗・中断・取り消しは数えない）
@@ -1015,6 +1038,48 @@ mod tests {
             })
             .is_err());
         assert_eq!(s.load(&id).unwrap(), before);
+    }
+
+    #[test]
+    fn update_cannot_change_artifacts() {
+        let (_d, s, id) = disc_in_state(RipState::Reading);
+        let before = s.load(&id).unwrap();
+        let got = s.update(&id, |r| {
+            r.artifacts = 1;
+            Ok(())
+        });
+        assert!(got.is_err());
+        assert_eq!(s.load(&id).unwrap(), before);
+    }
+
+    #[test]
+    fn recover_continues_past_a_failing_disc() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, s) = store();
+        let ok = s.create(new_disc(100)).unwrap();
+        // tmp の中身を消せない盤（状態の直しはできる）
+        let stuck_tmp = s.create(new_disc(200)).unwrap();
+        let tmp = s.tmp_dir(&stuck_tmp.id);
+        std::fs::write(tmp.join("x.pcm"), b"pcm").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // ディレクトリごと読めない盤
+        let locked = s.create(new_disc(300)).unwrap();
+        let locked_dir = s.disc_dir(&locked.id);
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let got = s.recover();
+
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut got = got.unwrap();
+        got.sort();
+        let mut want = vec![ok.id.clone(), stuck_tmp.id.clone()];
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(s.load(&ok.id).unwrap().state, RipState::Interrupted);
+        assert_eq!(s.load(&stuck_tmp.id).unwrap().state, RipState::Interrupted);
+        assert_eq!(s.load(&locked.id).unwrap().state, RipState::Reading);
+        assert!(locked_dir.join(DISC_FILE).exists());
     }
 
     #[test]

@@ -4,13 +4,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use spindle_cd::rip::{OffsetMethod, OffsetStore, OffsetStoreError};
 use spindle_cd::time::now_epoch;
 use spindle_cd::BoxFuture;
 
+use super::store::file_lock;
 use crate::state::write_durable;
 
 const DIR: &str = "cd";
@@ -27,15 +27,12 @@ pub struct LearnedOffset {
 
 pub struct FileOffsetStore {
     dir: PathBuf,
-    /// 読んで書き換えて書く間の鍵（プロセス内。ファイルの排他ロックは使わない）
-    write: Arc<Mutex<()>>,
 }
 
 impl FileOffsetStore {
     pub fn new(state_dir: &Path) -> Self {
         Self {
             dir: state_dir.join(DIR),
-            write: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -82,12 +79,14 @@ impl OffsetStore for FileOffsetStore {
         confidence: u32,
     ) -> BoxFuture<'a, Result<(), OffsetStoreError>> {
         let dir = self.dir.clone();
-        let lock = self.write.clone();
         let model = drive_model.to_owned();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                // 読んで書き換えて書く間の鍵。tmp 名が固定なので、置き場が複数あっても
+                // ステージングと同じプロセス全体のパスごとの鍵を取る
                 let path = dir.join(FILE);
+                let lock = file_lock(&path);
+                let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let mut map = read_map(&path)?;
                 map.insert(
                     model,
@@ -138,6 +137,32 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map["DRIVE A"].method, "accuraterip");
         assert_eq!(map["DRIVE A"].confidence, 9);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_stores_learning_concurrently_keep_both() {
+        let d = tempfile::tempdir().unwrap();
+        let a = std::sync::Arc::new(FileOffsetStore::new(d.path()));
+        let b = std::sync::Arc::new(FileOffsetStore::new(d.path()));
+        let mut tasks = Vec::new();
+        for i in 0..20 {
+            let (a, b) = (a.clone(), b.clone());
+            tasks.push(tokio::spawn(async move {
+                a.learn(&format!("A{i}"), i, OffsetMethod::Ctdb, 1)
+                    .await
+                    .unwrap();
+                b.learn(&format!("B{i}"), i, OffsetMethod::Ctdb, 1)
+                    .await
+                    .unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        for i in 0..20 {
+            assert_eq!(a.learned(&format!("A{i}")).await.unwrap(), Some(i));
+            assert_eq!(a.learned(&format!("B{i}")).await.unwrap(), Some(i));
+        }
     }
 
     #[tokio::test]
