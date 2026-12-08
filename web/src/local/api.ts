@@ -115,7 +115,7 @@ export function artworkUrl(hash: string): string {
 // ------------------------------------------------------------ CD 取り込み（Mac のステージング）
 
 export type DriveState = 'unknown' | 'no_drive' | 'no_disc' | 'tray_open' | 'not_ready' | 'disc_ok'
-export type OffsetSource = 'manual' | 'learned' | 'table' | 'detected'
+export type OffsetSource = 'manual' | 'learned' | 'table' | 'detected' | 'unknown'
 export type RipState = 'reading' | 'encoding' | 'done' | 'failed' | 'interrupted' | 'cancelled'
 export type DiscVerdict = 'ok' | 'partial_mismatch' | 'not_in_db' | 'unverified'
 export type LookupKind = 'ctdb' | 'accuraterip'
