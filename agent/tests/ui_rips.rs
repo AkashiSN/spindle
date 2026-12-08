@@ -325,6 +325,43 @@ async fn draft_put_bumps_rev_and_keeps_disc_json() {
 }
 
 #[tokio::test]
+async fn draft_put_base_rev_precondition() {
+    let e = env();
+    let id = make_disc(&e);
+    let uri = format!("/api/local/discs/{id}/draft");
+    let rev0 = e.state.store.load_draft(&id).unwrap().rev;
+    // 今の rev と同じ base_rev なら保存して rev+1
+    let body = serde_json::json!({
+        "metadata": metadata_json(3),
+        "typed": { "catno": "", "barcode": "" },
+        "base_rev": rev0,
+    });
+    let res = send(&e, send_json(&e, Method::PUT, &uri, &body)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(json(res).await["rev"], rev0 + 1);
+    let saved = e.state.store.load_draft(&id).unwrap();
+    // 古い rev からの保存は 409 draft_conflict で、下書きは変わらず、通知も流さない
+    let mut rx = e.state.events.subscribe();
+    let mut stale = metadata_json(3);
+    stale["album"] = serde_json::json!("古い画面の名前");
+    let body = serde_json::json!({
+        "metadata": stale,
+        "typed": { "catno": "", "barcode": "" },
+        "base_rev": rev0,
+    });
+    let res = send(&e, send_json(&e, Method::PUT, &uri, &body)).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    let v = json(res).await;
+    assert_eq!(v["error"], "draft_conflict");
+    assert_eq!(
+        v["message"],
+        "ほかの画面で下書きが保存されました。読み込み直しました"
+    );
+    assert_eq!(e.state.store.load_draft(&id).unwrap(), saved);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn unknown_or_malformed_disc_is_404() {
     let e = env();
     for uri in [

@@ -231,7 +231,20 @@ pub struct DraftBody {
     #[serde(default)]
     base: Option<DiscMetadata>,
     typed: TypedIds,
+    /// 画面の編集が始まった下書きの rev。あれば今の rev と同じときだけ保存する（違えば 409 draft_conflict）。
+    /// 無ければ前と同じく無条件に保存する
+    #[serde(default)]
+    base_rev: Option<u64>,
 }
+
+/// 下書きの保存の結果
+enum SaveOutcome {
+    Saved(Box<DraftFile>),
+    /// `base_rev` が今の rev と違う（ほかの画面が先に保存した）。下書きは変えていない
+    Conflict,
+}
+
+const DRAFT_CONFLICT_MESSAGE: &str = "ほかの画面で下書きが保存されました。読み込み直しました";
 
 /// `PUT /api/local/discs/{id}/draft`: 盤の TOC と合う下書きだけを受け、rev を 1 つ上げて保存する
 /// （disc.json には触れない）。保存したら一覧の 1 件を流す
@@ -260,14 +273,20 @@ pub async fn put_draft(
             return bad_request(e.to_string());
         }
         match save_draft(&s.store, &s.events, &id, body, &|| {}) {
-            Ok(d) => Json(d).into_response(),
+            Ok(SaveOutcome::Saved(d)) => Json(*d).into_response(),
+            Ok(SaveOutcome::Conflict) => error(
+                StatusCode::CONFLICT,
+                "draft_conflict",
+                Some(DRAFT_CONFLICT_MESSAGE.to_owned()),
+            ),
             Err(e) => internal(e.to_string()),
         }
     })
     .await
 }
 
-/// 下書きを rev+1 で保存し、状態を持たない `DraftSaved` を流す。一覧の 1 件（`Disc`）は流さない
+/// 下書きを rev+1 で保存し、状態を持たない `DraftSaved` を流す。`base_rev` の照合は下書きのロックの内側で行う
+/// （食い違えば書かずに `Conflict`）。一覧の 1 件（`Disc`）は流さない
 /// （保存側で作ると吸い出しの Done 通知と順序が逆転しうる。受け手が取り直す）。
 /// `after_save` は保存と通知の間の試験用の差し込み口（本番は何もしない）
 fn save_draft(
@@ -276,8 +295,14 @@ fn save_draft(
     id: &DiscId,
     body: DraftBody,
     after_save: &dyn Fn(),
-) -> crate::Result<DraftFile> {
-    let d = store.update_draft(id, |d| {
+) -> crate::Result<SaveOutcome> {
+    let mut conflict = false;
+    let res = store.update_draft(id, |d| {
+        if body.base_rev.is_some_and(|b| b != d.rev) {
+            conflict = true;
+            // update_draft は f が Err を返すと書かずに戻る
+            return Err(crate::Error::Io(std::io::Error::other("draft_conflict")));
+        }
         d.metadata = body.metadata;
         if let Some(base) = body.base {
             d.base = base;
@@ -286,13 +311,17 @@ fn save_draft(
         d.rev = d.rev.saturating_add(1);
         d.updated_at = now_epoch();
         Ok(())
-    })?;
+    });
+    if conflict {
+        return Ok(SaveOutcome::Conflict);
+    }
+    let d = res?;
     after_save();
     events.send(LocalEvent::DraftSaved {
         id: id.clone(),
         rev: d.rev,
     });
-    Ok(d)
+    Ok(SaveOutcome::Saved(Box::new(d)))
 }
 
 // ------------------------------------------------------------ 照会・ジャケット
@@ -458,6 +487,7 @@ mod tests {
             metadata,
             base: None,
             typed: TypedIds::default(),
+            base_rev: None,
         };
         let events = EventBus::new();
         let mut rx = events.subscribe();
@@ -473,6 +503,9 @@ mod tests {
             events.send(LocalEvent::Disc(summary_of(&rec, &dr)));
         })
         .unwrap();
+        let SaveOutcome::Saved(d) = d else {
+            panic!("base_rev が無いのに衝突した");
+        };
         let mut disc_states = Vec::new();
         let mut saved = Vec::new();
         while let Ok(e) = rx.try_recv() {
