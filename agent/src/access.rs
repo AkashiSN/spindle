@@ -1,7 +1,7 @@
 //! Cloudflare Access の後ろにある spindle へ届くための補助。
 //! Access の応答の判定、トークンを送ってよい相手の判定、`cloudflared access token` の呼び出し
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -60,6 +60,13 @@ pub fn login_stop(app: &str) -> Error {
     }
 }
 
+/// `SPINDLE_AGENT_CLOUDFLARED` があればそのパス、無ければ PATH の `cloudflared`
+pub fn program_from_env() -> PathBuf {
+    std::env::var_os("SPINDLE_AGENT_CLOUDFLARED")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from("cloudflared"), PathBuf::from)
+}
+
 /// Access のトークンの取得元
 pub trait AccessTokens: Send + Sync {
     /// `app` のトークン。ログイン済みでなければ `None`
@@ -79,10 +86,7 @@ impl Cloudflared {
 
     /// `SPINDLE_AGENT_CLOUDFLARED` があればそのパス、無ければ PATH の `cloudflared`。上限 15 秒
     pub fn from_env() -> Self {
-        let program = std::env::var_os("SPINDLE_AGENT_CLOUDFLARED")
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| PathBuf::from("cloudflared"), PathBuf::from);
-        Self::new(program, Duration::from_secs(15))
+        Self::new(program_from_env(), Duration::from_secs(15))
     }
 }
 
@@ -144,4 +148,53 @@ impl AccessTokens for Cloudflared {
         }
         Ok(None)
     }
+}
+
+/// `cloudflared access login <app>` を起動して終わりを待つ（ブラウザでのログインを含むので上限は呼び出し側が決める）。
+/// stdout にはトークンが出うるので捨てる。stderr は残し、終了コードを検査する
+pub fn login(program: &Path, app: &str, timeout: Duration) -> Result<()> {
+    let mut child = Command::new(program)
+        .args(["access", "login", app])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            Error::Stop(format!(
+                "cloudflared を起動できない（{}）: {e}",
+                program.display()
+            ))
+        })?;
+    let (err, err_reader) = drain_shared(child.stderr.take());
+    let status = match wait_until(&mut child, timeout) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Stop(with_stderr(
+                format!(
+                    "cloudflared access login が {} 秒で終わらない",
+                    timeout.as_secs()
+                ),
+                &snapshot(&err),
+            )));
+        }
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    let _ = err_reader.join();
+    let stderr = snapshot(&err);
+    if !stderr.is_empty() {
+        eprintln!("cloudflared の stderr: {stderr}");
+    }
+    if !status.success() {
+        return Err(Error::Stop(with_stderr(
+            format!("cloudflared access login が失敗した（{status}）"),
+            &stderr,
+        )));
+    }
+    Ok(())
 }

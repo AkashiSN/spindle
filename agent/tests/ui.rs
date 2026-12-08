@@ -2,12 +2,19 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "fake")]
+use agent_proto::{CatalogAlbum, CatalogResponse};
 use axum::body::Body;
 use axum::http::{header, Method, Request, Response, StatusCode};
 use spindle_agent::catalog::CatalogStore;
+#[cfg(feature = "fake")]
+use spindle_agent::server::fake::FakeServer;
+#[cfg(feature = "fake")]
+use spindle_agent::server::Server;
 use spindle_agent::state::{ServerInfo, State, StateFile};
 use spindle_agent::sync::Paths;
 use spindle_agent::ui::{router, UiState};
+use spindle_agent::Error;
 use tower::ServiceExt;
 
 const PORT: u16 = 48765;
@@ -17,7 +24,17 @@ struct Env {
     state: Arc<UiState>,
 }
 
+type Factory = Box<dyn Fn() -> spindle_agent::Result<Box<dyn Server>> + Send + Sync>;
+
+fn no_server() -> Factory {
+    Box::new(|| Err(Error::Stop("サーバに繋がない試験".to_owned())))
+}
+
 fn env() -> Env {
+    env_with(no_server(), "cloudflared".into())
+}
+
+fn env_with(server_factory: Factory, cloudflared: std::path::PathBuf) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = dir.path().join("state");
     let root = dir.path().join("root");
@@ -29,6 +46,8 @@ fn env() -> Env {
         catalog: CatalogStore::new(&state_dir),
         paths: Paths { state_dir, root },
         refresh_lock: tokio::sync::Mutex::new(()),
+        server_factory,
+        cloudflared,
     });
     Env { _dir: dir, state }
 }
@@ -283,18 +302,18 @@ async fn foreign_origin_post_is_rejected() {
     assert_eq!(send(&e, req).await.status(), StatusCode::UNAUTHORIZED);
 }
 
+#[cfg(feature = "fake")]
 #[tokio::test]
 async fn same_origin_post_passes_guard() {
-    let e = env();
-    // 経路の実装は Task 4。ここでは guard を通った（401 / 403 でない）ことだけを見る
+    // 偽のサーバ（ペア済み）で更新が通る
+    let e = env_with(
+        fake_factory(vec![album(1, None)], vec![]),
+        "cloudflared".into(),
+    );
+    pair(&e);
     let own = format!("http://127.0.0.1:{PORT}");
     let own_localhost = format!("http://localhost:{PORT}");
-    let passes = |res: &Response<Body>| {
-        !matches!(
-            res.status(),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-        )
-    };
+    let passes = |res: &Response<Body>| res.status() == StatusCode::OK;
     let res = send(&e, post(&e, &[("origin", own.as_str())])).await;
     assert!(passes(&res), "{}", res.status());
     for s in ["same-origin", "none"] {
@@ -357,6 +376,12 @@ async fn responses_have_no_cors_and_no_referrer() {
         );
         assert_eq!(h.get("referrer-policy").unwrap(), "no-referrer", "{uri}");
         assert_eq!(h.get("x-content-type-options").unwrap(), "nosniff", "{uri}");
+        assert_eq!(h.get("x-frame-options").unwrap(), "DENY", "{uri}");
+        assert_eq!(
+            h.get("content-security-policy").unwrap(),
+            "frame-ancestors 'none'",
+            "{uri}"
+        );
     }
 }
 
@@ -374,4 +399,227 @@ async fn static_entry_without_bundle_is_a_placeholder() {
         "{}",
         res.status()
     );
+}
+
+fn pair(e: &Env) {
+    let st = State {
+        server: Some(ServerInfo {
+            url: "https://spindle.example".into(),
+            insecure_http: false,
+            device_uuid: "u".into(),
+            device_name: "Mac".into(),
+        }),
+        ..State::default()
+    };
+    StateFile::new(&e.state.paths.state_dir).save(&st).unwrap();
+}
+
+fn h(c: char) -> String {
+    c.to_string().repeat(64)
+}
+
+#[cfg(feature = "fake")]
+fn album(id: i64, art: Option<String>) -> CatalogAlbum {
+    CatalogAlbum {
+        id,
+        category: "music".into(),
+        albumartist: "A".into(),
+        album: format!("Album{id}"),
+        date: None,
+        catalog_numbers: vec![],
+        barcodes: vec![],
+        artwork: art,
+        tracks: vec![],
+    }
+}
+
+/// 呼ばれるたびに偽のサーバを作る（`FakeServer` は Send でないので、設計図だけを持ち歩く）
+#[cfg(feature = "fake")]
+fn fake_factory(albums: Vec<CatalogAlbum>, arts: Vec<(String, Vec<u8>)>) -> Factory {
+    Box::new(move || {
+        let s = FakeServer::new("u");
+        s.set_catalog(CatalogResponse {
+            generated_at: 1,
+            albums: albums.clone(),
+        });
+        for (k, v) in &arts {
+            s.set_artwork(k, v);
+        }
+        Ok(Box::new(s) as Box<dyn Server>)
+    })
+}
+
+fn authed(method: Method, uri: &str) -> axum::http::request::Builder {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, host())
+        .header(
+            header::COOKIE,
+            format!("spindle_agent_{PORT}={}", "ab".repeat(32)),
+        )
+        .header("sec-fetch-site", "same-origin")
+}
+
+fn post_to(uri: &str) -> Request<Body> {
+    authed(Method::POST, uri).body(Body::empty()).unwrap()
+}
+
+fn get_authed(uri: &str) -> Request<Body> {
+    authed(Method::GET, uri).body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn catalog_is_empty_before_first_refresh() {
+    let e = env();
+    let res = send(&e, get_authed("/api/local/catalog")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let v = json(res).await;
+    assert!(v["fetched_at"].is_null(), "{v}");
+    assert_eq!(v["albums"], serde_json::json!([]));
+}
+
+#[cfg(feature = "fake")]
+#[tokio::test]
+async fn refresh_then_catalog_and_artwork_are_served() {
+    let e = env_with(
+        fake_factory(
+            vec![album(1, Some(h('a')))],
+            vec![(h('a'), b"WEBP".to_vec())],
+        ),
+        "cloudflared".into(),
+    );
+    pair(&e);
+    let res = send(&e, post_to("/api/local/catalog/refresh")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let v = json(res).await;
+    assert_eq!(v["changed"], true);
+    assert_eq!(v["albums"], 1);
+    assert_eq!(v["thumbs_fetched"], 1);
+    assert_eq!(v["thumbs_failed"], 0);
+
+    let res = send(&e, get_authed("/api/local/catalog")).await;
+    let v = json(res).await;
+    assert!(v["fetched_at"].is_i64(), "{v}");
+    assert_eq!(v["albums"].as_array().unwrap().len(), 1);
+    assert_eq!(v["albums"][0]["artwork"], h('a'));
+
+    let res = send(&e, get_authed(&format!("/api/local/artwork/{}", h('a')))).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/webp"
+    );
+    let b = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(&b[..], b"WEBP");
+    // 取っていない画像は 404
+    let res = send(&e, get_authed(&format!("/api/local/artwork/{}", h('b')))).await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn refresh_reports_access_login() {
+    let e = env_with(
+        Box::new(|| {
+            Err(Error::AccessLogin {
+                app: "https://spindle.example".to_owned(),
+            })
+        }),
+        "cloudflared".into(),
+    );
+    pair(&e);
+    let res = send(&e, post_to("/api/local/catalog/refresh")).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    let v = json(res).await;
+    assert_eq!(v["error"], "access_login");
+    assert_eq!(v["app"], "https://spindle.example");
+}
+
+#[tokio::test]
+async fn refresh_without_pairing_is_not_paired() {
+    let e = env();
+    let res = send(&e, post_to("/api/local/catalog/refresh")).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(json(res).await["error"], "not_paired");
+    let res = send(&e, post_to("/api/local/access/login")).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(json(res).await["error"], "not_paired");
+}
+
+#[tokio::test]
+async fn refresh_server_failure_is_bad_gateway() {
+    let e = env();
+    pair(&e);
+    let res = send(&e, post_to("/api/local/catalog/refresh")).await;
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(json(res).await["error"], "server");
+}
+
+#[tokio::test]
+async fn concurrent_refresh_is_busy() {
+    let e = env();
+    pair(&e);
+    let _held = e.state.refresh_lock.lock().await;
+    let res = send(&e, post_to("/api/local/catalog/refresh")).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(json(res).await["error"], "busy");
+}
+
+#[tokio::test]
+async fn artwork_rejects_traversal() {
+    let e = env();
+    std::fs::write(e.state.paths.state_dir.join("catalog.json"), b"{}").unwrap();
+    for p in [
+        "..%2Fcatalog.json",
+        "..%2f..%2fcatalog.json",
+        "abc",
+        &format!("{}.webp", h('a')),
+        &format!("{}%2F..", h('a')),
+    ] {
+        let res = send(&e, get_authed(&format!("/api/local/artwork/{p}"))).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{p}");
+    }
+}
+
+#[cfg(unix)]
+fn script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join("cloudflared");
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn access_login_runs_cloudflared_and_checks_exit_code() {
+    let tools = tempfile::tempdir().unwrap();
+    let log = tools.path().join("args");
+    let ok = script(
+        tools.path(),
+        &format!("echo \"$@\" > {}; echo SECRET_TOKEN", log.display()),
+    );
+    let e = env_with(no_server(), ok);
+    pair(&e);
+    let res = send(&e, post_to("/api/local/access/login")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let b = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&b).contains("SECRET_TOKEN"));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().trim(),
+        "access login https://spindle.example"
+    );
+
+    let ng = script(tools.path(), "echo boom >&2; exit 3");
+    let e = env_with(no_server(), ng);
+    pair(&e);
+    let res = send(&e, post_to("/api/local/access/login")).await;
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    let v = json(res).await;
+    assert_eq!(v["error"], "server");
+    assert!(v["message"].as_str().unwrap().contains("boom"), "{v}");
 }

@@ -3,6 +3,7 @@
 //! セッション Cookie に置き換えて `/` へ 302 する（URL から乱数を消す）。`/api` の下はすべてその Cookie を求める。
 //! 検査の詳細は `guard`。tokio のランタイムはここでだけ作る（`sync` などのコマンドは同期のまま）
 
+pub mod api;
 pub mod assets;
 pub mod guard;
 
@@ -15,18 +16,23 @@ use std::time::Duration;
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{middleware, Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::CatalogStore;
 use crate::proc::{drain_shared, snapshot, wait_until};
+use crate::server::Server;
 use crate::state::StateFile;
 use crate::sync::Paths;
 use crate::{Error, Result};
 
 /// ブラウザを開く `open` の上限
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// spindle へ繋ぐ `Server` を作る。呼ばれるたびに作り直す（Access のトークンの控えを持ち越さない）。
+/// 試験は偽のサーバを返す
+pub type ServerFactory = Box<dyn Fn() -> Result<Box<dyn Server>> + Send + Sync>;
 
 pub struct UiState {
     pub port: u16,
@@ -36,12 +42,19 @@ pub struct UiState {
     pub catalog: CatalogStore,
     /// 目録の更新を同時に 1 本にする
     pub refresh_lock: tokio::sync::Mutex<()>,
+    pub server_factory: ServerFactory,
+    /// `cloudflared access login` に使う実行ファイル
+    pub cloudflared: PathBuf,
 }
 
 pub fn router(state: Arc<UiState>) -> Router {
     Router::new()
         .route("/", get(entry))
         .route("/api/local/status", get(status))
+        .route("/api/local/catalog", get(api::catalog))
+        .route("/api/local/artwork/{hash}", get(api::artwork))
+        .route("/api/local/catalog/refresh", post(api::refresh))
+        .route("/api/local/access/login", post(api::access_login))
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
         .layer(middleware::from_fn(guard::security_headers))
@@ -184,7 +197,12 @@ fn ui_lock(state_dir: &Path) -> Result<UiLock> {
 
 /// `spindle-agent ui`。127.0.0.1 の `port`（無ければ空いているポート）で待ち受け、`open` ならブラウザで開く。
 /// `open` でないときと、ブラウザを開けなかったときは URL を標準出力に出す。Ctrl-C で止まるまで戻らない
-pub fn run_ui(paths: &Paths, port: Option<u16>, open: bool) -> Result<()> {
+pub fn run_ui(
+    paths: &Paths,
+    port: Option<u16>,
+    open: bool,
+    server_factory: ServerFactory,
+) -> Result<()> {
     let _lock = ui_lock(&paths.state_dir)?;
     let session = new_session()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -202,10 +220,14 @@ pub fn run_ui(paths: &Paths, port: Option<u16>, open: bool) -> Result<()> {
             catalog: CatalogStore::new(&paths.state_dir),
             paths,
             refresh_lock: tokio::sync::Mutex::new(()),
+            server_factory,
+            cloudflared: crate::access::program_from_env(),
         });
         if open {
             let u = url.clone();
-            match tokio::task::spawn_blocking(move || open_browser(Path::new("open"), &u)).await {
+            match tokio::task::spawn_blocking(move || open_browser(Path::new("/usr/bin/open"), &u))
+                .await
+            {
                 Ok(Ok(())) => println!(
                     "ブラウザでローカル画面を開きました（127.0.0.1:{port}）。止めるには Ctrl-C"
                 ),

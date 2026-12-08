@@ -356,7 +356,15 @@ fn run(cmd: Command) -> Result<()> {
             let server = paired_server(&paths)?;
             sync::abandon(&music, &server, &paths, &fp, &mut ui)
         }
-        Command::Ui { port, open } => spindle_agent::ui::run_ui(&paths, port, open),
+        Command::Ui { port, open } => {
+            let p = paths.clone();
+            spindle_agent::ui::run_ui(
+                &paths,
+                port,
+                open,
+                Box::new(move || Ok(Box::new(paired_server(&p)?) as Box<dyn Server>)),
+            )
+        }
     }
 }
 
