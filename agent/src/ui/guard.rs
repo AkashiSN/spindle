@@ -123,10 +123,10 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    // 個別に決めている応答（縮小画像）は上書きしない
+    // 個別に決めている応答（サムネイル）は上書きしない
     h.entry(header::CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));
-    // 別のローカルポートのページの iframe に入れない
+    // 別ポートのページに iframe で埋め込ませない
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("frame-ancestors 'none'"),

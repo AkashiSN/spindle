@@ -1,4 +1,4 @@
-//! ローカル画面の API のうち、目録・縮小画像・更新・Access のログイン。
+//! ローカル画面の API のうち、目録・サムネイル・更新・Access のログイン。
 //! どれも `guard` の内側（セッション Cookie と、POST は CSRF の検査を通ったもの）にある
 
 use std::sync::Arc;
@@ -67,7 +67,7 @@ fn not_paired() -> Response {
     error(
         StatusCode::CONFLICT,
         "not_paired",
-        Some("spindle とペアされていません。spindle-agent pair を実行してください".to_owned()),
+        Some("spindle と pair していません。spindle-agent pair を実行してください".to_owned()),
     )
 }
 
@@ -87,7 +87,7 @@ fn finish<T: IntoResponse>(
 }
 
 /// `Error` の文をそのまま画面に出す。トークンそのものは持たないが、cloudflared の stderr に
-/// ログイン用の転送 URL（`token=` を含む）が載ることがある。`access.rs` で `token=<伏せた>` に
+/// ログイン用の転送 URL（`token=` を含む）が載ることがある。`access.rs` で `token=<伏せ字>` に
 /// 置き換えてあり、表示先も Cookie で守った本人の画面だけ
 fn map_error(e: &Error) -> Response {
     match e {
@@ -150,7 +150,7 @@ pub async fn catalog(State(s): State<Arc<UiState>>) -> Response {
     finish(res)
 }
 
-/// `GET /api/local/artwork/{hash}`: 縮小画像。64 桁の 16 進以外・無いものは 404
+/// `GET /api/local/artwork/{hash}`: サムネイル。64 桁の 16 進以外・無いものは 404
 pub async fn artwork(State(s): State<Arc<UiState>>, Path(hash): Path<String>) -> Response {
     let Some(path) = s.catalog.thumb_path(&hash) else {
         return error(StatusCode::NOT_FOUND, "not_found", None);
@@ -193,7 +193,7 @@ fn now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// `POST /api/local/catalog/refresh`: 目録と画像を取り直す。同時に 1 本
+/// `POST /api/local/catalog/refresh`: 目録と画像を取り直す。同時に 1 つまで
 pub async fn refresh(State(s): State<Arc<UiState>>) -> Response {
     let Ok(guard) = s.refresh_lock.clone().try_lock_owned() else {
         return busy();

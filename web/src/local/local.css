@@ -128,7 +128,7 @@ button:disabled {
   color: var(--error);
 }
 
-/* 3 列の作業台 */
+/* 3 列の画面構成 */
 .cols {
   flex: 1;
   display: flex;
@@ -351,7 +351,7 @@ button:disabled {
   font-size: 11px;
 }
 
-/* 小窓（Cloudflare のログイン） */
+/* ダイアログ（Cloudflare のログイン） */
 .backdrop {
   position: fixed;
   inset: 0;

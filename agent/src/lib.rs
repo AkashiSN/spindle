@@ -40,10 +40,10 @@ pub enum Error {
     #[error("{0}")]
     Stop(String),
     /// Cloudflare Access のログインが要る。`app` は `cloudflared access login` に渡すオリジン
-    #[error("spindle は Cloudflare Access の後ろにあります。cloudflared access login {app} でログインしてから、もう一度実行してください")]
+    #[error("spindle への接続に Cloudflare Access のログインが必要です。cloudflared access login {app} でログインしてから、もう一度実行してください")]
     AccessLogin { app: String },
     /// cloudflared が無い（PATH にも `SPINDLE_AGENT_CLOUDFLARED` にも）。`app` はログインに渡すオリジン
-    #[error("spindle は Cloudflare Access の後ろにありますが、cloudflared が見つかりません（{program}）。cloudflared を入れてから cloudflared access login {app} を実行してください")]
+    #[error("spindle への接続に Cloudflare Access のログインが必要ですが、cloudflared が見つかりません（{program}）。cloudflared をインストールしてから cloudflared access login {app} を実行してください")]
     AccessToolMissing { app: String, program: String },
     /// 試験の中断点（`Failpoints`）。本番では起きない
     #[error("試験の中断点: {0}")]

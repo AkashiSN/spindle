@@ -141,6 +141,6 @@ fn login_failure_redacts_token_in_stderr() {
     let e = login(&prog, "https://nas", Duration::from_secs(5)).unwrap_err();
     let msg = e.to_string();
     assert!(!msg.contains("SECRETVALUE"), "{msg}");
-    assert!(msg.contains("token=<伏せた>"), "{msg}");
+    assert!(msg.contains("token=<伏せ字>"), "{msg}");
     assert!(msg.contains("&a=b"), "{msg}");
 }

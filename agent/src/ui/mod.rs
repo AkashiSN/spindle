@@ -40,9 +40,9 @@ pub struct UiState {
     pub session: String,
     pub paths: Paths,
     pub catalog: CatalogStore,
-    /// 目録の更新を同時に 1 本にする。取った guard は blocking の仕事の中へ持ち込む（要求が取り消されても、仕事が終わるまで離さない）
+    /// 目録の更新を同時に 1 つまでにする。取った guard は blocking の処理の中へ持ち込む（要求が取り消されても、処理が終わるまで離さない）
     pub refresh_lock: Arc<tokio::sync::Mutex<()>>,
-    /// `cloudflared access login` を同時に 1 本にする（同上）
+    /// `cloudflared access login` を同時に 1 つまでにする（同上）
     pub login_lock: Arc<tokio::sync::Mutex<()>>,
     pub server_factory: ServerFactory,
     /// `cloudflared access login` に使う実行ファイル
@@ -243,7 +243,7 @@ pub fn run_ui(
         if fell_back {
             eprintln!(
                 "既定のポート {DEFAULT_PORT} が使われているので、空いているポート {port} で開きます。\
-                 ライブラリの列の開閉の状態は今回は引き継がれません（ブラウザはポートごとに覚えるため）"
+                 ライブラリ列の開閉状態は今回は引き継がれません（ブラウザはポートごとに覚えるため）"
             );
         }
         let url = format!("http://127.0.0.1:{port}/?k={session}");

@@ -27,7 +27,7 @@ pub mod fake;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// 進捗の送信の上限（遅いときは捨てて次の機会に送る）
 const PROGRESS_TIMEOUT: Duration = Duration::from_secs(5);
-/// 縮小画像 1 枚の取得の上限
+/// サムネイル 1 枚の取得の上限
 const ARTWORK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// pair の 409 `not_adoptable`（行の差し替えを断られた）
@@ -98,7 +98,7 @@ pub trait Server {
     fn progress(&self, plan_id: i64, r: &ProgressRequest) -> Result<ProgressSent>;
     /// ライブラリの目録。`etag`（引用符なし）が手元と同じなら `NotModified`
     fn catalog(&self, etag: Option<&str>) -> Result<CatalogFetch>;
-    /// 縮小画像（webp）を `out` へ書く。サーバに無ければ（404）`false`
+    /// サムネイル（webp）を `out` へ書く。サーバに無ければ（404）`false`
     fn artwork(&self, hash: &str, out: &mut dyn Write) -> Result<bool>;
 }
 

@@ -1,4 +1,4 @@
-// Mac のローカル画面（spindle-agent ui）。3 列の作業台:
+// Mac のローカル画面（spindle-agent ui）。3 列の画面構成:
 // 左「取り込んだ盤」・真ん中（選んだ盤）・右「ライブラリ」（畳める）。上の帯は琥珀色で、サーバの画面と見分ける。
 // この段階で中身があるのは右の列だけ（左と真ん中は CD 取り込みの段で入れる）
 
@@ -36,7 +36,7 @@ export function App() {
     getStatus(ac.signal)
       .then(setStatus)
       .catch(() => {
-        // 帯の補足が出ないだけ。401 は onUnauthorized で知らせる
+        // 帯の接続先表示が出ないだけ。401 は onUnauthorized で知らせる
       })
     return () => ac.abort()
   }, [])
@@ -59,12 +59,12 @@ export function App() {
               接続先のサーバ: {host}
             </span>
           ) : (
-            <span className="pill">spindle とペアされていません</span>
+            <span className="pill">spindle と pair していません</span>
           ))}
       </header>
       {sessionLost && (
         <div className="session-lost" role="alert">
-          この画面の接続が切れました（spindle-agent ui を止めたか、起動し直しました）。ターミナルで spindle-agent ui
+          この画面の接続が切れました（spindle-agent ui が止まったか、起動し直されたためです）。ターミナルで spindle-agent ui
           を起動し直してください
         </div>
       )}

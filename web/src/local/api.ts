@@ -64,7 +64,7 @@ export class RefreshError extends ApiError {
   }
 }
 
-/** 目録と縮小画像をサーバから取り直す。409 access_login / busy / not_paired、502 server は ApiError */
+/** 目録とサムネイルをサーバから取り直す。409 access_login / busy / not_paired、502 server は ApiError */
 export async function refreshCatalog(): Promise<RefreshResult> {
   const r = await parseErrorBody<RefreshResult>('/api/local/catalog/refresh', { method: 'POST' })
   if (r.ok) return r.body

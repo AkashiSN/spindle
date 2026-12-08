@@ -67,7 +67,7 @@ pub fn program_from_env() -> PathBuf {
         .map_or_else(|| PathBuf::from("cloudflared"), PathBuf::from)
 }
 
-/// stderr に載りうるログイン用の転送 URL の `token=<値>` を `token=<伏せた>` に置き換える
+/// stderr に載りうるログイン用の転送 URL の `token=<値>` を `token=<伏せ字>` に置き換える
 /// （値は空白・`&`・引用符・括弧・`#` まで）
 pub fn redact_tokens(s: &str) -> String {
     const KEY: &str = "token=";
@@ -81,7 +81,7 @@ pub fn redact_tokens(s: &str) -> String {
             .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ')' | '>' | '#'))
             .unwrap_or(tail.len());
         if stop > 0 {
-            out.push_str("<伏せた>");
+            out.push_str("<伏せ字>");
         }
         rest = &tail[stop..];
     }

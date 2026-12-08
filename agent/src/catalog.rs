@@ -56,7 +56,7 @@ impl CatalogStore {
         }
     }
 
-    /// 縮小画像のパス。64 桁の 16 進でなければ None（パスの部品に使わない）
+    /// サムネイルのパス。64 桁の 16 進でなければ None（パスの部品に使わない）
     pub fn thumb_path(&self, hash: &str) -> Option<PathBuf> {
         let h = norm_hash(hash)?;
         Some(self.dir.join(THUMBS_DIR).join(format!("{h}.webp")))
@@ -107,7 +107,7 @@ fn norm_hash(hash: &str) -> Option<String> {
 pub fn refresh(store: &CatalogStore, server: &dyn Server, now: i64) -> Result<RefreshSummary> {
     // 読めない catalog.json は前が無いものとして、etag なしで全体を取り直して上書きする
     let prev = store.load().unwrap_or_else(|e| {
-        eprintln!("警告: {e}。目録を最初から取り直します");
+        eprintln!("警告: {e}。ライブラリの写しを最初から取り直します");
         None
     });
     let prev_etag = prev.as_ref().and_then(|p| p.etag.as_deref());

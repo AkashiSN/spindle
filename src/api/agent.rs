@@ -592,7 +592,7 @@ async fn catalog(
     Ok(res)
 }
 
-/// `GET /api/agent/artwork/{hash}`: 256px の縮小画像だけ返す（原画像は返さない）
+/// `GET /api/agent/artwork/{hash}`: 256px のサムネイルだけ返す（原画像は返さない）
 async fn artwork(
     State(state): State<AppState>,
     Extension(_dev): Extension<AgentDevice>,

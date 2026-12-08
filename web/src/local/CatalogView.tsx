@@ -16,7 +16,7 @@ import {
 import { isAccessLogin, isToolMissing, showInstallGuide } from './lib/accessLogin'
 import { filterCatalog } from './lib/filterCatalog'
 
-/** UNIX 秒 → 「2026/12/08 01:20」（Mac の時刻帯） */
+/** UNIX 秒 → 「2026/12/08 01:20」（Mac のタイムゾーン） */
 function formatFetchedAt(sec: number): string {
   const d = new Date(sec * 1000)
   const p = (n: number) => String(n).padStart(2, '0')
@@ -27,7 +27,7 @@ function refreshMessage(r: RefreshResult): string {
   const base = r.changed ? `更新しました（${r.albums.toLocaleString('ja-JP')} 枚）` : 'サーバのライブラリに変わりはありません'
   const thumbs = [
     r.thumbs_fetched > 0 ? `画像 ${r.thumbs_fetched} 件を取得` : null,
-    r.thumbs_failed > 0 ? `画像 ${r.thumbs_failed} 件は取れませんでした（次の更新で取り直します）` : null,
+    r.thumbs_failed > 0 ? `画像 ${r.thumbs_failed} 件は取得できませんでした（次の更新で取り直します）` : null,
   ].filter((v): v is string => v != null)
   return thumbs.length > 0 ? `${base}。${thumbs.join('、')}` : base
 }
@@ -38,9 +38,9 @@ function errorMessage(e: unknown): string {
       case 'busy':
         return '別の操作が進行中です。終わってからもう一度押してください'
       case 'not_paired':
-        return 'spindle とペアされていません。ターミナルで spindle-agent pair を実行してください'
+        return 'spindle と pair していません。ターミナルで spindle-agent pair を実行してください'
       case 'server':
-        return `サーバに繋がりませんでした: ${e.message}`
+        return `サーバにつながりませんでした: ${e.message}`
       case 'session':
         return 'この画面の接続が切れました。spindle-agent ui を起動し直してください'
       default:
@@ -55,7 +55,7 @@ function loginErrorMessage(e: unknown): string {
   if (e instanceof ApiError) {
     switch (e.code) {
       case 'busy':
-        return 'ログインは既に進んでいます。開いたブラウザのログイン画面で済ませてから、もう一度「ライブラリを更新」を押してください'
+        return 'ログインの途中です。開いたブラウザでログインを済ませてから、もう一度「ライブラリを更新」を押してください'
       case 'not_paired':
       case 'session':
         return errorMessage(e)
@@ -81,10 +81,10 @@ export function CatalogView({ hidden, onClose, cloudflared }: Props) {
   const deferredQuery = useDeferredValue(query)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<Message>(null)
-  /** 409 access_login のときの小窓。message はサーバ（エージェント）からの説明 */
+  /** 409 access_login のときのダイアログ。message はサーバ（エージェント）からの説明 */
   const [login, setLogin] = useState<{ pending: boolean; error: string | null; toolMissing: boolean } | null>(null)
   const [openId, setOpenId] = useState<number | null>(null)
-  /** 小窓を開くたびに進める。待っている間に「やめる」で閉じたら、そのログインの結果は捨てる */
+  /** ダイアログを開くたびに進める。待っている間に「やめる」で閉じたら、そのログインの結果は捨てる */
   const loginSeq = useRef(0)
 
   // 手元に保存済みの写しを読むだけ（サーバへは問い合わせない）
@@ -151,7 +151,7 @@ export function CatalogView({ hidden, onClose, cloudflared }: Props) {
         <h2 className="title">
           ライブラリ
           <span className="sub">
-            {fetchedAt != null ? `サーバの写し（${formatFetchedAt(fetchedAt)} 時点）` : 'まだ取得していません'}
+            {fetchedAt != null ? `サーバのライブラリの写し（${formatFetchedAt(fetchedAt)} 時点）` : 'まだ取得していません'}
           </span>
           <button type="button" className="close" onClick={onClose} title="ライブラリを畳む" aria-label="ライブラリを畳む">
             ✕
@@ -197,15 +197,15 @@ export function CatalogView({ hidden, onClose, cloudflared }: Props) {
             <h2 id="login-title">Cloudflare へのログインが必要です</h2>
             {installGuide ? (
               <p>
-                家の外からサーバへ繋ぐには Cloudflare Access のログインが要りますが、この Mac に cloudflared が見つかりません。
-                ターミナルで <code>brew install cloudflared</code> を実行して入れてから、spindle-agent ui
+                LAN 外からサーバへつなぐには Cloudflare Access のログインが必要ですが、この Mac に cloudflared が見つかりません。
+                ターミナルで <code>brew install cloudflared</code> でインストールしてから、spindle-agent ui
                 を起動し直してください
               </p>
             ) : (
               <p>
                 {login.pending
                   ? 'ブラウザで Cloudflare のログイン画面を開きました。ログインが済むと自動でライブラリを更新します'
-                  : '家の外からサーバへ繋ぐには Cloudflare Access のログインが要ります。ボタンを押すとブラウザでログイン画面が開きます'}
+                  : 'LAN 外からサーバへつなぐには Cloudflare Access のログインが必要です。ボタンを押すとブラウザでログイン画面が開きます'}
               </p>
             )}
             {login.error && <p className="message error">{login.error}</p>}
