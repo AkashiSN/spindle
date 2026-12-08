@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { planLeave, SaveQueues } from './saveQueue'
+import { newerRev, planLeave, SaveQueues } from './saveQueue'
 
 function deferred<T>() {
   let resolve!: (v: T) => void
@@ -114,5 +114,45 @@ describe('SaveQueues', () => {
     c.resolve()
     await settle()
     expect(ran).toEqual(['C', 'D'])
+  })
+})
+
+describe('newerRev', () => {
+  it('小さい rev で巻き戻さない', () => {
+    expect(newerRev(9, 8)).toBe(9)
+    expect(newerRev(8, 9)).toBe(9)
+  })
+
+  it('A（base N）と閉じるときの B（base N+1）の応答が B→A の順に返っても rev は N+2 のまま、次の保存は base N+2', async () => {
+    const q = new SaveQueues()
+    const N = 4
+    let rev = N
+    const a = deferred<number>()
+    const b = deferred<number>()
+    const bases: Record<string, number> = {}
+    q.enqueue('d', async () => {
+      bases.A = rev
+      // 画面と同じく、応答を受けてから今の rev と比べる
+      const saved = await a.promise
+      rev = newerRev(rev, saved)
+    })
+    await settle()
+    q.sendNow('d', rev, async (base) => {
+      bases.B = base
+      // 画面と同じく、応答を受けてから今の rev と比べる
+      const saved = await b.promise
+      rev = newerRev(rev, saved)
+    })
+    q.enqueue('d', async () => {
+      bases.C = rev
+    })
+    // サーバでは A→B の順に通った（A は N+1、B は N+2）。応答は B が先
+    b.resolve(N + 2)
+    await settle()
+    expect(rev).toBe(N + 2)
+    a.resolve(N + 1)
+    await settle()
+    expect(rev).toBe(N + 2)
+    expect(bases).toEqual({ A: N, B: N + 1, C: N + 2 })
   })
 })

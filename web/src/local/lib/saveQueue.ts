@@ -31,6 +31,14 @@ export function planLeave(currentRev: number, slots: readonly Slot[]): LeavePlan
   return { baseRev: currentRev + sent, drop }
 }
 
+/**
+ * 保存が通ったときの新しい rev。応答は送った順に返るとは限らない（通常の保存 A（base N）と閉じるときの保存 B
+ * （base N+1）が A→B の順に通っても、B→A の順に返りうる）ので、小さい rev で巻き戻さない
+ */
+export function newerRev(current: number, saved: number): number {
+  return Math.max(current, saved)
+}
+
 interface Queue {
   slots: Slot[]
   tail: Promise<void>

@@ -58,7 +58,7 @@ import {
   metadataFromDiscDraft,
   type CopyTarget,
 } from './lib/draft'
-import { SaveQueues } from './lib/saveQueue'
+import { newerRev, SaveQueues } from './lib/saveQueue'
 
 const OFFSET_SOURCE_LABELS: Record<OffsetSource, string> = {
   manual: '手動で指定',
@@ -253,8 +253,8 @@ export function DiscPane({
             typed: snap.typed,
             base_rev: baseRev.current,
           })
-          baseRev.current = d.rev
-          setKnownRev(d.rev)
+          baseRev.current = newerRev(baseRev.current, d.rev)
+          setKnownRev((cur) => newerRev(cur, d.rev))
           setSaved((cur) => Math.max(cur, snap.edit))
           setSave(latest.current.edit === snap.edit ? { kind: 'saved' } : { kind: 'saving' })
         } catch (e) {
@@ -338,8 +338,8 @@ export function DiscPane({
             },
             { keepalive: true },
           )
-          baseRev.current = d.rev
-          setKnownRev(d.rev)
+          baseRev.current = newerRev(baseRev.current, d.rev)
+          setKnownRev((cur) => newerRev(cur, d.rev))
           setSaved((cur) => Math.max(cur, snap.edit))
           if (latest.current.edit === snap.edit) setSave({ kind: 'saved' })
         } catch {
