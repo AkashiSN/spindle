@@ -1998,6 +1998,7 @@ dependencies = [
  "getrandom 0.4.3",
  "io-kit-sys",
  "libc",
+ "md-5",
  "quick-xml",
  "reqwest",
  "rustix",

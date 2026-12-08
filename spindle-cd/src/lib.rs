@@ -12,6 +12,8 @@ pub mod crctable;
 pub mod ctdb;
 pub mod device;
 pub mod driveoffsets;
+pub mod encode;
+pub mod flacinfo;
 pub mod macdrive;
 pub mod metadata;
 pub mod musicbrainz;
