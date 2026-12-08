@@ -296,6 +296,9 @@ impl Server for CountingServer {
     fn artwork(&self, hash: &str, out: &mut dyn std::io::Write) -> spindle_agent::Result<bool> {
         self.inner.artwork(hash, out)
     }
+    fn rip_settings(&self) -> spindle_agent::Result<Option<agent_proto::RipSettings>> {
+        self.inner.rip_settings()
+    }
 }
 
 /// 確認に y と答え、見せられた曲の操作の種類を覚える UI
