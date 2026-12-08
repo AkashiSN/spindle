@@ -214,12 +214,15 @@ pub fn run_tool(
             )
         })?;
     // stderr は別スレッドで読み切る（パイプが詰まって子が止まるのを防ぐ）
-    let stderr_reader = child.stderr.take().map(|mut pipe| {
+    // 結果はチャネルで受ける。join だと孫が stderr を握ったままのとき期限なしで待ってしまう
+    let stderr_rx = child.stderr.take().map(|mut pipe| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -251,8 +254,15 @@ pub fn run_tool(
             }
         }
     };
-    let stderr = stderr_reader
-        .and_then(|h| h.join().ok())
+    // 子が先に終わっても、孫が stderr を握ったままなら EOF が来ない。回収も同じ期限で打ち切り、
+    // join はしない（スレッドは孫の終了まで残る）。間に合わなければ stderr は空として扱い、
+    // 子が 0 で終わっていれば成功のまま返す（ツール自体は終わっており、孫のせいで失敗にしない）。
+    // 非 0 のときは受け取れた分だけを失敗の文に含める
+    let stderr = stderr_rx
+        .and_then(|rx| {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok()
+        })
         .unwrap_or_default();
     let tail = &stderr[stderr.len().saturating_sub(STDERR_KEEP)..];
     let tail = String::from_utf8_lossy(tail).trim().to_owned();
@@ -668,6 +678,25 @@ mod tests {
         )
         .is_err());
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_tool_returns_when_grandchild_holds_stderr() {
+        let start = std::time::Instant::now();
+        // 親は即 0 で終わり、孫の sleep が stderr を継承したまま残る
+        run_tool(
+            Path::new("/bin/sh"),
+            &["-c", "sleep 3 & exit 0"],
+            Duration::from_millis(500),
+            "テスト",
+        )
+        .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     /// 実機: ドライブに音楽 CD を入れて `cargo test -p spindle-cd -- --ignored real_drive` で走らせる
