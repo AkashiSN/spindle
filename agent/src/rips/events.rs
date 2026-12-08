@@ -10,6 +10,7 @@ use spindle_cd::verdict::DiscVerdict;
 use tokio::sync::broadcast;
 
 use super::store::{DiscId, DiscRecord, DraftFile, RipState};
+use crate::send::queue::SendView;
 
 /// 配る出来事の容量（受け手ごとに溜められる数）
 const CAPACITY: usize = 256;
@@ -77,6 +78,12 @@ pub enum LocalEvent {
     Progress {
         disc: DiscId,
         progress: RipProgress,
+    },
+    /// 送信の待ち行列の進み具合（待ち行列のタスクだけが流す）
+    Send(SendView),
+    /// 盤の送信の状態が変わった（状態を持たない。受け手はその盤を取り直す。送信の経路は Disc を流さない）
+    SendChanged {
+        id: DiscId,
     },
 }
 

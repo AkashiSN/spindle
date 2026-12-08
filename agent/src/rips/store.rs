@@ -29,6 +29,7 @@ use spindle_cd::time::now_epoch;
 use spindle_cd::toc::Toc;
 use spindle_cd::verdict::VerdictSummary;
 
+use crate::send::state::{SendPhase, SendState};
 use crate::state::write_durable;
 use crate::{Error, Result};
 
@@ -141,6 +142,9 @@ pub struct DiscRecord {
     pub verdict: Option<VerdictSummary>,
     /// 今の成果物の世代番号（0 = まだ無い）
     pub artifacts: u32,
+    /// サーバへの送信の状態（計画 5。`rip_id` に結びつく。[`crate::send::state::current_send`]）
+    #[serde(default)]
+    pub send: Option<SendState>,
 }
 
 /// 利用者が打った品番 / JAN（候補に無い値の手入力）
@@ -320,6 +324,7 @@ impl StagingStore {
             tracks: Vec::new(),
             verdict: None,
             artifacts: 0,
+            send: None,
         };
         {
             let lock = file_lock(&self.record_path(&id));
@@ -676,10 +681,24 @@ impl StagingStore {
                 false
             }
         };
+        let mut dirty = false;
         if matches!(r.state, RipState::Reading | RipState::Encoding) {
             r.state = RipState::Interrupted;
             r.error = Some(INTERRUPTED_MESSAGE.into());
             r.updated_at = now_epoch();
+            dirty = true;
+        }
+        // 送信の途中で止まった盤は「続きから送る」を待つ（勝手に送り始めない）
+        if let Some(st) = r.send.as_mut().filter(|s| {
+            matches!(
+                s.phase,
+                SendPhase::Queued | SendPhase::Sending | SendPhase::Publishing
+            )
+        }) {
+            st.phase = SendPhase::Paused;
+            dirty = true;
+        }
+        if dirty {
             self.write_record(&r)?;
             changed = true;
         }

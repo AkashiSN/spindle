@@ -23,6 +23,7 @@ pub mod recover;
 pub mod rediscover;
 pub mod rips;
 pub mod secrets;
+pub mod send;
 pub mod server;
 pub mod sleep;
 pub mod state;
