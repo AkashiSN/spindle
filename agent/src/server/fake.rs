@@ -170,6 +170,39 @@ impl FakeRip {
         }
     }
 
+    /// 受信中の再開。sha256 / size が変わったファイルは空の Receiving に戻し、マニフェストを新しい方にする
+    /// （本物の `resume`。変わっていないファイルの受け取り済みはそのまま）
+    fn resume(&mut self, m: &RipManifest) {
+        let changed: Vec<String> = m
+            .files
+            .iter()
+            .filter(|f| {
+                self.manifest
+                    .as_ref()
+                    .and_then(|o| o.files.iter().find(|o| o.name == f.name))
+                    .is_none_or(|o| o.sha256 != f.sha256 || o.size != f.size)
+            })
+            .map(|f| f.name.clone())
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        for f in &m.files {
+            if changed.contains(&f.name) {
+                self.files.insert(
+                    f.name.clone(),
+                    FakeFile {
+                        total: f.size,
+                        bytes: Vec::new(),
+                        state: FakeFileState::Receiving,
+                    },
+                );
+            }
+        }
+        self.manifest = Some(m.clone());
+        self.seq += 1;
+    }
+
     /// 照合を 1 回の問い合わせぶん進める（遅延の間は Verifying、終われば sha256 を見る）
     fn advance(&mut self, w: &mut RipWorldFaults) {
         let Some(m) = self.manifest.as_ref() else {
@@ -979,6 +1012,10 @@ impl Server for FakeServer {
         let id = r.manifest.rip_id.clone();
         let rips = &mut w.rips;
         match rips.rips.get_mut(&id) {
+            // 殻（受信記録の中身が無い）は新しく作る
+            Some(rip) if rip.manifest.is_none() => {
+                *rip = FakeRip::new(&r.manifest, 1, rip.seq + 1);
+            }
             None => {
                 rips.rips
                     .insert(id.clone(), FakeRip::new(&r.manifest, 1, 1));
@@ -991,9 +1028,18 @@ impl Server for FakeServer {
                 {
                     return Err(rip_err(409, "rip_content_mismatch"));
                 }
-                // 破棄された件を送り直すときだけ新しい世代を作る（それ以外は既存の状態を返す）
-                if r.resend && rip.state == ServerRipState::Discarded {
-                    *rip = FakeRip::new(&r.manifest, rip.generation + 1, rip.seq + 1);
+                // 本物の `decide_begin`: 受信中は再開、公開済みは resend の有無と状態で決まる
+                match (rip.state, r.resend) {
+                    (ServerRipState::Receiving, _) => rip.resume(&r.manifest),
+                    (_, false) => {}
+                    (ServerRipState::PendingApproval | ServerRipState::Approved, true) => {
+                        return Err(rip_err(409, "still_in_inbox"));
+                    }
+                    (ServerRipState::Placed, true) => return Err(rip_err(409, "already_placed")),
+                    (ServerRipState::Unconfirmed, true) => return Err(rip_err(409, "uncertain")),
+                    (ServerRipState::Discarded | ServerRipState::Unknown, true) => {
+                        *rip = FakeRip::new(&r.manifest, rip.generation + 1, rip.seq + 1);
+                    }
                 }
             }
         }
@@ -1117,7 +1163,7 @@ impl Server for FakeServer {
     fn rip_status(&self, rip_ids: &[String]) -> Result<Vec<RipStatus>> {
         let mut w = self.0.borrow_mut();
         let mut out = Vec::with_capacity(rip_ids.len());
-        for ids in rip_ids.chunks(200) {
+        for ids in rip_ids.chunks(crate::server::STATUS_BATCH) {
             w.rips.status_batches.push(ids.len());
             for id in ids {
                 out.push(w.rips.status(id));

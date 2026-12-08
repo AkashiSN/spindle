@@ -236,3 +236,46 @@ fn set_rip_state_and_discarded_resend_makes_new_generation() {
     assert_eq!(st.state, ServerRipState::Receiving);
     assert_eq!(st.files[0].received, 0);
 }
+
+#[test]
+fn begin_resume_with_changed_file_resets_only_that_file() {
+    let s = server();
+    s.rip_begin(&begin(&bodies(), false)).unwrap();
+    let b = bodies();
+    s.rip_chunk(RIP, 1, "01.flac", 0, &b[0].1[..50]).unwrap();
+    s.rip_chunk(RIP, 1, "02.flac", 0, &b[1].1[..30]).unwrap();
+    // 01.flac だけ sha256・大きさが変わって（同じ音声の別のエンコード）再開
+    let mut b2 = bodies();
+    b2[0].1 = (0..120u8).collect();
+    let st = s.rip_begin(&begin(&b2, false)).unwrap();
+    assert_eq!(st.generation, Some(1));
+    let f = |n: &str| st.files.iter().find(|f| f.name == n).unwrap().clone();
+    assert_eq!((f("01.flac").total, f("01.flac").received), (120, 0));
+    // 変わっていないファイルは続きから
+    assert_eq!(f("02.flac").received, 30);
+    // 新しいマニフェストの大きさで受け取れて、照合も通る
+    s.rip_chunk(RIP, 1, "01.flac", 0, &b2[0].1).unwrap();
+    s.rip_chunk(RIP, 1, "02.flac", 30, &b2[1].1[30..]).unwrap();
+    s.rip_publish(RIP, &publish_request(1)).unwrap();
+}
+
+#[test]
+fn resend_follows_the_real_state_machine() {
+    let s = server();
+    s.rip_begin(&begin(&bodies(), false)).unwrap();
+    send_all(&s, 1);
+    s.rip_publish(RIP, &publish_request(1)).unwrap();
+    for (state, code) in [
+        (ServerRipState::PendingApproval, "still_in_inbox"),
+        (ServerRipState::Approved, "still_in_inbox"),
+        (ServerRipState::Placed, "already_placed"),
+        (ServerRipState::Unconfirmed, "uncertain"),
+    ] {
+        s.set_rip_state(RIP, state);
+        let e = s.rip_begin(&begin(&bodies(), true)).unwrap_err();
+        assert_eq!(rip_code(&e), (409, code), "{state:?}");
+        // resend でなければ既存の状態を返す
+        let st = s.rip_begin(&begin(&bodies(), false)).unwrap();
+        assert_eq!((st.state, st.generation), (state, Some(1)));
+    }
+}

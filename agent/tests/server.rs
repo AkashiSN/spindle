@@ -832,3 +832,68 @@ fn rip_status_splits_batches_of_200() {
     // 空なら要求しない
     assert!(s.rip_status(&[]).unwrap().is_empty());
 }
+
+/// 要求を読み切ってから、Content-Length より短い本文を返して切る（本文の読み取りの途中の切断）
+fn mock_truncated(status: &str, partial: &'static str) -> String {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let status = status.to_owned();
+    std::thread::spawn(move || {
+        let (mut c, _) = l.accept().unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = c.read(&mut tmp).unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if rest.len() >= len {
+                    break;
+                }
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        let resp = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: 1000\r\nconnection: close\r\n\r\n{partial}"
+        );
+        c.write_all(resp.as_bytes()).unwrap();
+    });
+    url
+}
+
+#[test]
+fn body_cut_after_headers_is_network_error() {
+    let begin = support::send::begin(&support::send::bodies(), false);
+    // 200（公開は済んだが応答だけ失った、に当たる）
+    let url = mock_truncated("200 OK", r#"{"rip_id":"#);
+    let s = HttpServer::new(&url, true, Some("tok".into())).unwrap();
+    assert!(matches!(s.rip_begin(&begin), Err(Error::Network(_))));
+    // 4xx
+    let url = mock_truncated("409 Conflict", r#"{"error":"off"#);
+    let s = HttpServer::new(&url, true, Some("tok".into())).unwrap();
+    assert!(matches!(
+        s.rip_chunk(support::send::RIP, 1, "01.flac", 0, b"x"),
+        Err(Error::Network(_))
+    ));
+}
+
+#[test]
+fn complete_but_invalid_json_is_server_error() {
+    let (url, _h) = mock_once("200 OK", "not json");
+    let s = HttpServer::new(&url, true, Some("tok".into())).unwrap();
+    assert!(matches!(
+        s.rip_begin(&support::send::begin(&support::send::bodies(), false)),
+        Err(Error::Server(_))
+    ));
+}

@@ -348,12 +348,16 @@ fn unexpected(res: Response) -> Error {
 /// Mac の取り込みの受け口の応答。200 は本文を読み、それ以外で本文に `error` があれば `Error::Rip`
 /// （`offset` の `received`・`draft_conflict` の `rev` つき）。無ければ他の経路と同じ `Error::Server`
 fn rip_json<T: serde::de::DeserializeOwned>(res: Response) -> Result<T> {
-    if res.status() == StatusCode::OK {
-        return json(res);
-    }
     let status = res.status();
-    let text = res.text().unwrap_or_default();
-    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    // 本文の読み取りの途中で切れたのは回線の失敗（公開は済んだが応答だけ失った、など。やり直せる）
+    let bytes = res
+        .bytes()
+        .map_err(|e| Error::Network(format!("応答の受信が切れた: {}", e.without_url())))?;
+    if status == StatusCode::OK {
+        return serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Server(format!("応答を読めない: {e}")));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
     let Some(code) = v.get("error").and_then(|e| e.as_str()) else {
         return Err(Error::Server(format!("{status}")));
     };
