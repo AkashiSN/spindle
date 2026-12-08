@@ -213,6 +213,8 @@ export interface DraftFile {
 
 export interface DiscDetail {
   summary: DiscSummary
+  /** 盤の TOC（CTDB 形式）。照会（`/api/local/cd/lookup`）にそのまま渡す */
+  toc: string
   tracks: TocTrackInfo[]
   ids: DiscIds
   draft: DraftFile

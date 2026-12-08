@@ -14,6 +14,7 @@ import {
   type RefreshResult,
 } from './api'
 import { isAccessLogin, isToolMissing, showInstallGuide } from './lib/accessLogin'
+import type { CopyTarget } from './lib/draft'
 import { filterCatalog } from './lib/filterCatalog'
 
 /** UNIX 秒 → 「2026/12/08 01:20」（Mac のタイムゾーン） */
@@ -73,11 +74,44 @@ interface Props {
   onClose: () => void
   /** cloudflared が見つかるか（/api/local/status）。分からないうちは null */
   cloudflared: boolean | null
+  /** 外から検索語を入れる（下書きの欄の 🔍）。seq が変わるたびに入れ直す */
+  search?: { text: string; seq: number }
+  /** 「表記を写す」の写し先（下書きの欄）。null なら写すボタンを出さない */
+  copyTarget?: CopyTarget | null
+  onCopy?: (value: string) => void
+  /** 目録を読めた・取り直した（category の選択肢に使う） */
+  onCatalog?: (c: LocalCatalog) => void
 }
 
-export function CatalogView({ hidden, onClose, cloudflared }: Props) {
-  const [catalog, setCatalog] = useState<LocalCatalog | null>(null)
+const TARGET_NAMES: Record<CopyTarget['field'], string> = {
+  album_artist: 'アルバムアーティスト',
+  album: 'アルバム',
+  title: 'タイトル',
+  artist: 'アーティスト',
+}
+
+/** 写し先の説明（「3 曲目のタイトル」など） */
+function targetLabel(t: CopyTarget): string {
+  return 'index' in t ? `${t.index + 1} 行目の${TARGET_NAMES[t.field]}` : TARGET_NAMES[t.field]
+}
+
+export function CatalogView({ hidden, onClose, cloudflared, search, copyTarget = null, onCopy, onCatalog }: Props) {
+  const [catalog, setCatalogState] = useState<LocalCatalog | null>(null)
   const [query, setQuery] = useState('')
+  // 外から入った検索語（seq が変わったら入れ直す。描画中に直す React の作法）
+  const [seenSeq, setSeenSeq] = useState<number | null>(null)
+  if (search != null && search.seq !== seenSeq) {
+    setSeenSeq(search.seq)
+    setQuery(search.text)
+  }
+  const catalogCb = useRef(onCatalog)
+  useEffect(() => {
+    catalogCb.current = onCatalog
+  })
+  const setCatalog = useCallback((c: LocalCatalog) => {
+    setCatalogState(c)
+    catalogCb.current?.(c)
+  }, [])
   const deferredQuery = useDeferredValue(query)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<Message>(null)
@@ -96,7 +130,7 @@ export function CatalogView({ hidden, onClose, cloudflared }: Props) {
         if (!ac.signal.aborted) setMessage({ kind: 'error', text: errorMessage(e) })
       })
     return () => ac.abort()
-  }, [])
+  }, [setCatalog])
 
   const refresh = useCallback(async () => {
     setBusy(true)
@@ -116,7 +150,7 @@ export function CatalogView({ hidden, onClose, cloudflared }: Props) {
     } finally {
       setBusy(false)
     }
-  }, [])
+  }, [setCatalog])
 
   const doLogin = useCallback(async () => {
     const seq = loginSeq.current
@@ -178,6 +212,9 @@ export function CatalogView({ hidden, onClose, cloudflared }: Props) {
           </span>
         </div>
         {message && <div className={message.kind === 'error' ? 'message error' : 'message'}>{message.text}</div>}
+        {copyTarget != null && onCopy != null && (
+          <div className="message copy-note">「表記を写す」で下書きの{targetLabel(copyTarget)}へ写します</div>
+        )}
       </div>
       <div className="list">
         {catalog?.unreadable === true && (
@@ -188,7 +225,15 @@ export function CatalogView({ hidden, onClose, cloudflared }: Props) {
         )}
         {fetchedAt != null && shown.length === 0 && <div className="empty">当てはまるアルバムはありません</div>}
         {shown.map((a) => (
-          <AlbumRow key={a.id} album={a} fetchedAt={fetchedAt} open={openId === a.id} onToggle={toggle} />
+          <AlbumRow
+            key={a.id}
+            album={a}
+            fetchedAt={fetchedAt}
+            open={openId === a.id}
+            onToggle={toggle}
+            copyTarget={onCopy != null ? copyTarget : null}
+            onCopy={onCopy}
+          />
         ))}
       </div>
       {login && (
@@ -231,11 +276,15 @@ const AlbumRow = memo(function AlbumRow({
   fetchedAt,
   open,
   onToggle,
+  copyTarget,
+  onCopy,
 }: {
   album: CatalogAlbum
   fetchedAt: number | null
   open: boolean
   onToggle: (id: number) => void
+  copyTarget: CopyTarget | null
+  onCopy?: (value: string) => void
 }) {
   // 取れなかった画像の印は、画像か写しの取得時刻が変わったら外す（更新で取り直した画像をもう一度読む）
   const artKey = `${album.artwork ?? ''}@${fetchedAt ?? ''}`
@@ -257,7 +306,7 @@ const AlbumRow = memo(function AlbumRow({
           {meta && <div className="meta">{meta}</div>}
         </div>
       </button>
-      {open && <AlbumDetail album={album} />}
+      {open && <AlbumDetail album={album} copyTarget={copyTarget} onCopy={onCopy} />}
     </div>
   )
 })

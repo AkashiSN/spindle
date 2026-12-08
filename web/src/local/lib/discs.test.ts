@@ -1,6 +1,36 @@
 import { describe, expect, it } from 'vitest'
 import type { DiscSummary, RipState } from '../api'
-import { discSections, lookupFailureNote, ripProgressText, verdictHeadline, verdictMark } from './discs'
+import {
+  discErrorMessage,
+  discSections,
+  failedLookupKinds,
+  lookupFailureNote,
+  ripProgressText,
+  verdictHeadline,
+  verdictMark,
+} from './discs'
+
+describe('failedLookupKinds', () => {
+  it('照合の結果と吸い出しの記録を合わせて重複を落とす', () => {
+    expect(
+      failedLookupKinds({ failed_lookups: ['ctdb'] }, { lookup_failures: [{ kind: 'ctdb' }, { kind: 'accuraterip' }] }),
+    ).toEqual(['ctdb', 'accuraterip'])
+    expect(failedLookupKinds(null, null)).toEqual([])
+  })
+})
+
+describe('discErrorMessage', () => {
+  it('照会の失敗はエージェントの文を添え、結果が前のままと言う', () => {
+    expect(discErrorMessage('lookup_failed', 'timeout')).toBe('照会に失敗しました（照合の結果は前のままです）: timeout')
+  })
+  it('blocked はエージェントの文をそのまま出す', () => {
+    expect(discErrorMessage('blocked', '空きが足りません')).toBe('空きが足りません')
+  })
+  it('盤が違う・盤が無いは次の操作を言う', () => {
+    expect(discErrorMessage('different_disc', '')).toContain('この盤を入れて')
+    expect(discErrorMessage('no_disc', '')).toContain('盤を入れて')
+  })
+})
 
 function disc(id: string, state: RipState): DiscSummary {
   return {

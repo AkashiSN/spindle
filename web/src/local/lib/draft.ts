@@ -121,3 +121,18 @@ export function categoriesFromCatalog(albums: CatalogAlbum[]): string[] {
   for (const a of albums) if (a.category !== '') set.add(a.category)
   return [...set].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
 }
+
+/** 下書きにまだ何も入っていない（候補を選んでおらず、名前も品番も無い）。初めて開いたときの自動照会の条件 */
+export function isEmptyMetadata(m: DiscMetadata): boolean {
+  const blank = (v: string | null) => (v ?? '').trim() === ''
+  return (
+    m.release_id == null &&
+    blank(m.album) &&
+    blank(m.album_artist) &&
+    blank(m.date) &&
+    blank(m.label) &&
+    blank(m.catalog_number) &&
+    blank(m.barcode) &&
+    m.tracks.every((t) => blank(t.title) && blank(t.artist))
+  )
+}

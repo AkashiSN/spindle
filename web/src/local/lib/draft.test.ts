@@ -8,8 +8,37 @@ import {
   changedFields,
   copyNotation,
   discDraftFromMetadata,
+  isEmptyMetadata,
   metadataFromDiscDraft,
 } from './draft'
+
+describe('isEmptyMetadata', () => {
+  const empty = (): DiscMetadata => ({
+    source: 'manual',
+    release_id: null,
+    release_group_id: null,
+    album: '',
+    album_artist: '',
+    date: null,
+    label: null,
+    catalog_number: null,
+    barcode: null,
+    disc_no: 1,
+    disc_count: 1,
+    category: null,
+    tracks: [{ number: 1, title: '', artist: '', mb: null }],
+  })
+  it('名前・品番・候補が無ければ空', () => {
+    expect(isEmptyMetadata(empty())).toBe(true)
+    // category だけ選んでも自動照会はしてよい（名前の手がかりではない）
+    expect(isEmptyMetadata({ ...empty(), category: 'Jazz' })).toBe(true)
+  })
+  it('どれか 1 つでも入っていれば空ではない', () => {
+    expect(isEmptyMetadata({ ...empty(), release_id: 'r' })).toBe(false)
+    expect(isEmptyMetadata({ ...empty(), catalog_number: 'ABC-1' })).toBe(false)
+    expect(isEmptyMetadata({ ...empty(), tracks: [{ number: 1, title: 't', artist: '', mb: null }] })).toBe(false)
+  })
+})
 
 const toc: TocTrackInfo[] = [
   { number: 1, length_ms: 1000 },

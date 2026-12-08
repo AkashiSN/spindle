@@ -2,7 +2,8 @@
 // 結論は OK でないのに OK に見せない: 「DB に無い」「未照合」は OK と違う見た目（tone）にする
 
 import { ripStatusLabel, type RipProgress } from '../../lib/cdRip'
-import type { DiscSummary, DiscVerdict } from '../api'
+import { ApiError } from '../../api/client'
+import type { DiscSummary, DiscVerdict, RipState } from '../api'
 
 export type { DiscVerdict }
 
@@ -80,4 +81,54 @@ export function lookupFailureNote(kinds: string[]): string | null {
   const names = [...new Set(kinds)].map((k) => KIND_NAMES[k] ?? k)
   if (names.length === 0) return null
   return `${names.join(' と ')} に届きませんでした。回線のよいところで「照合し直す」を押してください`
+}
+
+/** 盤の照会に失敗した手法（照合の結果と吸い出しの記録の両方から。重複なし） */
+export function failedLookupKinds(
+  verdict: { failed_lookups: string[] } | null,
+  report: { lookup_failures: Array<{ kind: string }> } | null,
+): string[] {
+  const kinds = [...(verdict?.failed_lookups ?? []), ...(report?.lookup_failures.map((f) => f.kind) ?? [])]
+  return [...new Set(kinds)]
+}
+
+/** 盤の操作（取り込み直す・取り消す・照合し直す・排出）の失敗を画面の一行に */
+export function discErrorMessage(code: string, message: string): string {
+  switch (code) {
+    case 'busy':
+      return 'ほかの取り込みか照合し直しが進行中です。終わってからもう一度押してください'
+    case 'no_disc':
+      return 'ドライブに盤が入っていません。盤を入れてからもう一度押してください'
+    case 'different_disc':
+      return 'ドライブに入っている盤がこの盤と違います。この盤を入れてからもう一度押してください'
+    case 'not_ripping':
+      return 'この盤はもう取り込み中ではありません'
+    case 'not_done':
+      return '取り込みが終わった盤だけ照合し直せます'
+    case 'lookup_failed':
+      return `照会に失敗しました（照合の結果は前のままです）: ${message}`
+    case 'recheck_failed':
+      return `照合し直せませんでした: ${message}`
+    case 'cd_unavailable':
+      return message !== '' ? message : 'CD 取り込みは使えません'
+    default:
+      // blocked はエージェントの文（空き容量・道具が無い等）をそのまま出す
+      return message
+  }
+}
+
+/** 操作の失敗（ApiError ならコードから文にする） */
+export function discError(e: unknown): string {
+  if (e instanceof ApiError) return discErrorMessage(e.code, e.message)
+  return e instanceof Error ? e.message : String(e)
+}
+
+/** 盤の状態の短い名前 */
+export const RIP_STATE_LABELS: Record<RipState, string> = {
+  reading: '読み取り中',
+  encoding: 'FLAC にしています',
+  done: '取り込み済み（未送信）',
+  failed: '失敗',
+  interrupted: '中断',
+  cancelled: '取り消し',
 }
