@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 use super::metadata::DiscMetadata;
 use super::toc::Toc;
 use super::verify::{track_state, MethodResult, Outcome};
-use crate::db::verify::{DiscRecord, DiscResult, Method, MethodRecord, TrackRecord};
-use crate::jobs::handlers::backup::format_utc;
-use crate::media::artwork::cover_rank;
+use crate::companion::cover_rank;
+use crate::record::{DiscRecord, DiscResult, Method, MethodRecord, TrackRecord};
+use crate::time::format_utc;
 
 /// rip.log の先頭行（スキャナの判定キー。変えたら `is_spindle_rip_log` も見直す）
 pub const RIP_LOG_SIGNATURE: &str = "spindle rip log v1";

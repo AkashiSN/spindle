@@ -6,12 +6,21 @@
 //! ディスク全体（最大 80 分 ≒ 850 MB）をメモリに置かない
 
 pub mod accuraterip;
+pub mod companion;
+pub mod coverart;
 pub mod crctable;
 pub mod ctdb;
+pub mod driveoffsets;
 pub mod metadata;
+pub mod musicbrainz;
 pub mod net;
+pub mod offset;
+pub mod record;
 pub mod repair;
+pub mod riplog;
+pub mod time;
 pub mod toc;
+pub mod verify;
 
 use std::net::SocketAddr;
 use std::sync::OnceLock;

@@ -32,9 +32,10 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags};
+pub use spindle_cd::time::now_epoch;
 use tokio::sync::Semaphore;
 
 pub use migrations::MigrationError;
@@ -67,14 +68,6 @@ pub enum DbError {
 }
 
 pub type Result<T> = std::result::Result<T, DbError>;
-
-/// 現在時刻（UNIX epoch 秒）。DB の時刻列はすべてこれに揃える
-pub fn now_epoch() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
 
 /// 全コネクション共通の初期化。トランザクション外で呼ぶこと
 fn init_connection(conn: &Connection) -> rusqlite::Result<()> {

@@ -14,28 +14,14 @@ use std::path::{Path, PathBuf};
 use lofty::picture::{Picture, PictureType};
 use sha2::{Digest, Sha256};
 
+pub use spindle_cd::companion::cover_rank;
+
 /// サムネイルの一辺（長辺をこの長さに縮める。小さい画像は拡大しない）
 pub const THUMB_SIZES: [u32; 2] = [256, 768];
 
 /// 受け入れる画像の上限（D-49 の同梱カバー画像、D-60 のアップロード）。これより大きいファイルは
 /// 画像とみなさない。退避した埋め込み画像（[`ArtworkStore::read_original`]）には適用しない
 pub const MAX_COVER_BYTES: u64 = 32 * 1024 * 1024;
-
-/// 同梱カバー画像として認識する基本名（優先順）
-const COVER_NAMES: [&str; 3] = ["cover", "folder", "front"];
-/// 同梱カバー画像として認識する拡張子（優先順）
-const COVER_EXTS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
-
-/// ファイル名が同梱カバー画像なら優先順位（小さいほど優先）。大文字小文字は区別しない
-/// （ZFS insensitive と同じ）。名前の優先が拡張子の優先より強い
-pub fn cover_rank(name: &str) -> Option<u8> {
-    let (stem, ext) = name.rsplit_once('.')?;
-    let stem = stem.to_ascii_lowercase();
-    let ext = ext.to_ascii_lowercase();
-    let n = COVER_NAMES.iter().position(|c| *c == stem)?;
-    let e = COVER_EXTS.iter().position(|c| *c == ext)?;
-    Some((n * COVER_EXTS.len() + e) as u8)
-}
 
 /// サムネイルの形式。一覧・Opus は WebP、aac の `covr` は JPEG（ミュージック.app は WebP を読まない。
 /// D-75）。`missing_thumbs` と thumbnail ジョブは WebP だけを見る（JPEG は aac の transcode が要るときに
