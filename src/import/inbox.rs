@@ -143,16 +143,7 @@ fn is_valid_tag_key(key: &str) -> bool {
         && key.chars().all(|c| (' '..='}').contains(&c) && c != '=')
 }
 
-/// MusicBrainz の MBID（UUID `8-4-4-4-12`）か。大文字も通す（foobar2000 などが書いた既存のタグ。値は
-/// スキャナが album の `mb_release_id` に入れる値と揃えるため正規化しない。`/api/cd/lookup` の検証と同じ）
-pub(crate) fn is_mbid(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('-').collect();
-    parts.len() == 5
-        && parts
-            .iter()
-            .zip([8, 4, 4, 4, 12])
-            .all(|(p, n)| p.len() == n && p.bytes().all(|b| b.is_ascii_hexdigit()))
-}
+pub(crate) use spindle_cd::musicbrainz::is_mbid;
 
 /// `YYYY[-MM[-DD]]` か
 fn is_valid_date(s: &str) -> bool {
@@ -1170,7 +1161,7 @@ use crate::import::placement::{
     find_or_create_album, place_one, register_track, remove_placed, PlacedFile, PlacementError,
 };
 use crate::import::scanner::{read_fingerprint, track_content_with_pictures};
-use crate::import::sidecar::{RipEntry, Sidecar};
+use crate::import::sidecar::{RipEntry, RipEntryExt, Sidecar};
 use crate::jobs::handlers::rg::{new_album_job, new_track_job};
 use crate::jobs::{Event, Jobs, LibraryEvent};
 

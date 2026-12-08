@@ -207,6 +207,17 @@ impl DiscQuery<'_> {
     }
 }
 
+/// MusicBrainz の MBID（UUID `8-4-4-4-12`）か。大文字も通す（foobar2000 などが書いた既存のタグ。
+/// 値は正規化しない）。上流に投げる前に形を確かめる（利用者の文字列をそのまま URL に継ぎ足さない。D-82）
+pub fn is_mbid(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    parts.len() == 5
+        && parts
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(p, n)| p.len() == n && p.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// 品番を比べる形にする（D-94）: 大文字にし、ハイフン・空白を落とす。MusicBrainz の検索も
 /// 同じ揺れを吸収する（`catno:"upcj 9001"` と `UPCJ9001` は `UPCJ-9001` に当たる）。英数字・
 /// ハイフン・空白以外を含む、または英数字が無いものは `None`（検索に載せない。Lucene の記号を通さない）

@@ -15,15 +15,13 @@ use std::io::{Read as _, Write as _};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cd::metadata::DiscMetadata;
-use crate::cd::riplog::RipReport;
 use crate::cd::toc::{Toc, TocError};
 use crate::domain::relpath::{canonical_key, RelPath};
 use crate::fsroot::{FsError, RootDir};
 use crate::import::ytmusic::Item;
 
-pub const SIDECAR_NAME: &str = "spindle-inbox.json";
-const VERSION: u32 = 1;
+use spindle_cd::sidecar::SIDECAR_VERSION as VERSION;
+pub use spindle_cd::sidecar::{RipEntry, SIDECAR_NAME};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SidecarError {
@@ -72,29 +70,6 @@ pub struct FileEntry {
     pub rejudge_error: Option<String>,
 }
 
-/// CD の吸い出しの記録（件のディレクトリ = 1 枚。P2-5、D-67 追記）
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RipEntry {
-    /// CTDB 形式の TOC（`Toc::ctdb_toc`）
-    pub toc: String,
-    /// 吸い出しを始めたときの内容（MusicBrainz から写した値。名前は空でもよい。承認画面の値は
-    /// タグから作るので、これは記録）
-    pub metadata: DiscMetadata,
-    /// 音声トラック順のファイル名（件のディレクトリ内の basename）。`report` の配列と同じ順
-    pub files: Vec<String>,
-    /// ドライブが TOC と一緒に読んだ ISRC（音声トラック順。読めなかったトラックは null）。承認画面から
-    /// MusicBrainz を引き直すときに使う（P4-21。DiscID も TOC 近似も当たらず ISRC でだけ見つかる盤がある）。
-    /// これより前のサイドカーには無い（空）
-    #[serde(default)]
-    pub isrcs: Vec<Option<String>>,
-    /// 同じくメディアカタログ番号（JAN / UPC）
-    #[serde(default)]
-    pub mcn: Option<String>,
-    /// 件のディレクトリに置いた rip.log の名前（`rip.log` / `rip<N>.log`）
-    pub log: String,
-    pub report: RipReport,
-}
-
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RipEntryError {
     #[error("TOC を読めない: {0}")]
@@ -111,11 +86,22 @@ pub enum RipEntryError {
     DuplicateFile(String),
 }
 
-impl RipEntry {
+/// `RipEntry`（`spindle-cd` と共有。Mac の agent も書く）の検証。サーバだけが要る
+pub trait RipEntryExt {
     /// 形の検証: TOC が読め、ファイル名・読み取り統計・CRC・照合結果・メタデータのトラックが
     /// すべて音声トラック数と同じ件数で、ファイル名は basename で重複が無い（大小文字・正規化の
     /// 違いも同じ名前とみなす。ZFS の insensitive + formD）
-    pub fn check(&self) -> Result<Toc, RipEntryError> {
+    fn check(&self) -> Result<Toc, RipEntryError>;
+
+    /// ファイル名（basename）の `report` 上の位置
+    fn index_of(&self, name: &str) -> Option<usize>;
+}
+
+impl RipEntryExt for RipEntry {
+    /// 形の検証: TOC が読め、ファイル名・読み取り統計・CRC・照合結果・メタデータのトラックが
+    /// すべて音声トラック数と同じ件数で、ファイル名は basename で重複が無い（大小文字・正規化の
+    /// 違いも同じ名前とみなす。ZFS の insensitive + formD）
+    fn check(&self) -> Result<Toc, RipEntryError> {
         let toc = Toc::parse(&self.toc)?;
         let expected = toc.audio_tracks().count();
         let r = &self.report;
@@ -154,7 +140,7 @@ impl RipEntry {
     }
 
     /// ファイル名（basename）の `report` 上の位置
-    pub fn index_of(&self, name: &str) -> Option<usize> {
+    fn index_of(&self, name: &str) -> Option<usize> {
         let key = canonical_key(name);
         self.files.iter().position(|f| canonical_key(f) == key)
     }
