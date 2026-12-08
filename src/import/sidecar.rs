@@ -15,6 +15,7 @@ use std::io::{Read as _, Write as _};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cd::metadata::DiscMetadata;
 use crate::cd::toc::{Toc, TocError};
 use crate::domain::relpath::{canonical_key, RelPath};
 use crate::fsroot::{FsError, RootDir};
@@ -162,6 +163,27 @@ pub struct Sidecar {
     /// ブラウザからのアップロードの記録（アップロードで置いた件だけ。SPEC §7.12「Inbox へ置く（公開）」）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upload: Option<UploadEntry>,
+    /// Mac の取り込みの記録と Mac の下書き（Mac から送った件だけ。計画 5。提案を作るときに下書きを重ねる）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<MacEntry>,
+}
+
+/// Mac から送った件の記録（`import::macrip::publish` が書く）。下書きは版つきで持ち、
+/// 送り直し・承認は `draft_rev` と `draft_sha256` で行き違いを判定する
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacEntry {
+    /// 取り込みの ID（32 桁の小文字 16 進）
+    pub rip_id: String,
+    /// 公開した世代
+    pub generation: u32,
+    /// 送った端末（`devices.uuid`）
+    pub device_uuid: String,
+    /// Mac の下書き（実効の下書きの土台）
+    pub draft: DiscMetadata,
+    /// 下書きの版（公開で 1）
+    pub draft_rev: u64,
+    /// `spindle_cd::sendproto::draft_sha256(&draft)`
+    pub draft_sha256: String,
 }
 
 /// アップロードで置いた件の記録（承認画面の出どころ「アップロード（日時、元の名前）」に使う）
