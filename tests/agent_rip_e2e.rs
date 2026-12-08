@@ -642,6 +642,8 @@ async fn mac_rip_round_trip() {
     assert_eq!(v["files"][0]["received"], 0, "{v}");
     assert_eq!(v["files"][1]["verify"], "verified", "{v}");
     assert_eq!(v["files"][2]["verify"], "verified", "{v}");
+    // Inbox を走査し直しても増えない（公開のディレクトリが作られていない）
+    app.scan().await;
     assert_eq!(
         app.mac_items().await.len(),
         1,
