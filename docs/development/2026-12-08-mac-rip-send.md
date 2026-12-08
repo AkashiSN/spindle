@@ -543,13 +543,13 @@ export function approveQuery(held: HeldDraft): string                      // ba
 - Test: `agent/tests/send_queue.rs`
 
 **Interfaces:**
-- Consumes: Task 10、計画 4 の `StagingStore` / `DiscRecord` / `DraftFile` / `EventBus` / `sleep::hold` / `RipSidecar`、`spindle_cd::riplog::{render_log, render_cue, render_toc, companion_names}`
+- Consumes: Task 10、計画 4 の `StagingStore`（disc.json の書き込みは必ず `StagingStore::update`（盤ごとの鍵の中の読み・変更・書き）で行い、吸い出し・再照合の確定と互いの更新を消さない）/ `RipManager::busy_disc()`（吸い出し中か再照合中の盤）/ `DiscRecord` / `DraftFile` / `EventBus` / `sleep::hold` / `RipSidecar`、`spindle_cd::riplog::{render_log, render_cue, render_toc, companion_names}`
 - Produces:
   - `state.rs`: `pub enum SendPhase { Queued, Sending, Publishing, Sent, Paused, Failed }`、`pub enum FailureKind { Network, AccessLogin, VerifyMismatch, NoSpace, Conflict, Server, NotPaired }`、`pub struct SendFailure { pub kind: FailureKind, pub message: String }`、`pub struct FileHash { pub name: String, pub size: u64, pub mtime_ns: i64, pub sha256: String }`、`pub struct SendState { pub rip_id: String, pub generation: Option<u32>, pub phase: SendPhase, pub failure: Option<SendFailure>, pub resend: bool, pub last_status: Option<RipStatus>, pub checked_at: Option<i64>, pub publish_draft_sha256: Option<String>, pub confirmed_draft: Option<ConfirmedDraft>, pub hashes: Vec<FileHash> }`、`pub struct ConfirmedDraft { pub rev: u64, pub sha256: String }`（**サーバが持っていると答えた**下書きの版とハッシュだけ。`publish_draft_sha256` は公開の要求を送る前に永続化する「送ろうとした下書き」で、届いた証拠にはしない）
   - `manifest.rs`: `pub fn build_manifest(store: &StagingStore, r: &DiscRecord, cached: &[FileHash]) -> Result<(RipManifest, Vec<FileHash>)>`（sha256 は大きさと mtime が同じなら覚えた値を使う）、`pub fn build_publish(store: &StagingStore, r: &DiscRecord, d: &DraftFile, generation: u32) -> Result<PublishRequest>`（今の成果物の世代 `a<artifacts>/` の spindle-inbox.json の記録と今の下書きから、同梱ファイルの本文をメモリの上で描いて要求に載せる。ステージングのファイルは書き換えない（計画 4 の世代の規則を崩さない）。`RipEntry.metadata = d.metadata`、`log = companion_names(disc_no, disc_count).log`）
-  - `queue.rs`: `pub struct SendView { pub active: Option<DiscId>, pub queued: Vec<DiscId>, pub done_in_run: usize, pub total_in_run: usize, pub bytes_sent: u64, pub bytes_total: u64, pub bytes_per_sec: Option<f64>, pub eta_secs: Option<u64>, pub blocked: Option<FailureKind> }`、`pub struct SendQueue`、`impl SendQueue { pub fn new(cfg: SendConfig) -> Arc<Self>; pub fn spawn(self: &Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()>; pub fn enqueue(&self, ids: &[DiscId], resend: bool) -> Result<(), SendError>; pub fn stop(&self); pub fn resume(&self, ids: Option<&[DiscId]>) -> Result<(), SendError>; pub fn view(&self) -> SendView; pub async fn wait_idle(&self) }`、`pub struct SendConfig { pub store: Arc<StagingStore>, pub server: Arc<ServerFactory>, pub events: EventBus, pub retry_delays: Vec<Duration> }`（本番は 2・5・10 秒、試験は空。`Server` は blocking で `Send` とは限らないので、1 枚分の通信は `spawn_blocking` の中で factory から作って使う）
+  - `queue.rs`: `pub struct SendView { pub active: Option<DiscId>, pub queued: Vec<DiscId>, pub done_in_run: usize, pub total_in_run: usize, pub bytes_sent: u64, pub bytes_total: u64, pub bytes_per_sec: Option<f64>, pub eta_secs: Option<u64>, pub blocked: Option<FailureKind> }`、`pub struct SendQueue`、`impl SendQueue { pub fn new(cfg: SendConfig) -> Arc<Self>; pub fn spawn(self: &Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()>; pub fn enqueue(&self, ids: &[DiscId], resend: bool) -> Result<(), SendError>; pub fn stop(&self); pub fn resume(&self, ids: Option<&[DiscId]>) -> Result<(), SendError>; pub fn view(&self) -> SendView; pub async fn wait_idle(&self) }`、`pub struct SendConfig { pub store: Arc<StagingStore>, pub server: Arc<ServerFactory>, pub events: EventBus, pub busy: Arc<dyn Fn() -> Option<DiscId> + Send + Sync>, pub retry_delays: Vec<Duration> }`（`busy` は本番は `RipManager::busy_disc`）（本番は 2・5・10 秒、試験は空。`Server` は blocking で `Send` とは限らないので、1 枚分の通信は `spawn_blocking` の中で factory から作って使う）
   - `LocalEvent` に `Send(SendView)` を足す
-  - `pub enum SendError { NotDone, Busy, NotFound }`（取り込みが終わっていない盤・吸い出し / 再照合中の盤は送らない）
+  - `pub enum SendError { NotDone, Busy, NotFound }`（取り込みが終わっていない盤は `NotDone`、`busy()` が返す盤（吸い出し / 再照合中）は `Busy`。送り始めの直前にも `busy()` を見直す）
 
 1 枚の送り方:
 
@@ -599,6 +599,8 @@ async fn lost_publish_response_keeps_later_edit_dirty() {
 #[tokio::test] async fn lost_publish_response_resend_marks_sent() { /* FakeServer は公開済みを返す → Sent、公開は 1 回、confirmed_draft は応答の値 */ }
 #[tokio::test] async fn not_done_disc_cannot_be_enqueued() { }
 #[test] fn recover_turns_sending_into_paused() { }
+#[tokio::test] async fn busy_disc_is_refused() { /* busy が盤を返す → enqueue は Err(SendError::Busy) */ }
+#[tokio::test] async fn send_state_survives_concurrent_commit() { /* 送信の update と、別スレッドの commit_generation 相当の update が重なっても send と artifacts の両方が残る */ }
 ```
 
 - [ ] **Step 2: 落ちることを確かめる** — `cargo test -p spindle-agent --features fake --test send_queue`
@@ -618,7 +620,7 @@ async fn lost_publish_response_keeps_later_edit_dirty() {
 **Interfaces:**
 - Produces:
   - `pub struct SendSummary { pub phase: SendPhase, pub failure: Option<SendFailure>, pub server_state: Option<ServerRipState>, pub bytes_sent: u64, pub bytes_total: u64, pub draft_dirty: bool, pub server_edited: bool, pub can_resend: bool }`（`draft_dirty` = 今の下書きの `draft_sha256` != `confirmed_draft.sha256`（`confirmed_draft` が無ければ真））
-  - `status.rs`: `pub fn refresh_status(store: &StagingStore, server: &dyn Server, now: i64) -> Result<RefreshOutcome>`（送ったことのある盤の `rip_id` をまとめて問い合わせ、`last_status` / `checked_at` を書く）、`pub enum RefreshOutcome { Updated(usize), AccessLogin }`、`pub fn send_draft(store: &StagingStore, server: &dyn Server, id: &DiscId) -> Result<DraftSent>`、`pub enum DraftSent { Sent { rev: u64 }, ServerEdited, NotPending }`（`base_rev` は `confirmed_draft.rev`。成功したら `confirmed_draft` を { 応答の rev, 送った sha256 } に。`draft_conflict` / `server_edited` の 409 は `ServerEdited`）。`refresh_status` は `last_status.draft` があれば `confirmed_draft` をその値に合わせる
+  - `status.rs`: `pub fn refresh_status(store: &StagingStore, server: &dyn Server, now: i64) -> Result<RefreshOutcome>`（送ったことのある盤の `rip_id` をまとめて問い合わせ、`last_status` / `checked_at` を `StagingStore::update` で書く）、`pub enum RefreshOutcome { Updated(usize), AccessLogin }`、`pub fn send_draft(store: &StagingStore, server: &dyn Server, id: &DiscId) -> Result<DraftSent>`、`pub enum DraftSent { Sent { rev: u64 }, ServerEdited, NotPending }`（`base_rev` は `confirmed_draft.rev`。成功したら `confirmed_draft` を { 応答の rev, 送った sha256 } に。`draft_conflict` / `server_edited` の 409 は `ServerEdited`）。`refresh_status` は `last_status.draft` があれば `confirmed_draft` をその値に合わせる
   - 局所の経路（`guard` の内側）:
 
 ```text
