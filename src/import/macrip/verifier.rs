@@ -58,6 +58,24 @@ pub enum ResetStep {
 /// 同じ札で照合が続けて完了しなかったら照合の失敗にする回数
 pub const MAX_STRIKES: u32 = 3;
 
+/// 続けて完了しなかった照合の記録
+struct Strikes {
+    count: u32,
+    entry: ManifestFile,
+}
+
+/// 完了しなかった照合の試行。`entry` はその試行が対象にしたマニフェストのエントリ（分かる前に失敗したら None）
+struct Aborted {
+    entry: Option<ManifestFile>,
+    error: MacRipError,
+}
+
+impl Aborted {
+    fn new(entry: Option<ManifestFile>, error: MacRipError) -> Self {
+        Self { entry, error }
+    }
+}
+
 type ResetFault = Arc<dyn Fn(ResetStep) -> bool + Send + Sync>;
 
 #[derive(Default)]
@@ -74,8 +92,9 @@ struct Inner {
     verify: VerifyFn,
     fault: Option<ResetFault>,
     queue: Mutex<Queue>,
-    /// 札ごとの、照合が続けて完了しなかった（I/O・task の失敗・panic）回数。プロセスの中だけ
-    strikes: Mutex<HashMap<VerifyTicket, u32>>,
+    /// 札ごとの、照合が続けて完了しなかった（I/O・task の失敗・panic）回数と、その試行のマニフェストの
+    /// エントリ。エントリが変わったら（begin での差し替え）数え直す。プロセスの中だけ
+    strikes: Mutex<HashMap<VerifyTicket, Strikes>>,
     /// 待ち行列が空になって処理の task が止まったときに起こす
     idle: Notify,
 }
@@ -218,27 +237,42 @@ impl MacRipVerifier {
                 Ok(()) => {
                     lock(&self.inner.strikes).remove(&t);
                 }
-                Err(e) => self.strike(&t, e).await,
+                Err(a) => self.strike(&t, a).await,
             }
             lock(&self.inner.queue).active = None;
         }
     }
 
     /// 照合が完了しなかった（I/O・task の失敗・panic）。状態は受信記録に残っている（Verifying / Resetting）
-    /// ので、次に触れたときに積み直る・戻しが進む。ただし同じ札で [`MAX_STRIKES`] 回続いたら、いつまでも
-    /// Verifying のままにしないよう、照合の失敗（Decode）として通常の戻し（Resetting → Failed）を行う
-    async fn strike(&self, t: &VerifyTicket, e: MacRipError) {
+    /// ので、次に触れたときに積み直る・戻しが進む。ただし同じ札・同じマニフェストのエントリで [`MAX_STRIKES`] 回
+    /// 続いたら、いつまでも Verifying のままにしないよう、照合の失敗（Decode）として通常の戻し（Resetting → Failed）を
+    /// 行う。戻しは受信記録のエントリがその試行のものと一致するときだけ（begin で差し替えられた新しいファイルには
+    /// 当てない）。エントリが分からない試行（前段の前で失敗）は数えるだけで、戻しには使わない
+    async fn strike(&self, t: &VerifyTicket, a: Aborted) {
+        let e = a.error;
         tracing::warn!(
             "Mac の取り込み {} 世代 {} の {} の照合を中断: {e}",
             t.rip_id,
             t.generation,
             t.name
         );
+        let Some(entry) = a.entry else {
+            return;
+        };
         let n = {
             let mut s = lock(&self.inner.strikes);
-            let n = s.entry(t.clone()).or_insert(0);
-            *n += 1;
-            *n
+            let st = s.entry(t.clone()).or_insert_with(|| Strikes {
+                count: 0,
+                entry: entry.clone(),
+            });
+            if st.entry != entry {
+                *st = Strikes {
+                    count: 0,
+                    entry: entry.clone(),
+                };
+            }
+            st.count += 1;
+            st.count
         };
         if n < MAX_STRIKES {
             return;
@@ -249,7 +283,9 @@ impl MacRipVerifier {
         ));
         let inner = self.inner.clone();
         let tt = t.clone();
-        let r = tokio::task::spawn_blocking(move || finish(&inner, &tt, None, Err(failure))).await;
+        let r =
+            tokio::task::spawn_blocking(move || finish(&inner, &tt, &entry, true, Err(failure)))
+                .await;
         match r.map_err(join_error).and_then(|r| r) {
             Ok(()) => {}
             Err(e) => tracing::warn!(
@@ -264,32 +300,38 @@ impl MacRipVerifier {
     /// 札の、照合が続けて完了しなかった回数（試験用）
     #[doc(hidden)]
     pub fn strikes(&self, t: &VerifyTicket) -> u32 {
-        lock(&self.inner.strikes).get(t).copied().unwrap_or(0)
+        lock(&self.inner.strikes).get(t).map_or(0, |s| s.count)
     }
 
-    async fn process(&self, t: &VerifyTicket) -> Result<(), MacRipError> {
+    async fn process(&self, t: &VerifyTicket) -> Result<(), Aborted> {
         let inner = self.inner.clone();
         let tt = t.clone();
         let started = tokio::task::spawn_blocking(move || start(&inner, &tt))
             .await
-            .map_err(join_error)??;
+            .map_err(|e| Aborted::new(None, join_error(e)))??;
         let Some((file, mf)) = started else {
             return Ok(());
         };
         let verify = self.inner.verify.clone();
         let expect = mf.clone();
-        let result = tokio::task::spawn_blocking(move || verify(file, &expect))
-            .await
-            .map_err(join_error)?;
+        let result = match tokio::task::spawn_blocking(move || verify(file, &expect)).await {
+            Ok(r) => r,
+            Err(e) => return Err(Aborted::new(Some(mf), join_error(e))),
+        };
         if let Err(VerifyFailure::Io(msg)) = &result {
             // 読み取りの一時的な失敗はファイルの不良ではない。戻さず Verifying のまま残す（積み直しで照合し直す）
-            return Err(MacRipError::Io(std::io::Error::other(msg.clone())));
+            let e = MacRipError::Io(std::io::Error::other(msg.clone()));
+            return Err(Aborted::new(Some(mf), e));
         }
         let inner = self.inner.clone();
         let tt = t.clone();
-        tokio::task::spawn_blocking(move || finish(&inner, &tt, Some(&mf), result))
-            .await
-            .map_err(join_error)?
+        let entry = mf.clone();
+        match tokio::task::spawn_blocking(move || finish(&inner, &tt, &entry, false, result)).await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(Aborted::new(Some(mf), e)),
+            Err(e) => Err(Aborted::new(Some(mf), join_error(e))),
+        }
     }
 }
 
@@ -309,8 +351,10 @@ fn record_position(g: &Generation, name: &str) -> Option<usize> {
 
 /// 照合の前段（鍵の中）: 復旧の規則を当て、Complete / Verifying なら Verifying を書いて `NN.flac` を開く。
 /// 照合しなくてよい（状態が変わった・世代が古い）なら `None`
-fn start(inner: &Inner, t: &VerifyTicket) -> Result<Option<(File, ManifestFile)>, MacRipError> {
+/// 失敗したときも、対象にしたマニフェストのエントリが分かっていれば添える
+fn start(inner: &Inner, t: &VerifyTicket) -> Result<Option<(File, ManifestFile)>, Aborted> {
     let inbox = inner.inbox.as_ref();
+    let mut seen: Option<ManifestFile> = None;
     with_receipt(inbox, &inner.locks, &t.rip_id, |cur| {
         let Some(r) = cur.as_mut() else {
             return Ok(None);
@@ -325,6 +369,7 @@ fn start(inner: &Inner, t: &VerifyTicket) -> Result<Option<(File, ManifestFile)>
         let Some(i) = record_position(g, &t.name) else {
             return Ok(None);
         };
+        seen = Some(mf.clone());
         let state = repair_one(inbox, &t.rip_id, t.generation, &mf, &g.files[i].state)?;
         let go = matches!(state, FileState::Complete | FileState::Verifying);
         g.files[i].state = state;
@@ -335,13 +380,17 @@ fn start(inner: &Inner, t: &VerifyTicket) -> Result<Option<(File, ManifestFile)>
         g.files[i].state = FileState::Verifying;
         Ok(Some((file, mf)))
     })
+    .map_err(|e| Aborted::new(seen.take(), e))
 }
 
-/// 照合の後段（鍵の中）: 状態が Verifying のままなら結果を書く。通らなければ ①〜④ で空の `.part` へ戻す
+/// 照合の後段（鍵の中）: 受信記録のエントリが試行の `mf` と同じで、状態が Verifying のままなら結果を書く。
+/// 通らなければ ①〜④ で空の `.part` へ戻す。`forced`（続けて完了しなかったための失敗）は、Verifying を
+/// 書く前に止まり続けた Complete にも当てる
 fn finish(
     inner: &Inner,
     t: &VerifyTicket,
-    mf: Option<&ManifestFile>,
+    mf: &ManifestFile,
+    forced: bool,
     result: Result<(), VerifyFailure>,
 ) -> Result<(), MacRipError> {
     let inbox = inner.inbox.as_ref();
@@ -355,17 +404,15 @@ fn finish(
         };
         let g = &r.generations[gi];
         let entry = g.manifest.files.iter().find(|f| f.name == t.name);
-        if entry.is_none() || mf.is_some_and(|mf| entry != Some(mf)) {
+        if entry != Some(mf) {
             return Ok(());
         }
         let Some(i) = record_position(g, &t.name) else {
             return Ok(());
         };
-        // 照合の結果は Verifying のときだけ書く。続けて完了しなかったための失敗（`mf` が None）は、
-        // Verifying を書く前に止まり続けた Complete も対象にする
         let applies = match &g.files[i].state {
             FileState::Verifying => true,
-            FileState::Complete => mf.is_none(),
+            FileState::Complete => forced,
             _ => false,
         };
         if !applies {

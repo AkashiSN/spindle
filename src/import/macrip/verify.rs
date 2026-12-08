@@ -12,7 +12,7 @@ use md5::{Digest as _, Md5};
 use sha2::Sha256;
 use spindle_cd::sendproto::ManifestFile;
 
-use crate::media::fingerprint::{decode_s16, flac_streaminfo};
+use crate::media::fingerprint::{decode_s16, flac_streaminfo, FingerprintError};
 
 /// CD-DA の形式
 const CD_SAMPLE_RATE: u32 = 44_100;
@@ -50,6 +50,17 @@ fn read_error(e: std::io::Error) -> VerifyFailure {
     VerifyFailure::Io(e.to_string())
 }
 
+/// 読み取り・デコードの失敗の分類。読み取りの I/O の失敗（[`FingerprintError::Io`]、symphonia の `IoError`）は
+/// 一時的な失敗として [`VerifyFailure::Io`] にする（sha256 は通っているので、中身は Mac が送ったものと同じ。
+/// 続けば照合係が回数で照合の失敗にする）。それ以外は `other`（STREAMINFO なら Format、デコードなら Decode）
+fn classify(e: FingerprintError, other: fn(String) -> VerifyFailure) -> VerifyFailure {
+    match e {
+        FingerprintError::Io(e) => read_error(e),
+        FingerprintError::Decode(symphonia::core::errors::Error::IoError(e)) => read_error(e),
+        e => other(e.to_string()),
+    }
+}
+
 /// `file`（受け取った `NN.flac`）を `expect`（送信のマニフェストの期待値）と照合する:
 /// sha256（ストリームで）→ STREAMINFO が 44100 Hz・2 ch・16 bit・total_samples == `expect.samples` →
 /// 全部デコードし、LE の i16 バイト列の MD5 == `expect.pcm_md5`、フレーム数 == `expect.samples`
@@ -68,7 +79,7 @@ pub fn verify_file(mut file: File, expect: &ManifestFile) -> Result<(), VerifyFa
     }
 
     file.seek(SeekFrom::Start(0)).map_err(read_error)?;
-    let info = flac_streaminfo(&mut file).map_err(|e| VerifyFailure::Format(e.to_string()))?;
+    let info = flac_streaminfo(&mut file).map_err(|e| classify(e, VerifyFailure::Format))?;
     if info.sample_rate != CD_SAMPLE_RATE
         || info.channels != CD_CHANNELS
         || info.bits_per_sample != CD_BITS
@@ -97,7 +108,7 @@ pub fn verify_file(mut file: File, expect: &ManifestFile) -> Result<(), VerifyFa
         md5.update(&le);
         Ok(())
     })
-    .map_err(|e| VerifyFailure::Decode(e.to_string()))?;
+    .map_err(|e| classify(e, VerifyFailure::Decode))?;
     if frames != expect.samples {
         return Err(VerifyFailure::Samples {
             expected: expect.samples,
@@ -113,6 +124,46 @@ pub fn verify_file(mut file: File, expect: &ManifestFile) -> Result<(), VerifyFa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn io_errors_from_streaminfo_and_decode_are_transient() {
+        use symphonia::core::errors::Error as SymphoniaError;
+        let io = || std::io::Error::other("EIO");
+        assert!(matches!(
+            classify(FingerprintError::Io(io()), VerifyFailure::Format),
+            VerifyFailure::Io(_)
+        ));
+        assert!(matches!(
+            classify(FingerprintError::Io(io()), VerifyFailure::Decode),
+            VerifyFailure::Io(_)
+        ));
+        assert!(matches!(
+            classify(
+                FingerprintError::Decode(SymphoniaError::IoError(io())),
+                VerifyFailure::Decode
+            ),
+            VerifyFailure::Io(_)
+        ));
+        // 読み取り以外の失敗は今までどおり
+        assert!(matches!(
+            classify(FingerprintError::NotFlac, VerifyFailure::Format),
+            VerifyFailure::Format(_)
+        ));
+        assert!(matches!(
+            classify(
+                FingerprintError::Decode(SymphoniaError::DecodeError("bad frame")),
+                VerifyFailure::Decode
+            ),
+            VerifyFailure::Decode(_)
+        ));
+        assert!(matches!(
+            classify(
+                FingerprintError::Unsupported("24 bit".into()),
+                VerifyFailure::Decode
+            ),
+            VerifyFailure::Decode(_)
+        ));
+    }
 
     #[test]
     fn failure_messages_are_japanese() {

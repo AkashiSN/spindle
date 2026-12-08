@@ -1212,3 +1212,74 @@ async fn verified_without_final_file_is_reverified_or_received_again() {
         }
     }
 }
+
+/// 続けて完了しなかった照合の 3 回目が、begin での差し替えの後で終わっても、差し替えた新しいファイル
+/// （Complete）を照合の失敗にしない（戻しは試行と同じマニフェストのエントリにだけ当てる）
+#[tokio::test(flavor = "multi_thread")]
+async fn third_aborted_attempt_does_not_fail_replaced_file() {
+    let e = env();
+    let (m, bytes) = fake(RIP, [1000, 2000]);
+    e.begin(&m).unwrap();
+    let gate = Arc::new(Gate::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let verify: VerifyFn = {
+        let gate = gate.clone();
+        let calls = calls.clone();
+        Arc::new(move |_, _| {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            match n {
+                1 | 2 => Err(VerifyFailure::Io("一時的な読み取りの失敗".into())),
+                3 => {
+                    // 3 回目は試験が開けるまで止まり、開いたら I/O の失敗で終わる
+                    {
+                        let mut s = gate.started.lock().unwrap();
+                        *s += 1;
+                        gate.started_cv.notify_all();
+                    }
+                    let mut open = gate.open.lock().unwrap();
+                    while !*open {
+                        open = gate
+                            .opened
+                            .wait_timeout(open, Duration::from_millis(100))
+                            .unwrap()
+                            .0;
+                    }
+                    Err(VerifyFailure::Io("一時的な読み取りの失敗".into()))
+                }
+                _ => Ok(()),
+            }
+        })
+    };
+    let v = e.verifier(verify);
+    let (_, t) = e.chunk(RIP, "01.flac", 0, &bytes[0]).unwrap();
+    v.submit(t.unwrap());
+    idle(&v).await;
+    e.status(RIP, Some(&v));
+    idle(&v).await;
+    assert_eq!(v.strikes(&ticket01()), MAX_STRIKES - 1);
+    e.status(RIP, Some(&v));
+    let g = gate.clone();
+    tokio::task::spawn_blocking(move || g.wait_started(1))
+        .await
+        .unwrap();
+
+    // 3 回目の照合の間に、Mac がエンコードし直したファイルで begin → 送り終えて Complete
+    let new01 = noise(1500, 11);
+    let mut files = m.files.clone();
+    files[0].size = 1500;
+    files[0].sha256 = sha256(&new01);
+    let m2 = manifest_of(RIP, FAKE_TOC, files);
+    e.begin(&m2).unwrap();
+    let (r, t) = e.chunk(RIP, "01.flac", 0, &new01).unwrap();
+    assert!(r.complete);
+    assert_eq!(e.state(RIP, "01.flac"), FileState::Complete);
+    v.submit(t.unwrap());
+
+    // 古い 3 回目が I/O の失敗で終わる → 新しいファイルは戻されず、続けて照合されて Verified
+    gate.release();
+    idle(&v).await;
+    assert_eq!(e.state(RIP, "01.flac"), FileState::Verified);
+    assert_eq!(std::fs::read(e.fin(RIP, "01.flac")).unwrap(), new01);
+    assert_eq!(v.strikes(&ticket01()), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
