@@ -144,7 +144,16 @@ pub struct Published {
 /// rip_id ごとの鍵。`AppState`・ジョブ・GC で 1 つを共有する（clone は同じ表を指す）。
 /// std の Mutex なので `spawn_blocking` の中で取る
 #[derive(Debug, Clone, Default)]
-pub struct MacRipLocks(Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>);
+pub struct MacRipLocks(Arc<Mutex<HashMap<String, Arc<Mutex<LockState>>>>>);
+
+/// 鍵の項が持つプロセス内の状態
+#[derive(Debug, Default)]
+struct LockState {
+    /// 受信記録の書き込みが tmp を作った後で失敗し、見えている `rip.json` の永続化が確かめられていない。
+    /// 立っている間は、次の [`with_receipt`] が中身の変化の有無によらず書き直し、永続化できるまで Ok を返さない。
+    /// プロセスの再起動で消える（そのときはディスクに残ったものが正）
+    unsynced: bool,
+}
 
 impl MacRipLocks {
     /// 表の項の数（テスト用: 不正な id で表が太らないことを確かめる）
@@ -153,13 +162,31 @@ impl MacRipLocks {
         lock(&self.0).len()
     }
 
-    fn entry(&self, rip_id: &str) -> Arc<Mutex<()>> {
+    /// 永続化を確かめられていない印が立っているか（テスト用）
+    #[doc(hidden)]
+    pub fn is_unsynced(&self, rip_id: &str) -> bool {
+        lock(&self.0).get(rip_id).is_some_and(|e| lock(e).unsynced)
+    }
+
+    fn entry(&self, rip_id: &str) -> Arc<Mutex<LockState>> {
         let mut map = lock(&self.0);
         map.entry(rip_id.to_string()).or_default().clone()
     }
 }
 
-/// 毒された mutex も中身は `()` か表なので、そのまま使う（鍵の目的は直列化だけ）
+/// 鍵の項を取り、その状態を `f` に渡す（不正な id では表に項を作らない）
+fn with_lock_state<T>(
+    locks: &MacRipLocks,
+    rip_id: &str,
+    f: impl FnOnce(&mut LockState) -> Result<T, MacRipError>,
+) -> Result<T, MacRipError> {
+    check_rip_id(rip_id)?;
+    let entry = locks.entry(rip_id);
+    let mut guard = lock(&entry);
+    f(&mut guard)
+}
+
+/// 毒された mutex も中身は小さな状態か表なので、そのまま使う（鍵の主な目的は直列化）
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -244,8 +271,10 @@ enum WriteStep {
     ParentSynced,
     /// tmp に書いて fsync した（rename の前）
     TmpWritten,
-    /// rename と受信記録のディレクトリの fsync が済んだ（`rip.json` が見える）
+    /// rename が済んだ（`rip.json` が見える）。受信記録のディレクトリの fsync の前
     Renamed,
+    /// rename の後で受信記録のディレクトリを fsync した（永続化を確かめた）
+    DirSynced,
 }
 
 type Hook<'a> = &'a dyn Fn(WriteStep) -> Result<(), MacRipError>;
@@ -259,8 +288,8 @@ fn no_hook(_: WriteStep) -> Result<(), MacRipError> {
 /// 受信記録のディレクトリを fsync し、受信記録のディレクトリのエントリを永続化しておく。こうすると
 /// rename の後の fsync で失敗して `rip.json` が見えたままエラーになっても、親の永続化は済んでいて、
 /// やり直しの状態（`fresh` が偽になる）に頼らない。ディレクトリだけ残って `rip.json` が無いときも
-/// `fresh` なので、やり直しでも root を同期してから見せる。rename の後の受信記録のディレクトリの fsync は
-/// 毎回 [`RootDir::replace_file`] が行う。
+/// `fresh` なので、やり直しでも root を同期してから見せる。rename の後は毎回受信記録のディレクトリを
+/// fsync し、それが済むまで Ok を返さない（rename と fsync の間の失敗の扱いは [`with_receipt`]）。
 /// 失敗したら tmp を消す（消せなければ残す。`.spindle-tmp-*` は GC が片付ける）
 fn write_receipt(
     inbox: &RootDir,
@@ -282,8 +311,10 @@ fn write_receipt(
         file.write_all(&bytes)?;
         file.sync_all()?;
         hook(WriteStep::TmpWritten)?;
-        inbox.replace_file(&tmp, &receipt_path(&r.rip_id)?)?;
+        inbox.rename_replace(&tmp, &receipt_path(&r.rip_id)?)?;
         hook(WriteStep::Renamed)?;
+        inbox.fsync_dir(Some(&dir))?;
+        hook(WriteStep::DirSynced)?;
         Ok(())
     })();
     drop(file);
@@ -307,15 +338,16 @@ pub fn with_macrip_lock<T>(
     rip_id: &str,
     f: impl FnOnce() -> Result<T, MacRipError>,
 ) -> Result<T, MacRipError> {
-    check_rip_id(rip_id)?;
-    let entry = locks.entry(rip_id);
-    let _guard = lock(&entry);
-    f()
+    with_lock_state(locks, rip_id, |_| f())
 }
 
 /// 鍵の中で受信記録を読み、`f` で変え、変わっていれば `seq` を 1 上げて書く。`f` が Err なら書かない。
 /// `updated_at` は進めない（進めるのは `f` の役目）。`f` が付けた `seq` は無視する。
-/// 受信記録を消す（`Some` → `None`）ことはしない（消すのは GC だけ）
+/// 受信記録を消す（`Some` → `None`）ことはしない（消すのは GC だけ）。
+///
+/// 前の書き込みが tmp を作った後で失敗していたら（rename の後・ディレクトリの fsync の前の失敗を含む。
+/// 見えている `rip.json` の永続化が確かめられていない）、中身が変わっていなくても書き直し、
+/// 永続化できるまで Ok を返さない。同じ値でのやり直しを永続化なしの成功にしない
 pub fn with_receipt<T>(
     inbox: &RootDir,
     locks: &MacRipLocks,
@@ -344,7 +376,7 @@ fn with_receipt_impl<T>(
     hook: Hook<'_>,
     f: impl FnOnce(&mut Option<Receipt>) -> Result<T, MacRipError>,
 ) -> Result<T, MacRipError> {
-    with_macrip_lock(locks, rip_id, || {
+    with_lock_state(locks, rip_id, |state| {
         let before = read_receipt(inbox, rip_id)?;
         let mut cur = before.clone();
         let out = f(&mut cur)?;
@@ -362,9 +394,13 @@ fn with_receipt_impl<T>(
                 }
                 let prev_seq = before.as_ref().map_or(0, |b| b.seq);
                 r.seq = prev_seq;
-                if force || before.as_ref() != Some(&r) {
+                if force || state.unsynced || before.as_ref() != Some(&r) {
                     r.seq = prev_seq.saturating_add(1);
-                    write_receipt(inbox, &r, before.is_none(), hook)?;
+                    if let Err(e) = write_receipt(inbox, &r, before.is_none(), hook) {
+                        state.unsynced = true;
+                        return Err(e);
+                    }
+                    state.unsynced = false;
                 }
                 Ok(out)
             }
@@ -473,10 +509,12 @@ mod tests {
                 WriteStep::DirReady,
                 WriteStep::ParentSynced,
                 WriteStep::TmpWritten,
-                WriteStep::Renamed
+                WriteStep::Renamed,
+                WriteStep::DirSynced
             ]
         );
         assert_eq!(read_receipt(&inbox, RIP).unwrap().unwrap().seq, 1);
+        assert!(!locks.is_unsynced(RIP));
 
         // 既にある受信記録の更新では root を fsync しない
         steps.borrow_mut().clear();
@@ -490,7 +528,8 @@ mod tests {
             vec![
                 WriteStep::DirReady,
                 WriteStep::TmpWritten,
-                WriteStep::Renamed
+                WriteStep::Renamed,
+                WriteStep::DirSynced
             ]
         );
     }
@@ -518,8 +557,8 @@ mod tests {
             seq: 0,
         };
 
-        // 1 回目: rename の後で失敗する（replace_file の中の fsync・続く同期の失敗の模擬）
         let steps = RefCell::new(Vec::new());
+        // rename の後・受信記録のディレクトリの fsync の前で失敗する
         let fail_after_rename = |s: WriteStep| {
             steps.borrow_mut().push(s);
             match s {
@@ -527,12 +566,18 @@ mod tests {
                 _ => Ok(()),
             }
         };
+        let record = |s: WriteStep| {
+            steps.borrow_mut().push(s);
+            Ok(())
+        };
+
+        // 1 回目（新規）: rename の後で失敗
         let r = with_receipt_impl(&inbox, &locks, RIP, false, &fail_after_rename, |r| {
             *r = Some(new());
             Ok(())
         });
         assert!(matches!(r, Err(MacRipError::Io(_))));
-        // root の同期は rip.json を見せる（Renamed）より前
+        // root の同期は rip.json を見せる（Renamed）より前。ディレクトリの fsync には届いていない
         assert_eq!(
             *steps.borrow(),
             vec![
@@ -542,31 +587,48 @@ mod tests {
                 WriteStep::Renamed
             ]
         );
+        assert!(locks.is_unsynced(RIP));
         // rip.json は見えている（tmp は rename 済みなので残らない）
         let seen = read_receipt(&inbox, RIP).unwrap().unwrap();
         assert_eq!(seen.seq, 1);
         let rdir = dir.path().join(receipt_dir(RIP).unwrap().as_str());
         assert_eq!(std::fs::read_dir(&rdir).unwrap().count(), 1);
 
-        // やり直し（内容を変える）: 書けて、受信記録のディレクトリの同期（replace_file）を通る
+        // やり直し（まったく同じ値。f は何も変えない）が再び rename の後で失敗 → Err のまま、印も残る
         steps.borrow_mut().clear();
-        let record = |s: WriteStep| {
-            steps.borrow_mut().push(s);
-            Ok(())
-        };
-        with_receipt_impl(&inbox, &locks, RIP, false, &record, |r| {
-            r.as_mut().unwrap().updated_at = 2;
-            Ok(())
-        })
-        .unwrap();
+        let r = with_receipt_impl(&inbox, &locks, RIP, false, &fail_after_rename, |_| Ok(()));
+        assert!(matches!(r, Err(MacRipError::Io(_))));
+        assert!(steps.borrow().contains(&WriteStep::Renamed));
+        assert!(locks.is_unsynced(RIP));
+
+        // やり直し（同じ値）: 差分が無くても書き直し、ディレクトリの fsync まで済んでから Ok
+        steps.borrow_mut().clear();
+        with_receipt_impl(&inbox, &locks, RIP, false, &record, |_| Ok(())).unwrap();
         assert_eq!(
             *steps.borrow(),
             vec![
                 WriteStep::DirReady,
                 WriteStep::TmpWritten,
-                WriteStep::Renamed
+                WriteStep::Renamed,
+                WriteStep::DirSynced
             ]
         );
-        assert_eq!(read_receipt(&inbox, RIP).unwrap().unwrap().seq, 2);
+        assert!(!locks.is_unsynced(RIP));
+        let after = read_receipt(&inbox, RIP).unwrap().unwrap();
+        assert_eq!(
+            Receipt {
+                seq: 1,
+                ..after.clone()
+            },
+            seen,
+            "中身は同じ"
+        );
+        assert!(after.seq > seen.seq);
+
+        // 印が消えた後の同じ値の呼び出しは、今までどおり書かない
+        steps.borrow_mut().clear();
+        with_receipt_impl(&inbox, &locks, RIP, false, &record, |_| Ok(())).unwrap();
+        assert!(steps.borrow().is_empty());
+        assert_eq!(read_receipt(&inbox, RIP).unwrap().unwrap().seq, after.seq);
     }
 }
