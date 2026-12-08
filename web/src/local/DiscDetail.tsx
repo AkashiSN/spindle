@@ -8,6 +8,10 @@
 // 照会は useCdLookup('/api/local/cd/lookup')（サーバの CD 画面と同じ reducer）。reducer の draft は使わず、
 // 候補を選んだときにだけ下書きの base と metadata を候補で置き換える（直した欄があれば確かめる）。
 // 盤を初めて開いたとき、下書きが空なら一度だけ自動で照会する
+//
+// 送信（SendPanel）: 送った盤は候補（MusicBrainz）を隠す（選び直せない。文字の修正だけ）。サーバで承認済み・
+// 配置済みの盤は下書きを読み取りだけにし、自動保存の列に積まない。保存が 409 server_owned / sent で断られたら
+// 競合の控え（conflictStore）には入れず、盤を取り直して理由を出し、フォームを取り直した下書きに戻す
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type MutableRefObject } from 'react'
 import { ApiError } from '../api/client'
@@ -37,8 +41,10 @@ import {
   type MethodTrack,
   type OffsetSource,
   type RecheckOutcome,
+  type SendView,
 } from './api'
 import { DraftForm } from './DraftForm'
+import { SendPanel, type SendActions } from './SendPanel'
 import { ConflictStore, conflictRefetch, conflictReloaded, type Kept } from './lib/conflictStore'
 import {
   EDGE_NOTE,
@@ -59,6 +65,7 @@ import {
   type CopyTarget,
 } from './lib/draft'
 import { newerRev, SaveQueues } from './lib/saveQueue'
+import { serverOwned } from './lib/send'
 
 const OFFSET_SOURCE_LABELS: Record<OffsetSource, string> = {
   manual: '手動で指定',
@@ -92,6 +99,11 @@ const conflicts = new ConflictStore<DraftSnapshot>()
 
 function isDraftConflict(e: unknown): boolean {
   return e instanceof ApiError && e.code === 'draft_conflict'
+}
+
+/** 送信の状態による断り（サーバで承認済み・送った盤の候補の変更）。競合ではないので控えに入れない */
+function isSendRefusal(e: unknown): e is ApiError {
+  return e instanceof ApiError && (e.code === 'server_owned' || e.code === 'sent')
 }
 
 /** 控えの値（`changedFields` のキーで引く）。空は「（空）」 */
@@ -133,6 +145,9 @@ export interface DiscPaneProps {
   onRerip: (id: string) => Promise<void>
   /** 開いている盤を取り直す（取得中ならまとめる）。取得が終わると解決し、成功なら true */
   onReload: () => Promise<boolean>
+  /** 送信の待ち行列の進み具合 */
+  sendView: SendView | null
+  sendActions: SendActions
 }
 
 export function DiscPane({
@@ -146,9 +161,15 @@ export function DiscPane({
   onSelect,
   onRerip,
   onReload,
+  sendView,
+  sendActions,
 }: DiscPaneProps) {
   const id = detail.summary.id
   const s = detail.summary
+  /** サーバで承認済み・配置済み: 下書きは読み取りだけ */
+  const readOnly = serverOwned(s.send)
+  /** 送った盤（候補を選び直せない） */
+  const sentOnce = s.send != null
   const [form, setForm] = useState<DiscDraft>(() => discDraftFromMetadata(detail.draft.metadata, detail.tracks))
   const [base, setBase] = useState<DiscMetadata>(detail.draft.base)
   const [typed, setTypedState] = useState<TypedIds>(detail.draft.typed)
@@ -167,6 +188,10 @@ export function DiscPane({
   )
   const [busy, setBusy] = useState<'recheck' | 'cancel' | 'rerip' | null>(null)
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null)
+  /** 保存が送信の状態で断られた理由（server_owned / sent） */
+  const [refusal, setRefusal] = useState<string | null>(null)
+  /** 断られた後、取り直した下書きでフォームを置き換える */
+  const resetPending = useRef(false)
   const cd = useCdLookup('/api/local/cd/lookup')
 
   // ほかから保存された下書き（rev が進んだ）は、保存していない変更が無いときだけ取り込む。
@@ -239,6 +264,15 @@ export function DiscPane({
     })
   }, [detail, kept, refetchTick])
 
+  /** 保存が送信の状態で断られた。保存していない変更は捨て、盤を取り直してその下書きに戻す */
+  const onRefused = useCallback((e: ApiError) => {
+    setSaved(latest.current.edit)
+    setSave({ kind: 'idle' })
+    setRefusal(e.message)
+    resetPending.current = true
+    void onReloadRef.current()
+  }, [])
+
   const flush = useCallback(() => {
     const snap = latest.current
     setInFlight((n) => n + 1)
@@ -256,9 +290,11 @@ export function DiscPane({
           baseRev.current = newerRev(baseRev.current, d.rev)
           setKnownRev((cur) => newerRev(cur, d.rev))
           setSaved((cur) => Math.max(cur, snap.edit))
+          setRefusal(null)
           setSave(latest.current.edit === snap.edit ? { kind: 'saved' } : { kind: 'saving' })
         } catch (e) {
           if (isDraftConflict(e)) onConflict()
+          else if (isSendRefusal(e)) onRefused(e)
           else setSave({ kind: 'error', text: `保存できませんでした: ${discError(e)}（5 秒後にもう一度保存します）` })
         } finally {
           setInFlight((n) => n - 1)
@@ -267,28 +303,42 @@ export function DiscPane({
       // タブを閉じるときの保存に置き換えられた（送らない）
       () => setInFlight((n) => n - 1),
     )
-  }, [id, onConflict])
+  }, [id, onConflict, onRefused])
 
   const dirty = edit !== saved
   const valid = problems.length === 0
+  // 読み取りだけの間は保存しない（自動保存の列に積まない）
   useEffect(() => {
-    if (!dirty || !valid) return
+    if (!dirty || !valid || readOnly) return
     const t = setTimeout(flush, 1000)
     return () => clearTimeout(t)
-  }, [dirty, valid, edit, flush])
+  }, [dirty, valid, readOnly, edit, flush])
   // 保存に失敗したら 5 秒後にもう一度
   const failed = save.kind === 'error'
   useEffect(() => {
-    if (!failed || !dirty || !valid) return
+    if (!failed || !dirty || !valid || readOnly) return
     const t = setTimeout(flush, 5000)
     return () => clearTimeout(t)
-  }, [failed, dirty, valid, flush])
+  }, [failed, dirty, valid, readOnly, flush])
+
+  // 保存が断られた後・読み取りだけになったのに保存していない変更が残っているときは、今の下書きでフォームを
+  // 置き換える（保存済みの番号を今の変更の番号に揃えるので、次の実行では何もしない）
+  useEffect(() => {
+    if (!resetPending.current && !(readOnly && edit !== saved)) return
+    resetPending.current = false
+    baseRev.current = detail.draft.rev
+    setKnownRev(detail.draft.rev)
+    setForm(discDraftFromMetadata(detail.draft.metadata, detail.tracks))
+    setBase(detail.draft.base)
+    setTypedState(detail.draft.typed)
+    setSaved(edit)
+  }, [detail, readOnly, edit, saved])
 
   // 別の盤へ移る・画面を閉じるときに、保存していない変更を送っておく（盤ごとの順番待ちに載せるので、
   // 開き直した画面の保存と順序が入れ替わらない。弾かれたら控えを残し、次に開いたときに出す）
-  const pending = useRef({ dirty, valid })
+  const pending = useRef({ dirty: dirty && !readOnly, valid })
   useEffect(() => {
-    pending.current = { dirty, valid }
+    pending.current = { dirty: dirty && !readOnly, valid }
   })
   useEffect(
     () => () => {
@@ -367,11 +417,12 @@ export function DiscPane({
 
   // ---------------------------------------------------------------- 「表記を写す」
   useEffect(() => {
+    if (readOnly) return
     copyRef.current = (t, value) => change((d) => copyNotation(d, t, value))
     return () => {
       copyRef.current = null
     }
-  }, [copyRef, change])
+  }, [copyRef, change, readOnly])
 
   // ---------------------------------------------------------------- 照会と候補
   const lookupExtra = useCallback(
@@ -382,7 +433,7 @@ export function DiscPane({
   const toc = detail.toc
   // 初めて開いた盤で下書きが空なら一度だけ照会する
   useEffect(() => {
-    if (cdUnavailable != null || autoLooked.has(id)) return
+    if (cdUnavailable != null || autoLooked.has(id) || sentOnce) return
     autoLooked.add(id)
     if (isEmptyMetadata(detail.draft.metadata)) void lookupToc(toc, lookupExtra(false))
     // 開いたときに 1 回だけ
@@ -595,63 +646,75 @@ export function DiscPane({
         )}
       </section>
 
-      {/* 候補（MusicBrainz）と品番・JAN */}
-      <section className="candidates">
-        <div className="sect-head">
-          <h3>候補（MusicBrainz）</h3>
-          <span className="note">
-            {result != null ? lookupHeadline(result) : cd.busy ? 'MusicBrainz に照会しています…' : '未照会'}
-          </span>
-          <span className="spacer" />
-          <button type="button" disabled={cd.busy} onClick={() => void lookupToc(toc, lookupExtra(true))}>
-            {cd.busy ? '照会しています…' : result == null ? 'MusicBrainz に照会' : '照会し直す'}
-          </button>
-        </div>
-        <form
-          className="typed"
-          onSubmit={(e) => {
-            e.preventDefault()
-            void lookupToc(toc, lookupExtra(true))
-          }}
-        >
-          <label>
-            品番{' '}
-            <input
-              type="text"
-              size={14}
-              placeholder="UPCJ-9001"
-              value={typed.catno}
-              onChange={(e) => changeTyped({ ...typed, catno: e.target.value })}
-            />
-          </label>
-          <label>
-            JAN/UPC{' '}
-            <input
-              type="text"
-              inputMode="numeric"
-              size={14}
-              placeholder="4988031278079"
-              value={typed.barcode}
-              onChange={(e) => changeTyped({ ...typed, barcode: e.target.value })}
-            />
-          </label>
-          <button
-            type="submit"
-            disabled={cd.busy || typedErrors.length > 0 || (typed.catno.trim() === '' && typed.barcode.trim() === '')}
+      <SendPanel
+        summary={s}
+        view={sendView}
+        actions={sendActions}
+        draftUnsaved={dirty || inFlight > 0}
+        onReload={() => void onReload()}
+      />
+
+      {/* 候補（MusicBrainz）と品番・JAN。送った盤は選び直せないので隠す */}
+      {sentOnce ? (
+        <p className="note">サーバへ送った盤は MusicBrainz の候補を選び直せません（下書きの文字の修正だけできます）</p>
+      ) : (
+        <section className="candidates">
+          <div className="sect-head">
+            <h3>候補（MusicBrainz）</h3>
+            <span className="note">
+              {result != null ? lookupHeadline(result) : cd.busy ? 'MusicBrainz に照会しています…' : '未照会'}
+            </span>
+            <span className="spacer" />
+            <button type="button" disabled={cd.busy} onClick={() => void lookupToc(toc, lookupExtra(true))}>
+              {cd.busy ? '照会しています…' : result == null ? 'MusicBrainz に照会' : '照会し直す'}
+            </button>
+          </div>
+          <form
+            className="typed"
+            onSubmit={(e) => {
+              e.preventDefault()
+              void lookupToc(toc, lookupExtra(true))
+            }}
           >
-            品番で照会
-          </button>
-          {typedErrors.length > 0 && <span className="message error">{typedErrors.join('、')}</span>}
-        </form>
-        <p className="note">
-          盤の帯・背の品番と JAN は版を探すのに使い、候補が別の版でも入れた値が残ります。盤から読んだ ISRC{' '}
-          {isrcCount} 曲分{detail.ids.mcn != null ? `・MCN ${detail.ids.mcn}` : '・MCN なし'}も照会に使います
-        </p>
-        {cd.error != null && <p className="message error">{cd.error}</p>}
-        <div className="cd-wrap">
-          <CdCandidates cd={wrapped} coverBase="/api/local/cd/cover" />
-        </div>
-      </section>
+            <label>
+              品番{' '}
+              <input
+                type="text"
+                size={14}
+                placeholder="UPCJ-9001"
+                value={typed.catno}
+                onChange={(e) => changeTyped({ ...typed, catno: e.target.value })}
+              />
+            </label>
+            <label>
+              JAN/UPC{' '}
+              <input
+                type="text"
+                inputMode="numeric"
+                size={14}
+                placeholder="4988031278079"
+                value={typed.barcode}
+                onChange={(e) => changeTyped({ ...typed, barcode: e.target.value })}
+              />
+            </label>
+            <button
+              type="submit"
+              disabled={cd.busy || typedErrors.length > 0 || (typed.catno.trim() === '' && typed.barcode.trim() === '')}
+            >
+              品番で照会
+            </button>
+            {typedErrors.length > 0 && <span className="message error">{typedErrors.join('、')}</span>}
+          </form>
+          <p className="note">
+            盤の帯・背の品番と JAN は版を探すのに使い、候補が別の版でも入れた値が残ります。盤から読んだ ISRC{' '}
+            {isrcCount} 曲分{detail.ids.mcn != null ? `・MCN ${detail.ids.mcn}` : '・MCN なし'}も照会に使います
+          </p>
+          {cd.error != null && <p className="message error">{cd.error}</p>}
+          <div className="cd-wrap">
+            <CdCandidates cd={wrapped} coverBase="/api/local/cd/cover" />
+          </div>
+        </section>
+      )}
 
       {/* 下書き */}
       <section className="draft">
@@ -671,12 +734,27 @@ export function DiscPane({
             onDiscard={() => discardMine(k)}
           />
         ))}
+        {refusal != null && (
+          <p className="message error" role="alert">
+            {refusal}
+          </p>
+        )}
+        {readOnly && refusal == null && (
+          <p className="note">サーバで承認済みのため、下書きは読み取りだけです</p>
+        )}
         {save.kind === 'error' && (
           <p className="message error" role="alert">
             {save.text}
           </p>
         )}
-        <DraftForm draft={form} base={base} categories={categories} onChange={change} onSearch={onSearch} />
+        <DraftForm
+          draft={form}
+          base={base}
+          categories={categories}
+          onChange={change}
+          onSearch={onSearch}
+          readOnly={readOnly}
+        />
       </section>
     </div>
   )

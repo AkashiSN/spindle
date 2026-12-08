@@ -940,3 +940,45 @@ table.tracks td.cell .find {
   display: flex;
   gap: 8px;
 }
+
+/* 送信 */
+.band .send-pill {
+  font-weight: 600;
+}
+.discs .sect .select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.discs .sect .sect-hint {
+  margin-left: 6px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.disc .check-gap {
+  display: inline-block;
+  width: 13px;
+}
+.disc .send-line {
+  font-size: 11px;
+  color: var(--muted);
+}
+.disc .send-line.warn {
+  color: var(--warn);
+}
+.discs .send .message {
+  margin-top: 4px;
+  font-size: 11px;
+}
+.send-box .row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0;
+}
+.drive-line .small {
+  margin-left: 4px;
+  padding: 0 4px;
+}

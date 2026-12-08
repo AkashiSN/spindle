@@ -1,16 +1,38 @@
 // Mac のローカル画面（spindle-agent ui）。3 列の作業台:
 // 左「取り込んだ盤」・真ん中（選んだ盤）・右「ライブラリ」（畳める）。上の帯は琥珀色で、サーバの画面と見分ける。
 // 帯にはドライブの型番と、取り込み中なら進み具合の要約。帯の下にドライブの様子（取り込めない理由・
-// 取り込み済みの盤・外部コマンドの入れ方）を 1 行。CD 取り込みが使えなくてもライブラリはいつも使える
+// 取り込み済みの盤・外部コマンドの入れ方）を 1 行。CD 取り込みが使えなくてもライブラリはいつも使える。
+//
+// 送信: 帯に送信の要約（枚数・速度・残り時間。ログイン待ちならその旨）と「送信を止める」「状態を更新」。
+// 画面を開いたときに黙ってサーバでの状態を問い合わせる（ログインが要っても小窓を出さず一言だけ）。
+// 利用者が送信を始めた後に待ち行列が Access のログイン待ちで止まったら「Cloudflare へのログインが必要です」の
+// 小窓を出し、ログインが済めば続きから送る（家の LAN では止まらないので出ない）
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { onUnauthorized } from '../api/client'
+import { ApiError, onUnauthorized } from '../api/client'
 import { loadJson, saveJson } from '../lib/storage'
+import { AccessLoginDialog } from './AccessLoginDialog'
 import { CatalogView } from './CatalogView'
 import { DiscPane } from './DiscDetail'
-import { DiscList } from './DiscList'
-import { eject, getStatus, rerip, type DriveView, type LocalCatalog, type LocalStatus, type ToolView } from './api'
+import { DiscList, type SendPlan } from './DiscList'
+import type { SendActions } from './SendPanel'
+import {
+  accessLogin,
+  eject,
+  getStatus,
+  refreshSend,
+  rerip,
+  resumeSend,
+  sendDiscs,
+  stopSend,
+  type DriveView,
+  type LocalCatalog,
+  type LocalStatus,
+  type ToolView,
+} from './api'
+import { isAccessLogin, isToolMissing, showInstallGuide } from './lib/accessLogin'
 import { discError, ripProgressText } from './lib/discs'
+import { bandSendSummary, isVerifying, sendErrorMessage } from './lib/send'
 import { categoriesFromCatalog, type CopyTarget } from './lib/draft'
 import { useDiscs } from './useDiscs'
 
@@ -53,6 +75,22 @@ function driveLabel(d: DriveView): string {
   }
 }
 
+/** ログインの失敗（cloudflared の打ち切り・終了コード等） */
+function loginErrorMessage(e: unknown): string {
+  if (e instanceof ApiError && e.code === 'busy')
+    return 'ログインの途中です。開いたブラウザでログインを済ませてから、もう一度押してください'
+  return `ログインできませんでした: ${e instanceof Error ? e.message : String(e)}`
+}
+
+/** ログインの小窓。`then` はログインが済んだ後に自動で行うこと、`after` はその説明 */
+type LoginState = {
+  pending: boolean
+  error: string | null
+  toolMissing: boolean
+  after: string
+  then: () => Promise<void>
+}
+
 /** 見つからない外部コマンドの案内（brew install … をコードの体裁で） */
 function ToolHint({ name, tool }: { name: string; tool: ToolView }) {
   if (tool.found) return null
@@ -85,7 +123,7 @@ export function App() {
   const cdUnavailable = status?.cd_unavailable ?? null
   const cdEnabled = status != null && cdUnavailable == null
   const discs = useDiscs(cdEnabled)
-  const { seedDrive, now, select, reloadList } = discs
+  const { seedDrive, now, select, reloadList, reloadSend } = discs
   const [statusError, setStatusError] = useState<string | null>(null)
   /** 読み込みの試行の番号（「もう一度読み込む」と自動の再試行で進める） */
   const [statusTry, setStatusTry] = useState(0)
@@ -166,6 +204,135 @@ export function App() {
       .finally(() => setDriveBusy(null))
   }
 
+  // ---------------------------------------------------------------- 送信
+  const [login, setLogin] = useState<LoginState | null>(null)
+  /** 小窓を開くたびに進める。待っている間に「やめる」で閉じたら、そのログインの結果は捨てる */
+  const loginSeq = useRef(0)
+  const [sendNote, setSendNote] = useState<{ kind: 'info' | 'warn'; text: string } | null>(null)
+  const [sendBusy, setSendBusy] = useState<'stop' | 'refresh' | null>(null)
+  /** この画面で利用者が送信を始めた（その後にログイン待ちで止まったら小窓を出す。開いただけでは出さない） */
+  const userStarted = useRef(false)
+
+  const openLogin = useCallback((after: string, then: () => Promise<void>, toolMissing = false) => {
+    loginSeq.current += 1
+    setLogin({ pending: false, error: null, toolMissing, after, then })
+  }, [])
+  const closeLogin = useCallback(() => {
+    loginSeq.current += 1
+    setLogin(null)
+  }, [])
+  const doLogin = async () => {
+    const cur = login
+    if (cur == null) return
+    const seq = loginSeq.current
+    setLogin({ ...cur, pending: true, error: null })
+    try {
+      await accessLogin()
+    } catch (e) {
+      if (loginSeq.current === seq) setLogin({ ...cur, pending: false, error: loginErrorMessage(e) })
+      return
+    }
+    if (loginSeq.current !== seq) return
+    setLogin(null)
+    try {
+      await cur.then()
+    } catch (e) {
+      setSendNote({ kind: 'warn', text: sendErrorMessage(e) })
+    } finally {
+      reloadSend()
+    }
+  }
+
+  const sendActions: SendActions = useMemo(
+    () => ({
+      send: async (ids) => {
+        userStarted.current = true
+        await sendDiscs(ids)
+        reloadSend()
+      },
+      resume: async (ids) => {
+        userStarted.current = true
+        await resumeSend(ids)
+        reloadSend()
+      },
+      resend: async (ids) => {
+        userStarted.current = true
+        await sendDiscs(ids, true)
+        reloadSend()
+      },
+      login: (after, then) => {
+        userStarted.current = true
+        openLogin(after, then)
+      },
+    }),
+    [reloadSend, openLogin],
+  )
+  const sendPlan = useCallback(
+    async (p: SendPlan) => {
+      userStarted.current = true
+      setSendNote(null)
+      if (p.fresh.length > 0) await sendDiscs(p.fresh)
+      if (p.resume.length > 0) await resumeSend(p.resume)
+      if (p.resend.length > 0) await sendDiscs(p.resend, true)
+      reloadSend()
+    },
+    [reloadSend],
+  )
+
+  // 利用者が始めた送信が Access のログイン待ちで止まったら小窓を出す（止まった時の 1 回だけ）
+  const blocked = discs.send?.blocked ?? null
+  const prevBlocked = useRef(blocked)
+  useEffect(() => {
+    const prev = prevBlocked.current
+    prevBlocked.current = blocked
+    if (blocked === 'access_login' && prev !== 'access_login' && userStarted.current)
+      openLogin('送信を始めます', () => resumeSend())
+  }, [blocked, openLogin])
+
+  // 画面を開いたときに黙ってサーバでの状態を問い合わせる（1 回だけ。ログインが要っても小窓は出さない）
+  const host = serverHost(status?.server_url ?? null)
+  const quietDone = useRef(false)
+  useEffect(() => {
+    if (!cdEnabled || host == null || quietDone.current) return
+    quietDone.current = true
+    refreshSend(true)
+      .then((r) => {
+        if ('access_login' in r) setSendNote({ kind: 'warn', text: '状態を確かめるにはログインが必要です' })
+      })
+      .catch(() => {
+        // 回線が無い等。黙った問い合わせなので出さない（「状態を更新」で確かめられる）
+      })
+  }, [cdEnabled, host])
+
+  const doRefresh = () => {
+    setSendBusy('refresh')
+    setSendNote(null)
+    const run = async () => {
+      const r = await refreshSend(false)
+      if ('updated' in r) setSendNote({ kind: 'info', text: `サーバでの状態を確かめました（${r.updated} 枚）` })
+    }
+    run()
+      .catch((e: unknown) => {
+        if (isAccessLogin(e)) openLogin('状態を更新します', run, isToolMissing(e))
+        else setSendNote({ kind: 'warn', text: sendErrorMessage(e) })
+      })
+      .finally(() => setSendBusy(null))
+  }
+  const doStop = () => {
+    setSendBusy('stop')
+    stopSend()
+      .then(() => reloadSend())
+      .catch((e: unknown) => setSendNote({ kind: 'warn', text: sendErrorMessage(e) }))
+      .finally(() => setSendBusy(null))
+  }
+
+  const sendView = discs.send
+  const activeSend = sendView?.active != null ? (discs.list?.discs.find((d) => d.id === sendView.active) ?? null) : null
+  const sendSummary =
+    sendView != null ? bandSendSummary(sendView, { verifying: isVerifying(activeSend?.send) }) : null
+  const sendMoving = sendView != null && (sendView.active != null || sendView.queued.length > 0)
+  const installGuide = login != null && showInstallGuide(status?.tools.cloudflared ?? null, login.toolMissing)
+
   const drive = discs.drive
   const ripping = useMemo(
     () => discs.list?.discs.find((d) => d.state === 'reading' || d.state === 'encoding') ?? null,
@@ -181,7 +348,6 @@ export function App() {
   const missingTools = status != null && (!status.cd_tools.cd_paranoia.found || !status.cd_tools.flac.found)
   const canEject = drive != null && drive.state !== 'no_drive' && drive.state !== 'unknown' && drive.ripping == null
 
-  const host = serverHost(status?.server_url ?? null)
   return (
     <div className="app">
       <header className="band">
@@ -193,7 +359,27 @@ export function App() {
             ● {ripping.album || '取り込み中'} — {ripText}
           </button>
         )}
+        {sendSummary != null && (
+          <span className="pill send-pill" role="status">
+            {sendSummary}
+          </span>
+        )}
+        {blocked === 'access_login' && sendMoving && (
+          <button type="button" className="pill" onClick={() => openLogin('送信を続けます', () => resumeSend())}>
+            ログインして続ける
+          </button>
+        )}
+        {sendMoving && (
+          <button type="button" className="pill" disabled={sendBusy != null} onClick={doStop}>
+            {sendBusy === 'stop' ? '止めています…' : '送信を止める'}
+          </button>
+        )}
         <span className="spacer" />
+        {cdEnabled && host != null && (
+          <button type="button" className="pill" disabled={sendBusy != null} onClick={doRefresh} title="送った盤のサーバでの状態を問い合わせます">
+            {sendBusy === 'refresh' ? '問い合わせています…' : '状態を更新'}
+          </button>
+        )}
         {status &&
           (host ? (
             <span className="pill" title={status.device_name ? `サーバに登録した端末名: ${status.device_name}` : undefined}>
@@ -253,6 +439,14 @@ export function App() {
             <span>ドライブを確認しています…</span>
           )}
           {bandError != null && <span className="warn">{bandError}</span>}
+          {sendNote != null && (
+            <span className={sendNote.kind === 'warn' ? 'warn' : undefined}>
+              {sendNote.text}
+              <button type="button" className="small" onClick={() => setSendNote(null)} aria-label="閉じる">
+                ✕
+              </button>
+            </span>
+          )}
         </div>
       )}
       <div className="cols">
@@ -267,6 +461,8 @@ export function App() {
               onSelect={selectDisc}
               onRerip={reripFromBand}
               reripping={driveBusy?.startsWith('rerip:') ? driveBusy.slice('rerip:'.length) : null}
+              sendView={discs.send}
+              onSend={sendPlan}
             />
           ) : (
             <div className="empty">{status == null ? '読み込んでいます…' : 'CD 取り込みは使えません'}</div>
@@ -298,6 +494,8 @@ export function App() {
               onSelect={selectDisc}
               onRerip={doRerip}
               onReload={discs.reloadDetail}
+              sendView={discs.send}
+              sendActions={sendActions}
             />
           )}
         </main>
@@ -317,6 +515,16 @@ export function App() {
           </button>
         )}
       </div>
+      {login != null && (
+        <AccessLoginDialog
+          pending={login.pending}
+          error={login.error}
+          installGuide={installGuide}
+          after={login.after}
+          onLogin={() => void doLogin()}
+          onClose={closeLogin}
+        />
+      )}
     </div>
   )
 }

@@ -77,7 +77,7 @@ export function getCatalog(signal?: AbortSignal): Promise<LocalCatalog> {
   return apiFetch<LocalCatalog>('/api/local/catalog', { signal })
 }
 
-/** 更新の失敗。409 access_login の本文の `tool_missing`（cloudflared が見つからない）を持つ */
+/** 更新・送信の失敗。409 access_login の本文の `tool_missing`（cloudflared が見つからない）を持つ */
 export class RefreshError extends ApiError {
   readonly toolMissing: boolean
   constructor(status: number, code: string, message: string | undefined, toolMissing: boolean) {
@@ -86,9 +86,12 @@ export class RefreshError extends ApiError {
   }
 }
 
-/** 目録とサムネイルをサーバから取り直す。409 access_login / busy / not_paired、502 server は ApiError */
-export async function refreshCatalog(): Promise<RefreshResult> {
-  const r = await parseErrorBody<RefreshResult>('/api/local/catalog/refresh', { method: 'POST' })
+/** POST して、失敗は RefreshError（`tool_missing` を読む）にする */
+async function postReadingAccess<T>(path: string, body?: unknown): Promise<T> {
+  const r = await parseErrorBody<T>(path, {
+    method: 'POST',
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
   if (r.ok) return r.body
   const b = (typeof r.body === 'object' && r.body !== null ? r.body : {}) as {
     error?: unknown
@@ -101,6 +104,11 @@ export async function refreshCatalog(): Promise<RefreshResult> {
     typeof b.message === 'string' ? b.message : undefined,
     b.tool_missing === true,
   )
+}
+
+/** 目録とサムネイルをサーバから取り直す。409 access_login / busy / not_paired、502 server は ApiError */
+export function refreshCatalog(): Promise<RefreshResult> {
+  return postReadingAccess<RefreshResult>('/api/local/catalog/refresh')
 }
 
 /** `cloudflared access login`（ブラウザで Cloudflare のログインが開く）。終わるまで返らない */
@@ -150,6 +158,64 @@ export interface DiscSummary {
   track_count: number
   /** 完成した FLAC の合計バイト数 */
   bytes: number
+  /** サーバへの送信の状態（今の取り込みを送ったことが無ければ null） */
+  send: SendSummary | null
+}
+
+// ------------------------------------------------------------ 送信（Mac → サーバ）
+
+export type SendPhase = 'queued' | 'sending' | 'publishing' | 'sent' | 'paused' | 'failed'
+export type FailureKind =
+  | 'network'
+  | 'access_login'
+  | 'verify_mismatch'
+  | 'no_space'
+  | 'conflict'
+  | 'server'
+  | 'not_paired'
+export type ServerRipState =
+  | 'receiving'
+  | 'pending_approval'
+  | 'approved'
+  | 'placed'
+  | 'discarded'
+  | 'unconfirmed'
+  | 'unknown'
+
+export interface SendFailure {
+  kind: FailureKind
+  message: string
+}
+
+/** 盤の送信の要約（disc.json の `send` から。送信中の刻々の値は SendView） */
+export interface SendSummary {
+  phase: SendPhase
+  failure: SendFailure | null
+  /** 最後に反映したサーバでの状態 */
+  server_state: ServerRipState | null
+  /** サーバが受け取り済みと最後に答えたバイト数 */
+  bytes_sent: number
+  bytes_total: number
+  /** 今の下書きがサーバの持っている下書きと違う */
+  draft_dirty: boolean
+  server_edited: boolean
+  can_resend: boolean
+  /** 最後に確かめた状態が承認済み・配置済みの後でサーバの受信記録が整理された */
+  record_gone: boolean
+}
+
+/** 送信の待ち行列の進み具合（`GET /api/local/send` と SSE の `send`） */
+export interface SendView {
+  active: string | null
+  queued: string[]
+  done_in_run: number
+  total_in_run: number
+  bytes_sent: number
+  bytes_total: number
+  /** 整数のバイト/秒 */
+  bytes_per_sec: number | null
+  eta_secs: number | null
+  blocked: FailureKind | null
 }
 
 export interface BrokenDisc {
@@ -229,6 +295,8 @@ export type LocalEvent =
   | ({ type: 'disc' } & DiscSummary)
   | { type: 'draft_saved'; id: string; rev: number }
   | { type: 'progress'; disc: string; progress: RipProgress }
+  | ({ type: 'send' } & SendView)
+  | { type: 'send_changed'; id: string }
 
 export type RecheckOutcome =
   | ({ outcome: 'unchanged' | 'updated' } & VerdictSummary)
@@ -281,4 +349,46 @@ export async function eject(): Promise<void> {
  */
 export function recheck(id: string): Promise<RecheckOutcome> {
   return apiPost<RecheckOutcome>(`/api/local/discs/${encodeURIComponent(id)}/recheck`, {})
+}
+
+// ------------------------------------------------------------ 送信
+
+/** 選んだ盤を送信の待ち行列へ積む（202）。1 枚でも送れなければ何も積まずに 409 not_done / busy / already_placed */
+export async function sendDiscs(ids: string[], resend = false): Promise<void> {
+  await apiPost<unknown>('/api/local/send', { ids, resend })
+}
+
+/** 送信を止める（202）。送っている盤は今のチャンクの後で止まり、次は続きから */
+export async function stopSend(): Promise<void> {
+  await apiPost<unknown>('/api/local/send/stop', {})
+}
+
+/**
+ * 続きから送る（202）。`ids` が無ければ止まった待ち行列と止めた盤のすべて（失敗した盤は含まない）、
+ * あれば選んだ盤
+ */
+export async function resumeSend(ids?: string[]): Promise<void> {
+  await apiPost<unknown>('/api/local/send/resume', ids != null ? { ids } : {})
+}
+
+export function getSend(signal?: AbortSignal): Promise<SendView> {
+  return apiFetch<SendView>('/api/local/send', { signal })
+}
+
+export type RefreshSendResult = { updated: number } | { access_login: true }
+
+/**
+ * 送った盤のサーバでの状態を問い合わせる。`quiet` なら Access のログインが要るとき 200 `{ access_login: true }`、
+ * でなければ 409 access_login（RefreshError）
+ */
+export function refreshSend(quiet: boolean): Promise<RefreshSendResult> {
+  return postReadingAccess<RefreshSendResult>('/api/local/send/refresh', { quiet })
+}
+
+/**
+ * 下書きを送り直す（承認待ちの件だけ）。409 server_edited / not_pending / not_sent / busy / server_draft_conflict、
+ * access_login（RefreshError）
+ */
+export function sendDraft(id: string): Promise<{ rev: number }> {
+  return postReadingAccess<{ rev: number }>(`/api/local/discs/${encodeURIComponent(id)}/draft/send`)
 }

@@ -3,8 +3,9 @@
 // - disc: 一覧の 1 件を差し替える（無い盤なら先頭に足して一覧も取り直す）。開いている盤なら詳細も取り直す。
 //   盤の状態が変わるのはこの出来事だけ（Mac には Place の進捗が無く、取り込みは disc の Done / Failed などで終わる）
 // - progress: 取り込み中の盤の進み具合（相は progress の phase から）
-// - draft_saved: 状態を持たないので、その盤を取り直して一覧の 1 件と（開いていれば）詳細を差し替える
-// - resync / 繋がった: 一覧・開いている盤・ドライブ（/api/local/status）を取り直す
+// - draft_saved / send_changed: 状態を持たないので、その盤を取り直して一覧の 1 件と（開いていれば）詳細を差し替える
+// - send: 送信の待ち行列の進み具合（SendView）をそのまま差し替える
+// - resync / 繋がった: 一覧・開いている盤・ドライブ（/api/local/status）・送信の進み具合（/api/local/send）を取り直す
 //
 // 古い応答で新しい状態を上書きしない: 出来事と取得の始まりに通し番号（tick）を振り、盤ごと・ドライブごとに
 // 「いま見えている状態がいつの時点のものか」を覚える（lib/freshness.ts）。取得の応答は、始めた時点がそれより
@@ -18,7 +19,9 @@ import { Clock, Freshness } from './lib/freshness'
 import {
   getDisc,
   getDiscs,
+  getSend,
   getStatus,
+  type SendView,
   type DiscDetail,
   type DiscList,
   type DiscSummary,
@@ -51,6 +54,10 @@ export interface DiscsState {
    * 頼んだ取得（続きを含む）が終わると解決し、成功なら true
    */
   reloadDetail: () => Promise<boolean>
+  /** 送信の待ち行列の進み具合（まだ取れていなければ null） */
+  send: SendView | null
+  /** 送信の進み具合を取り直す（送信の操作の直後など） */
+  reloadSend: () => void
 }
 
 function message(e: unknown): string {
@@ -65,19 +72,21 @@ export function useDiscs(enabled: boolean): DiscsState {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [detail, setDetail] = useState<DiscDetail | null>(null)
   const [detailError, setDetailError] = useState<string | null>(null)
+  const [send, setSend] = useState<SendView | null>(null)
   const selectedRef = useRef<string | null>(null)
   const listGen = useRef(new Latest())
   /** 一度でも自動で盤を選んだか（最初の一覧で選ぶ） */
   const autoSelected = useRef(false)
   const listRef = useRef<DiscList | null>(null)
   /** 通し番号と、盤ごとの一覧の行・進捗、ドライブの「見えている状態の時点」 */
-  const [{ clock, rows, progressAt, driveAt, fetches }] = useState(() => {
+  const [{ clock, rows, progressAt, driveAt, sendAt, fetches }] = useState(() => {
     const c = new Clock()
     return {
       clock: c,
       rows: new Freshness(c),
       progressAt: new Freshness(c),
       driveAt: new Freshness(c),
+      sendAt: new Freshness(c),
       /** 盤ごとの取得を 1 本にまとめる（応答は盤ごとに始めた順に届く） */
       fetches: new Coalescer<boolean>(),
     }
@@ -199,10 +208,28 @@ export function useDiscs(enabled: boolean): DiscsState {
       })
   }, [next, applyDrive])
 
-  // 最初の一覧
+  const applySend = useCallback(
+    (v: SendView, start: number) => {
+      if (sendAt.accept('send', start)) setSend(v)
+    },
+    [sendAt],
+  )
+
+  const reloadSend = useCallback(() => {
+    const start = next()
+    getSend()
+      .then((v) => applySend(v, start))
+      .catch(() => {
+        // 401 は onUnauthorized が知らせる。ほかは次の出来事で追いつく
+      })
+  }, [next, applySend])
+
+  // 最初の一覧と送信の進み具合
   useEffect(() => {
-    if (enabled) reloadList()
-  }, [enabled, reloadList])
+    if (!enabled) return
+    reloadList()
+    reloadSend()
+  }, [enabled, reloadList, reloadSend])
 
   useLocalEvents(enabled, {
     onDrive: (d) => {
@@ -237,6 +264,13 @@ export function useDiscs(enabled: boolean): DiscsState {
       rows.bump(id)
       void fetchDisc(id)
     },
+    onSend: (v) => applySend(v, next()),
+    onSendChanged: (id) => {
+      rows.bump(id)
+      // 一覧にまだ無い盤（取り直しで足す）
+      if (!(listRef.current?.discs ?? []).some((x) => x.id === id)) reloadList()
+      else void fetchDisc(id)
+    },
     onProgress: (disc, p) => {
       progressAt.bump(disc)
       setProgress((cur) => ({ ...cur, [disc]: p }))
@@ -245,6 +279,7 @@ export function useDiscs(enabled: boolean): DiscsState {
       reloadList()
       void reloadDetail()
       reloadDrive()
+      reloadSend()
     },
   })
 
@@ -261,5 +296,7 @@ export function useDiscs(enabled: boolean): DiscsState {
     detailError,
     reloadList,
     reloadDetail,
+    send,
+    reloadSend,
   }
 }

@@ -70,6 +70,8 @@ export interface DraftFormProps {
   onChange: (d: DiscDraft) => void
   /** 🔍: 右のライブラリをこの値で検索した状態で開く */
   onSearch: (text: string, target: CopyTarget | null) => void
+  /** 読み取りだけ（サーバで承認済み・配置済み）。欄を編集できず、貼り付けも出さない */
+  readOnly?: boolean
 }
 
 function SearchButton({ text, onClick }: { text: string; onClick: () => void }) {
@@ -90,7 +92,7 @@ function SearchButton({ text, onClick }: { text: string; onClick: () => void }) 
   )
 }
 
-export function DraftForm({ draft, base, categories, onChange, onSearch }: DraftFormProps) {
+export function DraftForm({ draft, base, categories, onChange, onSearch, readOnly = false }: DraftFormProps) {
   const [albumSel, setAlbumSel] = useState<AlbumKey | null>(null)
   const [trackSel, setTrackSel] = useState<{ row: number; col: TrackCol } | null>(null)
   const [editing, setEditing] = useState<Editing | null>(null)
@@ -102,11 +104,13 @@ export function DraftForm({ draft, base, categories, onChange, onSearch }: Draft
 
   const startAlbum = (key: AlbumKey) => {
     setAlbumSel(key)
+    if (readOnly) return
     session.current.start()
     setEditing({ kind: 'album', key, text: albumText(draft, key) })
   }
   const startTrack = (row: number, col: TrackCol) => {
     setTrackSel({ row, col })
+    if (readOnly) return
     session.current.start()
     setEditing({ kind: 'track', row, col, text: draft.tracks[row]?.[col] ?? '' })
   }
@@ -214,7 +218,7 @@ export function DraftForm({ draft, base, categories, onChange, onSearch }: Draft
         ref={albumRef}
         tabIndex={0}
         onKeyDown={albumKeys}
-        aria-label="アルバムの欄（ダブルクリックで編集）"
+        aria-label={readOnly ? 'アルバムの欄（読み取りだけ）' : 'アルバムの欄（ダブルクリックで編集）'}
       >
         <tbody>
           {ALBUM_ROWS.map((r) => {
@@ -286,7 +290,7 @@ export function DraftForm({ draft, base, categories, onChange, onSearch }: Draft
         ref={tracksRef}
         tabIndex={0}
         onKeyDown={trackKeys}
-        aria-label="曲（ダブルクリックで編集）"
+        aria-label={readOnly ? '曲（読み取りだけ）' : '曲（ダブルクリックで編集）'}
       >
         <thead>
           <tr>
@@ -348,7 +352,7 @@ export function DraftForm({ draft, base, categories, onChange, onSearch }: Draft
         </tbody>
       </table>
 
-      <TracklistPaste draft={draft} onApply={onChange} />
+      {!readOnly && <TracklistPaste draft={draft} onApply={onChange} />}
     </div>
   )
 }

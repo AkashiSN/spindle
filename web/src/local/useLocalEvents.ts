@@ -1,5 +1,5 @@
-// ローカル画面の SSE（GET /api/local/events）。event 名は drive / disc / draft_saved / progress と、
-// 遅れて落とした出来事があったときの resync（data は `{}`）。
+// ローカル画面の SSE（GET /api/local/events）。event 名は drive / disc / draft_saved / progress / send /
+// send_changed と、遅れて落とした出来事があったときの resync（data は `{}`）。
 //
 // EventSource は 401 を見せないので、onerror で /api/local/status を 1 回呼ぶ（401 なら apiFetch が
 // onUnauthorized で知らせる）。そのうえで 3 秒後に繋ぎ直す。繋がるたびに（最初も）resync と同じ扱いで
@@ -7,7 +7,7 @@
 
 import { useEffect, useRef } from 'react'
 import { apiFetch } from '../api/client'
-import type { DiscSummary, DriveView } from './api'
+import type { DiscSummary, DriveView, SendView } from './api'
 import type { RipProgress } from '../lib/cdRip'
 
 export interface LocalEventHandlers {
@@ -15,6 +15,10 @@ export interface LocalEventHandlers {
   onDisc: (d: DiscSummary) => void
   onDraftSaved: (id: string, rev: number) => void
   onProgress: (disc: string, p: RipProgress) => void
+  /** 送信の待ち行列の進み具合 */
+  onSend: (v: SendView) => void
+  /** 盤の送信の状態が変わった（状態を持たない。その盤を取り直す） */
+  onSendChanged: (id: string) => void
   /** 出来事を落とした・繋がった。一覧・開いている盤・ドライブを取り直す */
   onResync: () => void
 }
@@ -65,6 +69,17 @@ export function useLocalEvents(enabled: boolean, handlers: LocalEventHandlers): 
         const d = parse(e)
         if (d && typeof d.disc === 'string' && d.progress != null)
           ref.current.onProgress(d.disc, d.progress as RipProgress)
+      })
+      src.addEventListener('send', (e) => {
+        const d = parse(e)
+        if (d && Array.isArray(d.queued)) {
+          const { type: _type, ...v } = d
+          ref.current.onSend(v as unknown as SendView)
+        }
+      })
+      src.addEventListener('send_changed', (e) => {
+        const d = parse(e)
+        if (d && typeof d.id === 'string') ref.current.onSendChanged(d.id)
       })
       src.addEventListener('resync', () => ref.current.onResync())
       src.onerror = () => {

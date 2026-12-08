@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { DiscSummary, RipState } from '../api'
+import type { DiscSummary, RipState, SendPhase } from '../api'
 import {
   discErrorMessage,
   discSections,
@@ -32,7 +32,7 @@ describe('discErrorMessage', () => {
   })
 })
 
-function disc(id: string, state: RipState): DiscSummary {
+function disc(id: string, state: RipState, phase?: SendPhase): DiscSummary {
   return {
     id,
     rip_id: 'r',
@@ -44,6 +44,20 @@ function disc(id: string, state: RipState): DiscSummary {
     album_artist: 'B',
     track_count: 3,
     bytes: 0,
+    send:
+      phase == null
+        ? null
+        : {
+            phase,
+            failure: null,
+            server_state: null,
+            bytes_sent: 0,
+            bytes_total: 0,
+            draft_dirty: false,
+            server_edited: false,
+            can_resend: false,
+            record_gone: false,
+          },
   }
 }
 
@@ -85,6 +99,19 @@ describe('discSections', () => {
     expect(s.ripping.map((d) => d.id)).toEqual(['1', '4'])
     expect(s.unsent.map((d) => d.id)).toEqual(['2', '7'])
     expect(s.failed.map((d) => d.id)).toEqual(['3', '5', '6'])
+    expect(s.sent).toEqual([])
+  })
+  it('送信済みはサーバに届いた盤だけ。止めた・失敗・送信中は未送信に残す', () => {
+    const s = discSections([
+      disc('1', 'done', 'sent'),
+      disc('2', 'done', 'paused'),
+      disc('3', 'done', 'failed'),
+      disc('4', 'done', 'sending'),
+      disc('5', 'done', 'queued'),
+      disc('6', 'done'),
+    ])
+    expect(s.sent.map((d) => d.id)).toEqual(['1'])
+    expect(s.unsent.map((d) => d.id)).toEqual(['2', '3', '4', '5', '6'])
   })
 })
 

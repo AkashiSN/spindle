@@ -41,13 +41,22 @@ export function verdictMark(v: DiscVerdict | null): string {
 
 export const EDGE_NOTE = '照合が及ぶのは各トラックの先頭・末尾の端を除く範囲です（AccurateRip / CTDB の仕組み）'
 
-/** 左の一覧の区分。計画 5 で「送信済み」を足す */
+/**
+ * 左の一覧の区分。送信済み（`sent`）はサーバに届いた盤だけ。送信を待つ・送っている・止めた・失敗した盤は
+ * 未送信（`unsent`）に残して状態を出す
+ */
 export function discSections(discs: DiscSummary[]): {
   ripping: DiscSummary[]
   unsent: DiscSummary[]
+  sent: DiscSummary[]
   failed: DiscSummary[]
 } {
-  const out = { ripping: [] as DiscSummary[], unsent: [] as DiscSummary[], failed: [] as DiscSummary[] }
+  const out = {
+    ripping: [] as DiscSummary[],
+    unsent: [] as DiscSummary[],
+    sent: [] as DiscSummary[],
+    failed: [] as DiscSummary[],
+  }
   for (const d of discs) {
     switch (d.state) {
       case 'reading':
@@ -55,7 +64,8 @@ export function discSections(discs: DiscSummary[]): {
         out.ripping.push(d)
         break
       case 'done':
-        out.unsent.push(d)
+        if (d.send?.phase === 'sent') out.sent.push(d)
+        else out.unsent.push(d)
         break
       case 'failed':
       case 'interrupted':
