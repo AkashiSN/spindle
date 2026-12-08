@@ -255,6 +255,11 @@ impl StagingStore {
         }
     }
 
+    /// ステージングの置き場（`<state_dir>/rips`）。まだ無いこともある
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn disc_dir(&self, id: &DiscId) -> PathBuf {
         self.root.join(id.as_str())
     }
