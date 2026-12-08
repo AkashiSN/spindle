@@ -32,6 +32,11 @@
 11. **1 チャンクは 8 MiB**（32 MiB 以下の範囲で、弱い回線での 1 要求の時間を短くする）。回線の失敗は 1 チャンクにつき 2・5・10 秒おいて 3 回まで自動でやり直し、それでも駄目なら止めて「続きから送る」を出す
 12. **画面を開いたときの状態の問い合わせは黙って行う**（Access のログインが要っても小窓を出さず「状態を確かめるにはログインが必要です」とだけ出す）。「状態を更新」ボタンでも問い合わせる
 
+実行前の点検で見つかった、利用者の判断待ち（計画には反映していない。計画のままで進める）:
+
+13. **controller が決定（朝に利用者確認）**: agent は最後に確かめた状態が配置済み・承認済みの盤を「サーバに記録がありません」に下げず、その状態のまま「（サーバの記録は整理済み）」を添えて出し、送り直しを出さない（Task 11・12・13）。元の懸念: 10 の受信記録の GC の後は問い合わせが「サーバに記録がありません」（`can_resend: true`）になるので、計画 6 で Mac のステージングが消えるまでの間、Library に配置済みの盤にも「送り直す」が出る（押すと同じ盤がもう一度 Inbox に入る）。代案: agent は前回の状態が配置済み・承認済みなら「記録がありません」に下げない／配置済みの世代の受信記録は消さない
+14. **controller が決定（朝に利用者確認）**: 設計 §5 の「全部を送る」は、モックアップの決定どおりボタンは「選んだものを送信」だけにし、未送信の節の見出しに「すべて選ぶ」のチェックを置く（全部を送るのは 2 回の操作。Task 13）
+
 ## Global Constraints
 
 - CLAUDE.md の規約（計画 4 と同じ）: `unwrap` / `expect` / `panic!` を非テストで使わない。外部プロセスはタイムアウト・終了コード・stderr。ファイルは root の dirfd から（本体は `RootDir` の `open_*` / `rename_noreplace` / `create_dir_all`）。`String` で結合しない。時刻は epoch 秒。ユーザ向けの文は日本語
@@ -68,7 +73,7 @@
 - Test: `spindle-cd/src/sendproto.rs` の tests
 
 **Interfaces:**
-- Produces（serde は snake_case。サーバと agent が同じ型を使う）:
+- Produces（serde は snake_case。サーバと agent が同じ型を使う。agent の `DiscRecord`・`DiscSummary` が `PartialEq, Eq` を derive するので、どの型も `Debug, Clone, PartialEq, Eq, Serialize, Deserialize` を derive し、f64 を持たない）:
   - `pub const SERVER_CHUNK_MAX: usize = 32 << 20`、`pub const AGENT_CHUNK: usize = 8 << 20`
   - `pub fn is_rip_id(s: &str) -> bool`（32 桁の小文字 16 進）
   - `pub struct ManifestFile { pub name: String, pub size: u64, pub sha256: String, pub pcm_md5: String, pub samples: u64 }`
@@ -83,7 +88,7 @@
   - `pub struct RipStatus { pub rip_id: String, pub state: ServerRipState, pub generation: Option<u32>, pub files: Vec<FileProgress>, pub inbox: Option<InboxRef>, pub draft: Option<DraftState>, pub can_resend: bool }`
   - `pub struct ChunkResponse { pub received: u64, pub complete: bool, pub verify: FileVerify }`
   - `pub struct Companions { pub log: String, pub cue: String, pub toc: String }`（本文）
-  - `pub struct PublishRequest { pub generation: u32, pub rip: RipEntry, pub category: Option<String>, pub draft: DiscMetadata, pub draft_sha256: String, pub companions: Companions }`
+  - `pub struct PublishRequest { pub generation: u32, pub rip: RipEntry, pub draft: DiscMetadata, pub draft_sha256: String, pub companions: Companions }`（件の category は `draft.category`。別の欄で二重に持たない）
   - `pub struct DraftUpdate { pub base_rev: u64, pub draft: DiscMetadata, pub draft_sha256: String }`、`pub struct DraftUpdated { pub rev: u64 }`
   - `pub struct StatusBatchRequest { pub rip_ids: Vec<String> }`（200 件まで）、`pub struct StatusBatchResponse { pub rips: Vec<RipStatus> }`
   - `pub fn draft_sha256(d: &DiscMetadata) -> String`（`serde_json::to_vec` の sha256。欄の順は構造体で決まる）
@@ -115,15 +120,16 @@
 - Produces:
   - `pub const RECEIPT_PREFIX: &str = ".spindle-macrip-"`、`pub const RECEIPT_NAME: &str = "rip.json"`
   - `pub struct Receipt { pub version: u32, pub rip_id: String, pub device_uuid: String, pub content_sha256: String, pub created_at: i64, pub updated_at: i64, pub generations: Vec<Generation>, pub gone_at: Option<i64> }`
-  - `pub struct Generation { pub generation: u32, pub created_at: i64, pub updated_at: i64, pub manifest: RipManifest, pub files: Vec<FileRecord>, pub publishing_to: Option<String>, pub published: Option<Published>, pub rejected_at: Option<i64>, pub abandoned_at: Option<i64> }`（`FileRecord` は Task 3。`rejected_at` は公開した件がサーバで却下・破棄要求されたことの記録（Task 5）。再開で消す）、`pub struct Published { pub rel_dir: String, pub published_at: i64 }`
+  - `pub enum FileState { Receiving, Complete, Verifying, Verified, Resetting { reason: String }, Failed { reason: String } }`、`pub struct FileRecord { pub name: String, pub state: FileState }`（型はここ `receipt.rs` で定義する。遷移と復旧の規則は Task 3）
+  - `pub struct Generation { pub generation: u32, pub created_at: i64, pub updated_at: i64, pub manifest: RipManifest, pub files: Vec<FileRecord>, pub publishing_to: Option<String>, pub published: Option<Published>, pub rejected_at: Option<i64>, pub abandoned_at: Option<i64> }`（`rejected_at` は公開した件がサーバで却下・破棄要求されたことの記録（Task 5）。再開で消す）、`pub struct Published { pub rel_dir: String, pub published_at: i64 }`
   - `#[derive(Clone, Default)] pub struct MacRipLocks`（rip_id ごとの `Arc<Mutex<()>>` の表。`UploadLocks` と同じ作り。std の Mutex なので `spawn_blocking` の中で取る）
   - `pub fn receipt_dir(rip_id: &str) -> Result<RelPath, MacRipError>`（`is_rip_id` を通したものだけ）、`pub fn generation_dir(rip_id: &str, g: u32) -> Result<RelPath, MacRipError>`
   - `pub fn read_receipt(inbox: &RootDir, rip_id: &str) -> Result<Option<Receipt>, MacRipError>`、`pub fn with_receipt<T>(inbox: &RootDir, locks: &MacRipLocks, rip_id: &str, f: impl FnOnce(&mut Option<Receipt>) -> Result<T, MacRipError>) -> Result<T, MacRipError>`（鍵の中で読み、変われば tmp + rename + fsync で書く）
   - `pub enum MacRipError`（thiserror。`BadRequest(String)`・`Owner`・`ContentMismatch`・`StillInInbox`・`AlreadyPlaced`・`Generation`・`Offset { received: u64 }`・`TooLarge(String)`・`NoSpace`・`NotComplete`・`Uncertain`・`NotPublished`・`Fs(FsError)`・`Io`・`Json`）。API の写像は Task 6
   - `pub enum Placement { Pending, Approved, Placed, Discarded, Unconfirmed }`（最新の公開済みの世代の今の状態。Task 5 の `published_state` が作る）
-  - `pub fn validate_manifest(m: &RipManifest, cfg: &UploadConfig) -> Result<Toc, MacRipError>`（`is_rip_id`、TOC が読める、ファイル数 = 音声トラック数、名前 = `track_file_names`、`samples[i]` = TOC のトラック長、`content_sha256` を計算し直して一致、1 ファイル ≤ `max_file_bytes`、合計 ≤ `max_upload_bytes`、sha256 / pcm_md5 が 16 進）
+  - `pub fn validate_manifest(m: &RipManifest, cfg: &UploadConfig) -> Result<Toc, MacRipError>`（`is_rip_id`、TOC が読める、ファイル数 = 音声トラック数、名前 = `spindle_cd::encode::track_file_names`、`samples[i]` = TOC のトラック長、`content_sha256` を計算し直して一致、1 ファイル ≤ `max_file_bytes`、合計 ≤ `max_upload_bytes`、sha256 / pcm_md5 が 16 進）
   - `pub enum BeginDecision { Create, Resume { generation: u32 }, Existing, NewGeneration { generation: u32 } }`
-  - `pub fn decide_begin(existing: Option<&Receipt>, req: &BeginRequest, device_uuid: &str, placement: Option<Placement>) -> Result<BeginDecision, MacRipError>`
+  - `pub fn decide_begin(existing: Option<&Receipt>, req: &BeginRequest, device_uuid: &str, placement: Option<Placement>) -> Result<BeginDecision, MacRipError>`（純粋関数。`placement` は呼び出し側（Task 3 の `begin`）が**受信記録の鍵の中で**、最新の世代が公開済みのときだけ算出して渡す。鍵の外で算出すると、算出と鍵の間に再開（rejected → pending）が入ったとき古い `Discarded` で新しい世代を作り、Inbox に同じ盤が 2 件できる）
 
 再送の状態機械（`decide_begin`。設計 §5 codex 指摘 5）:
 
@@ -155,8 +161,8 @@ Inbox の行の 24 時間後の消滅・DB の全損では `placement` が Task 
 
 **Files:**
 - Create: `src/import/macrip/receive.rs`、`src/import/macrip/verify.rs`、`src/import/macrip/verifier.rs`
-- Modify: `src/main.rs`（照合係を 1 つ作り API と共有する。起動時に受信記録を一巡し、照合待ちを積む）
 - Test: `tests/macrip_receive.rs`
+- （照合係を 1 つ作って API と共有し、起動時に `sweep` する `src/main.rs` の配線は Task 6。置き場の `MacRipState` がそこでそろうため）
 
 **ファイルの状態**（`Generation.files` に永続化する）:
 
@@ -181,8 +187,8 @@ Failed     照合が通らなかった（reason を持つ）。.part は長さ 0
 **Interfaces:**
 - Consumes: Task 2、`crate::media::fingerprint::{decode_s16, flac_streaminfo}`、`RootDir::{create_truncate, open_append, rename_noreplace, free_bytes}`
 - Produces:
-  - `pub enum FileState { Receiving, Complete, Verifying, Verified, Resetting { reason: String }, Failed { reason: String } }`、`pub struct FileRecord { pub name: String, pub state: FileState }`（Task 2 の `Generation.files`）
-  - `pub fn begin(inbox: &RootDir, locks: &MacRipLocks, cfg: &UploadConfig, device_uuid: &str, req: &BeginRequest, placement: Option<Placement>, now: i64) -> Result<BeginOutcome, MacRipError>`（`validate_manifest` → 鍵の中で `decide_begin` → 世代を作る。`Create` / `Resume` / `NewGeneration` のときは空き容量を見る: `free_bytes` が「残りのバイト数 + 256 MiB」未満なら `NoSpace`）。`pub enum BeginOutcome { Receiving { generation: u32 }, Existing }`
+  - （`FileState` / `FileRecord` の型は Task 2 の `receipt.rs`。ここは遷移と復旧）
+  - `pub fn begin(inbox: &RootDir, locks: &MacRipLocks, cfg: &UploadConfig, device_uuid: &str, req: &BeginRequest, placement: &dyn Fn(&Generation) -> Result<Placement, MacRipError>, now: i64) -> Result<BeginOutcome, MacRipError>`（`validate_manifest` → 鍵の中で、最新の世代が公開済みのときだけ `placement` を呼び（API 層は `db.read` を `Handle::block_on` で待つ閉包を渡す。鍵 → DB の順序）→ `decide_begin` → 世代を作る。`Create` / `Resume` / `NewGeneration` のときは空き容量を見る: `free_bytes` が「残りのバイト数 + 256 MiB」未満なら `NoSpace`）。`pub enum BeginOutcome { Receiving { generation: u32 }, Existing }`
   - `pub fn receive_chunk(inbox: &RootDir, locks: &MacRipLocks, device_uuid: &str, rip_id: &str, generation: u32, name: &str, offset: u64, bytes: &[u8], now: i64, fault: &dyn Fn(ChunkStep) -> bool) -> Result<(ChunkResponse, Option<VerifyTicket>), MacRipError>`（鍵の中で最初に `receipt.device_uuid == device_uuid` を確かめ、違えば何も書かずに `Owner`。ファイルが Complete になったら `VerifyTicket` を返し、API 層が照合係に渡す）
   - `pub fn repair_files(inbox: &RootDir, g: &mut Generation) -> Result<Vec<VerifyTicket>, MacRipError>`（上の復旧規則。鍵の中で呼ぶ）
   - `pub fn file_progress(inbox: &RootDir, g: &Generation) -> Result<Vec<FileProgress>, MacRipError>`（Receiving と Failed は .part の実際の大きさ（無ければ 0。Failed は通常 0）。Complete / Verifying / Verified は `received = size`（公開でタグを書くと大きさが変わるので大きさは見ない）。`repair_files` の後に呼ぶので Resetting は答えに出ない）
@@ -243,6 +249,7 @@ fn crash_during_failure_reset_recovers_to_failed() {
 #[test] fn resend_during_verification_discards_stale_result() { /* Verifying 中に offset 0 で送り直す → 古い照合の結果は書かれない */ }
 #[test] fn other_device_cannot_write_chunks() { /* 別の device_uuid で offset 0 の PUT → Owner、.part の中身と大きさは変わらない */ }
 #[test] fn begin_refuses_when_inbox_lacks_space() { /* free_bytes を差し替えられる形の begin_with で NoSpace */ }
+#[test] fn begin_evaluates_placement_inside_lock() { /* placement の閉包が呼ばれている間、同じ rip_id の with_receipt は待たされる（別スレッドで確かめる）。受信中の世代では閉包を呼ばない */ }
 #[test] fn oversized_chunk_is_too_large() { }
 ```
 
@@ -261,10 +268,10 @@ fn crash_during_failure_reset_recovers_to_failed() {
 - Test: `tests/macrip_publish.rs`
 
 **Interfaces:**
-- Consumes: Task 2・3、`crate::cd::place::{inbox_dir, track_file_names}`、`crate::domain::tags::{write_flac_tags, TransferTags}`、`spindle_cd::riplog::companion_names`、`RipEntryExt::check`、`new_inbox_job`
+- Consumes: Task 2・3、`crate::cd::place::inbox_dir`（`Result<RelPath, PlaceError>`）、`spindle_cd::encode::track_file_names`、`crate::domain::tags::{write_flac_tags, TransferTags}`、`spindle_cd::riplog::companion_names`、`RipEntryExt::check`、`new_inbox_job`
 - Produces:
-  - `pub struct MacEntry { pub rip_id: String, pub generation: u32, pub device_uuid: String, pub draft: DiscMetadata, pub draft_rev: u64, pub draft_sha256: String }`
-  - `pub fn mac_inbox_dir(toc: &Toc, meta: &DiscMetadata, attempt: u32) -> Result<RelPath, MacRipError>`（`attempt == 1` は `inbox_dir` のまま、2〜9 は最後の要素に ` (<attempt>)`）
+  - `pub struct MacEntry { pub rip_id: String, pub generation: u32, pub device_uuid: String, pub draft: DiscMetadata, pub draft_rev: u64, pub draft_sha256: String }`（`Sidecar` に合わせ `Debug, Clone, PartialEq, Eq, Serialize, Deserialize`）
+  - `pub fn mac_inbox_dir(toc: &Toc, meta: &DiscMetadata, attempt: u32) -> Result<RelPath, MacRipError>`（`attempt == 1` は `inbox_dir` のまま、2〜9 は最後の要素に ` (<attempt>)`。`meta` は `place_disc` と同じく `with_placeholder_titles()` を通したもの）
   - `pub fn publish_generation(inbox: &RootDir, locks: &MacRipLocks, rip_id: &str, device_uuid: &str /* 鍵の中で受信記録と照合。違えば Owner */, req: &PublishRequest, now: i64, fault: &dyn Fn(PublishStep) -> bool) -> Result<PublishOutcome, MacRipError>`、`pub enum PublishOutcome { Published { rel_dir: RelPath }, AlreadyPublished { rel_dir: RelPath } }`、`pub enum PublishStep { AfterTags, AfterRename }`
   - API 層が `PublishOutcome` の後に `jobs.enqueue(new_inbox_job())` を呼ぶ（`Duplicate` も成功）
 
@@ -278,9 +285,9 @@ fn crash_during_failure_reset_recovers_to_failed() {
     req.rip.files == マニフェストの名前、req.rip.log == companion_names(draft.disc_no, draft.disc_count).log、
     req.rip.report.origin が Some(RipOrigin::Mac)、req.draft.validate(toc)、draft_sha256(req.draft) == req.draft_sha256
  2. g<N> の中で: 各 NN.flac に draft.with_placeholder_titles().tags_for(toc, i) を write_flac_tags（同じ値を書き直しても同じ）→ sync
-    同梱ファイル（companion_names の名前で cue / toc / log の本文）→ サイドカー Sidecar { category, rip: Some(req.rip),
-    mac: Some(MacEntry { draft: req.draft, draft_rev: 1, draft_sha256, .. }) }（Sidecar::write）→ fsync_dir
- 3. attempt = 1..=9: publishing_to = mac_inbox_dir(.., attempt) を rip.json に書く → rename_noreplace(g<N>, それ)。Exists なら次の attempt
+    同梱ファイル（companion_names の名前で cue / toc / log の本文）→ サイドカー Sidecar { category: req.draft.category, rip: Some(req.rip),
+    mac: Some(MacEntry { draft: req.draft, draft_rev: 1, draft_sha256, .. }), ..Default::default() }（Sidecar::write）→ fsync_dir
+ 3. create_dir_all(CD)（rename の宛先の親）→ attempt = 1..=9: publishing_to = mac_inbox_dir(.., attempt) を rip.json に書く → rename_noreplace(g<N>, それ)。Exists なら次の attempt
     （9 まで駄目なら BadRequest「Inbox に同じ名前の取り込みが 9 件あります」）→ 親と Inbox 直下の fsync → published を記録
 ```
 
@@ -322,7 +329,7 @@ fn publish_retry_after_crash_returns_existing() {
 
 **Files:**
 - Create: `src/import/macrip/status.rs`
-- Modify: `src/db/inbox.rs`（`pub fn active_md5_count(conn: &Connection, md5s: &[[u8; 16]]) -> Result<usize>`。`?` を個数分並べたバインドで、`missing_since IS NULL` の active なトラックの異なる `audio_md5` の数）、`src/api/inbox.rs`（件のサイドカーに `mac` があれば、`reject` / `discard` / `reopen` / `undiscard` を `with_rejection_lock` の中で行う: 却下・破棄の要求は DB の遷移が成功した後に `note_rejection(.., true)`、再開・破棄の取り消しは DB の遷移の前に `note_rejection(.., false)`）
+- Modify: `src/db/inbox.rs`（`pub fn active_md5_count(conn: &Connection, md5s: &[[u8; 16]]) -> Result<usize>`。`?` を個数分並べたバインドで、`missing_since IS NULL` の active なトラックの異なる `audio_md5` の数）、`src/api/inbox.rs`（件のサイドカーに `mac` があれば、`reject` / `discard` / `reopen` を `with_rejection_lock` の中で行う: 却下・破棄の要求は DB の遷移が成功した後に `note_rejection(.., true)`、再開は DB の遷移の前に `note_rejection(.., false)`。**破棄の取り消し（`undiscard`）は行を rejected に戻すだけなので受信記録に触れない**（`rejected_at` を消すと「最後に確定した操作が却下 ⇔ rejected_at」が崩れる）。件の `rel_dir` と `mac.rip_id` を知るための DB とサイドカーの読みは鍵の前に行ってよく、遷移そのものは鍵の中の CAS）、`src/api/state.rs`（`AppState` に `macrip: Option<Arc<MacRipState>>`、`pub struct MacRipState { pub locks: MacRipLocks, pub cfg: UploadConfig }`、`AppState::new` は None、`pub fn with_macrip(self, locks: MacRipLocks, cfg: UploadConfig) -> Self`（`with_uploads` と同じ形）。Task 6 が照合係を足し main で配線する。`macrip` が None なら却下・再開は今のまま受信記録に触れない）
 - Test: `tests/macrip_status.rs`
 
 **Interfaces:**
@@ -353,7 +360,7 @@ fn publish_retry_after_crash_returns_existing() {
 draft（PendingApproval のとき）= { rev: サイドカーの mac.draft_rev, sha256: mac.draft_sha256, server_edited: 行の draft が Some }
 ```
 
-- [ ] **Step 1: 失敗するテストを書く** — `status_unknown_without_receipt`、`status_pending_after_publish_before_scan`、`status_follows_inbox_row_states`（pending → approved → placed → rejected を行で作る）、`status_placed_after_row_expiry_uses_library_md5`（行を消し・ディレクトリを消し・tracks に同じ `audio_md5` の active 行 → Placed）、`status_survives_db_loss`（新しい `:memory:` DB にマイグレーションだけ → 公開済みでディレクトリがあれば PendingApproval、無く Library の行も無ければ Unconfirmed（Discarded にしない）、`rejected_at` のある受信記録なら Discarded。受信記録はそのまま）、`reject_and_reopen_record_rejection_in_receipt`（API の却下 → `rejected_at` が入る、再開 → 消える。再開は DB の遷移の前に消す）、`reopen_and_status_backfill_do_not_interleave`（再開の「rejected_at を消す」と「DB を pending にする」の間で状態の問い合わせを走らせる（再開側に障害注入の待ちを入れ、別スレッドで問い合わせ）→ 問い合わせは再開が終わるまで待ち、終わった後の受信記録に rejected_at は無く、状態は PendingApproval。`resend: true` は StillInInbox）、`rejected_dir_kept_survives_db_loss_before_and_after_scan`（却下してディレクトリは残したまま新しい DB → 走査の前（行なし）も後（行が pending で作り直される）も Discarded、`resend: true` で新しい世代が ` (2)` 付きで公開できる）、`status_discard_pending_is_discarded_with_timestamp`、`server_edited_when_row_has_saved_draft`
+- [ ] **Step 1: 失敗するテストを書く** — `status_unknown_without_receipt`、`status_pending_after_publish_before_scan`、`status_follows_inbox_row_states`（pending → approved → placed → rejected を行で作る）、`status_placed_after_row_expiry_uses_library_md5`（行を消し・ディレクトリを消し・tracks に同じ `audio_md5` の active 行 → Placed）、`status_survives_db_loss`（新しい `:memory:` DB にマイグレーションだけ → 公開済みでディレクトリがあれば PendingApproval、無く Library の行も無ければ Unconfirmed（Discarded にしない）、`rejected_at` のある受信記録なら Discarded。受信記録はそのまま）、`reject_and_reopen_record_rejection_in_receipt`（API の却下 → `rejected_at` が入る、再開 → 消える。再開は DB の遷移の前に消す）、`undiscard_keeps_rejected_at`（却下 → 破棄の要求 → 取り消し → `rejected_at` は残り、状態は Discarded のまま）、`reopen_and_status_backfill_do_not_interleave`（再開の「rejected_at を消す」と「DB を pending にする」の間で状態の問い合わせを走らせる（再開側に障害注入の待ちを入れ、別スレッドで問い合わせ）→ 問い合わせは再開が終わるまで待ち、終わった後の受信記録に rejected_at は無く、状態は PendingApproval。`resend: true` は StillInInbox）、`rejected_dir_kept_survives_db_loss_before_and_after_scan`（却下してディレクトリは残したまま新しい DB → 走査の前（行なし）も後（行が pending で作り直される）も Discarded、`resend: true` で新しい世代が ` (2)` 付きで公開できる）、`status_discard_pending_is_discarded_with_timestamp`、`server_edited_when_row_has_saved_draft`
 - [ ] **Step 2: 落ちることを確かめる** — Linux（Docker）: `cargo test --test macrip_status`
 - [ ] **Step 3: 実装する**
 - [ ] **Step 4: 通す**（同じコマンド）
@@ -365,7 +372,7 @@ draft（PendingApproval のとき）= { rev: サイドカーの mac.draft_rev, s
 
 **Files:**
 - Create: `src/api/agent_rips.rs`
-- Modify: `src/api/agent.rs`（`router` にルートを足す）、`src/api/state.rs`（`AppState` に `macrip: Option<Arc<MacRipState>>`。`pub struct MacRipState { pub locks: MacRipLocks, pub cfg: UploadConfig }`。`inbox` が無ければ 503 `inbox_unavailable`）、`src/main.rs`（`MacRipLocks` を 1 つ作り API と GC（Task 8）で共有）
+- Modify: `src/api/agent.rs`（`router` にルートを足す）、`src/api/state.rs`（Task 5 の `MacRipState` に `pub verifier: MacRipVerifier` を足し、`with_macrip` も受ける。`inbox` か `macrip` が無ければ 503 `inbox_unavailable`）、`src/main.rs`（`MacRipLocks` を 1 つ作り API と GC（Task 8）で共有。Task 3 の照合係を 1 つ作って `MacRipState` に置き、起動時に `verifier.sweep()` を 1 回回す）
 - Test: `tests/agent_rips_api.rs`（`tests/agent_api.rs` の pair と Bearer の補助を使う）
 
 **Interfaces:**
@@ -378,16 +385,20 @@ PUT  /api/agent/rips/{rip_id}/g/{generation}/files/{name}?offset=N   本文は�
                                                         （DefaultBodyLimit::max(upload::CHUNK_LIMIT)）
 POST /api/agent/rips/{rip_id}/publish                   PublishRequest → 200 RipStatus（PendingApproval）。公開の後に inbox ジョブを投入
 GET  /api/agent/rips/{rip_id}                           → 200 RipStatus（記録が無くても 200 Unknown）
-POST /api/agent/rips/status                             StatusBatchRequest → 200 StatusBatchResponse（読み取りだけ。201 件以上は 400）
+POST /api/agent/rips/status                             StatusBatchRequest → 200 StatusBatchResponse（201 件以上は 400。他の端末の rip_id を
+                                                        1 つでも含めば一括ごと 403 rip_owner。受信記録が無いものは Unknown。
+                                                        repair_files は通すので受信記録を書きうる）
 PUT  /api/agent/rips/{rip_id}/draft                     DraftUpdate → 200 DraftUpdated（Task 7）
 ```
 
   - 誤りの写像（本文は既存の `error_response_with_message` の形 `{ error, message }`）: `BadRequest` 400 `bad_request`・`Owner` 403 `rip_owner`・`ContentMismatch` 409 `rip_content_mismatch`・`StillInInbox` 409 `still_in_inbox`・`AlreadyPlaced` 409 `already_placed`・`Generation` 409 `generation`・`Offset` 409 `offset`（本文に `received`）・`NotComplete` 409 `not_complete`・`NotPublished` 409 `not_published`・`Uncertain` 409 `uncertain`（「サーバで確かめられないので送り直せません」）・`TooLarge` 413 `too_large`・`NoSpace` 507 `no_space`。照合の失敗は誤りの応答にせず、状態の `files[].verify` に `failed` で出す
   - **すべての経路**（begin・チャンク・公開・問い合わせ・下書き）で、受信記録の `device_uuid` が要求の端末（`AgentDevice.uuid`）と違えば 403 `rip_owner`。照合は書き込みと同じ鍵（`with_receipt`）またはトランザクションの中で行い、照合の前に何も書かない（問い合わせも他の端末の取り込みを見せない）
   - チャンクの応答が `Some(VerifyTicket)` なら照合係（Task 3）に渡す。状態の問い合わせ・公開は先に `repair_files` を通し、出た札を照合係に渡す
+  - begin は Task 3 の `begin` に、鍵の中で `published_state`（Task 5）を `db.read` で引く閉包を渡す（鍵の外で算出しない）
+  - `PUT …/draft` の写像は Task 7（`draft_conflict` 409（本文に `rev`）・`server_edited` 409・`not_pending` 409）
   - blocking の処理（鍵・ファイル・デコード）は `spawn_blocking`。状態の算出は `db.read` の中
 
-- [ ] **Step 1: 失敗するテストを書く** — `rips_require_bearer`（無しは 401）、`full_send_creates_inbox_item_and_enqueues_inbox_job`（begin → チャンク → publish → GET が PendingApproval、`jobs` に inbox が queued）、`other_device_cannot_touch_any_route`（別の端末の Bearer で GET・publish・`PUT …/files/01.flac?offset=0`・`PUT …/draft` → どれも 403 rip_owner、受信中のファイルの大きさと中身・サイドカーの mac は変わらない）、`offset_error_carries_received`、`verify_failure_shows_in_status`（壊れたファイル → チャンクは 200、問い合わせの `files[0].verify` が failed）、`last_chunk_returns_before_verification_finishes`（照合係を止めた状態で最後のチャンク → すぐ 200・pending）、`status_batch_rejects_more_than_200`、`chunk_body_over_limit_is_413`
+- [ ] **Step 1: 失敗するテストを書く** — `rips_require_bearer`（無しは 401）、`full_send_creates_inbox_item_and_enqueues_inbox_job`（begin → チャンク → publish → GET が PendingApproval、`jobs` に inbox が queued）、`other_device_cannot_touch_any_route`（別の端末の Bearer で begin（同じ rip_id）・GET・`POST /status`（自分の rip_id と混ぜて）・publish・`PUT …/files/01.flac?offset=0`・`PUT …/draft` → どれも 403 rip_owner、受信中のファイルの大きさと中身・サイドカーの mac は変わらない）、`offset_error_carries_received`、`verify_failure_shows_in_status`（壊れたファイル → チャンクは 200、問い合わせの `files[0].verify` が failed）、`last_chunk_returns_before_verification_finishes`（照合係を止めた状態で最後のチャンク → すぐ 200・pending）、`status_batch_rejects_more_than_200`、`chunk_body_over_limit_is_413`
 - [ ] **Step 2: 落ちることを確かめる** — Linux（Docker）: `cargo test --test agent_rips_api`
 - [ ] **Step 3: 実装する**
 - [ ] **Step 4: 通す** — 同じコマンドと `cargo test --test agent_api`
@@ -399,7 +410,7 @@ PUT  /api/agent/rips/{rip_id}/draft                     DraftUpdate → 200 Draf
 
 **Files:**
 - Create: `src/import/macrip/draft.rs`
-- Modify: `src/import/inbox.rs`（`propose` で `apply_mac_draft` を重ねる）、`src/api/inbox.rs`（`approve` に `Query<ApproveQuery>`、`ItemView` に `mac_rip`）、`src/api/agent_rips.rs`（`PUT …/draft`）
+- Modify: `src/import/inbox.rs`（`propose` で `apply_mac_draft` を重ねる。位置は CAA の画像の初期値の後・`item.draft` の `merge_saved` の前（保存済みの下書きが勝つ））、`src/api/inbox.rs`（`approve` に `Query<ApproveQuery>`、`ItemView` に `mac_rip`）、`src/api/agent_rips.rs`（`PUT …/draft`）
 - Test: `tests/macrip_draft.rs`、既存の `tests/inbox_api.rs` 系（変更なしで通ること）
 
 **実効の下書きの規則**（設計 §3 codex 指摘 3。D-125）:
@@ -411,7 +422,10 @@ PUT  /api/agent/rips/{rip_id}/draft                     DraftUpdate → 200 Draf
 Mac からの更新（PUT …/draft）は受信記録の鍵を持ったまま db.transaction の中で（承認と同じ直列化）:
   受信記録・サイドカーの device_uuid が要求の端末と違う → Owner（403。何も書かない）
   受信記録の最新の世代が公開済みでない → NotPublished（409）
-  件の行が無い・state が pending でない・行の draft が Some → server_edited（409「サーバで編集済み」）
+  件の行が Some で draft が Some → server_edited（409「サーバで編集済み」）
+  件の行が Some で state が pending / failed でない → not_pending（409）
+  件の行が無い: 公開先のディレクトリとサイドカーの mac があれば（公開直後・走査の前）pending で DB の下書き無しとして下へ進む。
+                無ければ not_pending（409）
   サイドカーの mac.draft_sha256 == 要求の draft_sha256 → 200 { rev: 今の版 }（応答が失われた後の同じ内容の再送。冪等）
   mac.draft_rev != base_rev → 409 draft_conflict（本文に今の rev）
   draft.validate(toc) が通らない → 400
@@ -424,7 +438,7 @@ Mac からの更新（PUT …/draft）は受信記録の鍵を持ったまま db
 **Interfaces:**
 - Produces:
   - `pub fn apply_mac_draft(draft: &mut InboxDraft, entry: &RipEntry, mac: &MacEntry, categories: &[(i64, String)], warnings: &mut Vec<String>)`（トラックは `entry.files[i]`（`NN.flac`）と basename で結ぶ。写す欄: `albumartist`・`album`・`date`・`release_id` / `release_group_id`（Some のとき）・`category`（語彙にあれば。無ければ警告「Mac の下書きの category が語彙に無い: <名前>」）・各トラックの `title`（空なら今の値のまま）・`artist`（アルバムアーティストと同じか空なら空 = アルバムアーティスト、`keep_artists = Some(false)`）・`disc_no`・`tags` の `LABEL` / `CATALOGNUMBER` / `BARCODE`（値があれば `Some(vec![値])`、無ければ `None`）。`picture` には触れない（CAA の画像を消さない））
-  - `pub enum DraftOutcome { Updated { rev: u64 }, Same { rev: u64 }, Conflict { rev: u64 }, ServerEdited, NotPublished }`
+  - `pub enum DraftOutcome { Updated { rev: u64 }, Same { rev: u64 }, Conflict { rev: u64 }, ServerEdited, NotPending, NotPublished }`（API: Updated / Same → 200 `{ rev }`、Conflict → 409 `draft_conflict`（本文に `rev`）、ServerEdited → 409 `server_edited`、NotPending → 409 `not_pending`、NotPublished → 409 `not_published`）
   - `pub fn update_mac_draft(conn: &rusqlite::Connection, inbox: &RootDir, device_uuid: &str, receipt: &Receipt, upd: &DraftUpdate) -> Result<DraftOutcome, MacRipError>`（最初に `receipt.device_uuid == device_uuid`（違えば `Owner`、何も書かない）とサイドカーの `mac.device_uuid` も同じであることを確かめる。受信記録は呼び出し側が鍵の中で読んで渡し、鍵を持ったまま `db.transaction` に入る）
   - `ApproveQuery { #[serde(default)] draft_rev: Option<u64> }`、`Approve::DraftConflict` → 409 `draft_conflict`
   - `ItemView.mac_rip: Option<MacRipView>`、`pub struct MacRipView { pub host: String, pub drive: Option<String>, pub draft_rev: u64 }`（サイドカーの `rip.report.origin` と `mac`。`GET /api/inbox`）
@@ -436,7 +450,9 @@ Mac からの更新（PUT …/draft）は受信記録の鍵を持ったまま db
 #[test] fn saved_db_draft_wins_over_mac_draft() { }
 #[test] fn mac_draft_update_bumps_rev() { /* base 1 → Updated { rev: 2 }、サイドカーの mac.draft_rev == 2 */ }
 #[test] fn same_draft_resend_is_idempotent() { /* 同じ sha256 で base 1 のまま再送 → Same { rev: 2 } */ }
-#[test] fn stale_base_rev_is_conflict() { }
+#[test] fn stale_base_rev_is_conflict() { /* Conflict { rev } の rev は今の版 */ }
+#[test] fn update_before_scan_is_accepted() { /* 公開直後で Inbox の行がまだ無い → Updated { rev: 2 }（server_edited にしない）。ディレクトリも無ければ NotPending */ }
+#[test] fn update_after_reject_is_not_pending() { /* 行が rejected で draft が None → NotPending */ }
 #[test] fn other_device_draft_update_is_owner_and_changes_nothing() { /* 別の device_uuid → Owner、サイドカーの mac は同じバイト列のまま */ }
 #[test]
 fn mac_draft_after_server_edit_is_conflict() {
@@ -462,7 +478,7 @@ fn approve_with_stale_draft_rev_is_conflict() {
 
 **Files:**
 - Create: `src/gc/macrip.rs`
-- Modify: `src/gc/mod.rs`（計画と実行に足す。アップロードの GC（`src/gc/upload.rs`）と同じく、計画時の根拠を持ち、消す直前に鍵を取って読み直し、変わっていれば何もしない）
+- Modify: `src/gc/mod.rs`（計画と実行に足す。アップロードの GC（`src/gc/upload.rs`）と同じく、計画時の根拠を持ち、消す直前に鍵を取って読み直し、変わっていれば何もしない。`GcRoots` に `pub macrips: Option<GcMacRips>`（`pub struct GcMacRips { pub locks: MacRipLocks, pub cfg: UploadConfig }`。`GcUploads` と同じ形）、`Plan.macrips: Vec<PlannedMacRip>`、`Summary.macrips: Counts`、`Preview` の区分、`plan` / `execute_all` / `log_summary` に足す。`inbox` か `macrips` が無ければ飛ばす）、`src/main.rs`（`GcRoots` に Task 6 の `MacRipLocks` の clone を渡す）、`GcRoots` を組み立てている既存の試験（`tests/gc*.rs`）に `macrips: None`
 - Test: `tests/gc_macrip.rs`
 
 **Interfaces:**
@@ -490,7 +506,7 @@ Broken      rip.json が無い・壊れている受信記録で、ディレク�
 ### Task 9: サーバの Inbox の「Mac で取り込み」と、承認の版（Web）
 
 **Files:**
-- Modify: `web/src/lib/inbox.ts`（`InboxItem.mac_rip?: MacRipInfo | null`、`export type MacRipInfo = { host: string; drive: string | null; draft_rev: number }`、`export function macRipLabel(m: MacRipInfo | null | undefined): string | null`、下の「編集の基点」の型と関数）、`web/src/lib/inbox.test.ts`、`web/src/hooks/useInbox.ts`（`approve(id, draft, draftRev?: number)` → `/api/inbox/${id}/approve?draft_rev=${draftRev}`）、`web/src/components/InboxView.tsx`（出どころの表示の横に `macRipLabel`。編集中の下書きを `HeldDraft` で持ち、承認には `held.baseRev` を渡す（`item.mac_rip?.draft_rev` は渡さない）。409 `draft_conflict` は既存の `submitError` に本文の message をそのまま出し、「読み込み直す」で `heldReload` する）
+- Modify: `web/src/lib/inbox.ts`（`InboxItem.mac_rip?: MacRipInfo | null`、`export type MacRipInfo = { host: string; drive: string | null; draft_rev: number }`、`export function macRipLabel(m: MacRipInfo | null | undefined): string | null`、下の「編集の基点」の型と関数）、`web/src/lib/inbox.test.ts`、`web/src/hooks/useInbox.ts`（`approve(id, draft, query = '')` → `/api/inbox/${id}/approve${query}`。呼び出し側が `approveQuery(held)` を渡す）、`web/src/components/InboxView.tsx`（出どころの表示の横に `macRipLabel`。今の `draft` / `base` の state を `HeldDraft` 1 つに置き換え、`base !== fresh` のときは `heldOnRefresh`、件のファイルが変わった（今の `filesKey` の分岐）ときは `heldReload` にする。承認には `approveQuery(held)` を渡す（`item.mac_rip?.draft_rev` は渡さない）。409 `draft_conflict` は既存の `submitError` に本文の message をそのまま出し、「読み込み直す」で `heldReload` する）
 
 **編集の基点**（承認の版は、画面の下書きを作った時点の版でなければならない。一覧の取り直しで item だけが新しい版になっても、利用者が持っている編集はその前の版から作ったもの）:
 
@@ -514,7 +530,7 @@ export function approveQuery(held: HeldDraft): string                      // ba
 ### Task 10: agent の送信の通信（`Server` trait）
 
 **Files:**
-- Modify: `agent/src/lib.rs`（`Error::Network(String)`（文は今の `Error::Server` と同じ「spindle との通信に失敗: …」）と `Error::Rip { status: u16, code: String, message: Option<String>, received: Option<u64> }`）、`agent/src/server.rs`（`exchange` の送信の失敗を `Error::Network` に。既存で `Error::Server(_)` を見ている箇所（`exec.rs` の取得のやり直し、`ui/api.rs::map_error`）は `Error::Network(_)` も同じ扱いにする）、`agent/src/server/fake.rs`
+- Modify: `agent/src/lib.rs`（`Error::Network(String)`（文は今の `Error::Server` と同じ「spindle との通信に失敗: …」）と `Error::Rip { status: u16, code: String, message: Option<String>, received: Option<u64>, rev: Option<u64> }`）、`agent/src/server.rs`（`exchange` の送信の失敗を `Error::Network` に。既存で `Error::Server(_)` を見ている箇所（`exec.rs` の取得のやり直し、`ui/api.rs::map_error`）は `Error::Network(_)` も同じ扱いにする）、`agent/src/server/fake.rs`
 - Test: `agent/tests/server.rs`（既存の HTTP の偽物に足す）、`agent/tests/fake_rips.rs`
 
 **Interfaces:**
@@ -524,10 +540,10 @@ export function approveQuery(held: HeldDraft): string                      // ba
   - `fn rip_publish(&self, rip_id: &str, r: &PublishRequest) -> Result<RipStatus>`
   - `fn rip_status(&self, rip_ids: &[String]) -> Result<Vec<RipStatus>>`（200 件ずつに分けて `POST /api/agent/rips/status`）
   - `fn rip_draft(&self, rip_id: &str, u: &DraftUpdate) -> Result<DraftUpdated>`
-  - 4xx / 5xx のうち本文に `error` があるものは `Error::Rip`（`offset` の `received` を載せる）
-  - `FakeServer`: 上の 5 つを持つ受け手（受け取ったバイト・公開・状態・下書きの版を覚える）と、障害注入 `cut_chunk_after(n)`（n 回目のチャンクで `Error::Network`）・`expire_access_after_chunks(n)`（n 回目から `Error::AccessLogin`）・`verify_fail_once(name)`（そのファイルの状態を Failed にし、received を 0 に戻す。本物のサーバと同じ）・`verify_delay(polls)`（そのファイルを n 回の問い合わせの間 Verifying にしておく）・`lose_publish_response()`（公開は行い、応答だけ `Error::Network` にする）・`set_rip_state(rip_id, ServerRipState)`・`set_server_edited(rip_id)`
+  - 4xx / 5xx のうち本文に `error` があるものは `Error::Rip`（`offset` の `received`、`draft_conflict` の `rev` を載せる。`Error::Rip` は `{ status, code, message, received: Option<u64>, rev: Option<u64> }`）
+  - `FakeServer`: 上の 5 つを持つ受け手（受け取ったバイト・公開・状態・下書きの版を覚える）と、障害注入 `cut_chunk_after(n)`（n 回目のチャンクで `Error::Network`）・`expire_access_after_chunks(n)`（n 回目から `Error::AccessLogin`）・`verify_fail_once(name)`（そのファイルの状態を Failed にし、received を 0 に戻す。本物のサーバと同じ）・`verify_delay(polls)`（そのファイルを n 回の問い合わせの間 Verifying にしておく）・`lose_publish_response()`（公開は行い、応答だけ `Error::Network` にする）・`set_rip_state(rip_id, ServerRipState)`・`set_server_edited(rip_id)`・`set_draft(rip_id, rev, sha256)`（Mac の前の送り直しが届いて応答だけ失われた状態を作る。`rip_draft` は本物と同じく `base_rev` が違えば 409 `draft_conflict { rev }`、同じハッシュなら 200）
 
-- [ ] **Step 1: 失敗するテストを書く** — `rip_chunk_sends_offset_and_long_timeout`（偽の HTTP が `?offset=` と本文の長さを受ける）、`offset_conflict_maps_to_rip_error_with_received`、`connect_failure_is_network_error`（閉じたポート → `Error::Network`、文は「spindle との通信に失敗」で始まる）、`access_challenge_on_chunk_is_access_login`（既存の Access の偽物で）、`rip_status_splits_batches_of_200`
+- [ ] **Step 1: 失敗するテストを書く** — `rip_chunk_sends_offset_and_long_timeout`（偽の HTTP が `?offset=` と本文の長さを受ける）、`offset_conflict_maps_to_rip_error_with_received`、`connect_failure_is_network_error`（閉じたポート → `Error::Network`、文は「spindle との通信に失敗」で始まる）、`draft_conflict_carries_rev`、`access_challenge_on_chunk_is_access_login`（既存の Access の偽物で）、`rip_status_splits_batches_of_200`
 - [ ] **Step 2: 落ちることを確かめる** — `cargo test -p spindle-agent --features fake --test server --test fake_rips`
 - [ ] **Step 3: 実装する**
 - [ ] **Step 4: 通す** — 同じコマンドと `cargo test -p spindle-agent --features fake`（既存の sync の試験が変わらず PASS）
@@ -539,17 +555,17 @@ export function approveQuery(held: HeldDraft): string                      // ba
 
 **Files:**
 - Create: `agent/src/send/mod.rs`、`agent/src/send/state.rs`、`agent/src/send/manifest.rs`、`agent/src/send/queue.rs`
-- Modify: `agent/src/rips/store.rs`（`DiscRecord` に `#[serde(default)] pub send: Option<SendState>`。`recover` は `Queued` / `Sending` / `Publishing` を `Paused` にする）
+- Modify: `agent/src/rips/store.rs`（`DiscRecord` に `#[serde(default)] pub send: Option<SendState>`（`RECORD_VERSION` は 1 のまま）。`recover`（`recover_disc`）は `Queued` / `Sending` / `Publishing` を `Paused` にする）、`agent/src/rips/events.rs`（`LocalEvent` に `Send(SendView)` と `SendChanged { id: DiscId }`）、`agent/src/ui/events.rs`（`event_of` の網羅の match に event 名 `send`・`send_changed`）、`agent/src/lib.rs`（`pub mod send;`）
 - Test: `agent/tests/send_queue.rs`
 
 **Interfaces:**
 - Consumes: Task 10、計画 4 の `StagingStore`（disc.json の書き込みは必ず `StagingStore::update`（盤ごとの鍵の中の読み・変更・書き）で行い、吸い出し・再照合の確定と互いの更新を消さない）/ `RipManager::busy_disc()`（吸い出し中か再照合中の盤）/ `DiscRecord` / `DraftFile` / `EventBus` / `sleep::hold` / `RipSidecar`、`spindle_cd::riplog::{render_log, render_cue, render_toc, companion_names}`
 - Produces:
-  - `state.rs`: `pub enum SendPhase { Queued, Sending, Publishing, Sent, Paused, Failed }`、`pub enum FailureKind { Network, AccessLogin, VerifyMismatch, NoSpace, Conflict, Server, NotPaired }`、`pub struct SendFailure { pub kind: FailureKind, pub message: String }`、`pub struct FileHash { pub name: String, pub size: u64, pub mtime_ns: i64, pub sha256: String }`、`pub struct SendState { pub rip_id: String, pub generation: Option<u32>, pub phase: SendPhase, pub failure: Option<SendFailure>, pub resend: bool, pub last_status: Option<RipStatus>, pub checked_at: Option<i64>, pub publish_draft_sha256: Option<String>, pub confirmed_draft: Option<ConfirmedDraft>, pub hashes: Vec<FileHash> }`、`pub struct ConfirmedDraft { pub rev: u64, pub sha256: String }`（**サーバが持っていると答えた**下書きの版とハッシュだけ。`publish_draft_sha256` は公開の要求を送る前に永続化する「送ろうとした下書き」で、届いた証拠にはしない）
+  - `state.rs`: `pub enum SendPhase { Queued, Sending, Publishing, Sent, Paused, Failed }`、`pub enum FailureKind { Network, AccessLogin, VerifyMismatch, NoSpace, Conflict, Server, NotPaired }`、`pub struct SendFailure { pub kind: FailureKind, pub message: String }`、`pub struct FileHash { pub name: String, pub size: u64, pub mtime_ns: i64, pub sha256: String }`、`pub struct SendState { pub rip_id: String, pub generation: Option<u32>, pub phase: SendPhase, pub failure: Option<SendFailure>, pub resend: bool, pub last_status: Option<RipStatus>, pub checked_at: Option<i64>, pub record_gone_at: Option<i64>, pub publish_draft_sha256: Option<String>, pub confirmed_draft: Option<ConfirmedDraft>, pub hashes: Vec<FileHash> }`、`pub struct ConfirmedDraft { pub rev: u64, pub sha256: String }`（**サーバが持っていると答えた**下書きの版とハッシュだけ。`publish_draft_sha256` は公開の要求を送る前に永続化する「送ろうとした下書き」で、届いた証拠にはしない）。どれも `Debug, Clone, PartialEq, Eq, Serialize, Deserialize`（`DiscRecord` が Eq）。`pub fn current_send(r: &DiscRecord) -> Option<&SendState>`（`send.rip_id == r.rip_id` のときだけ Some。再照合の修復で `rip_id` が変わった後の古い送信の状態は無いものとして扱い、enqueue で作り直す）
   - `manifest.rs`: `pub fn build_manifest(store: &StagingStore, r: &DiscRecord, cached: &[FileHash]) -> Result<(RipManifest, Vec<FileHash>)>`（sha256 は大きさと mtime が同じなら覚えた値を使う）、`pub fn build_publish(store: &StagingStore, r: &DiscRecord, d: &DraftFile, generation: u32) -> Result<PublishRequest>`（今の成果物の世代 `a<artifacts>/` の spindle-inbox.json の記録と今の下書きから、同梱ファイルの本文をメモリの上で描いて要求に載せる。ステージングのファイルは書き換えない（計画 4 の世代の規則を崩さない）。`RipEntry.metadata = d.metadata`、`log = companion_names(disc_no, disc_count).log`）
-  - `queue.rs`: `pub struct SendView { pub active: Option<DiscId>, pub queued: Vec<DiscId>, pub done_in_run: usize, pub total_in_run: usize, pub bytes_sent: u64, pub bytes_total: u64, pub bytes_per_sec: Option<f64>, pub eta_secs: Option<u64>, pub blocked: Option<FailureKind> }`、`pub struct SendQueue`、`impl SendQueue { pub fn new(cfg: SendConfig) -> Arc<Self>; pub fn spawn(self: &Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()>; pub fn enqueue(&self, ids: &[DiscId], resend: bool) -> Result<(), SendError>; pub fn stop(&self); pub fn resume(&self, ids: Option<&[DiscId]>) -> Result<(), SendError>; pub fn view(&self) -> SendView; pub async fn wait_idle(&self) }`、`pub struct SendConfig { pub store: Arc<StagingStore>, pub server: Arc<ServerFactory>, pub events: EventBus, pub busy: Arc<dyn Fn() -> Option<DiscId> + Send + Sync>, pub retry_delays: Vec<Duration> }`（`busy` は本番は `RipManager::busy_disc`）（本番は 2・5・10 秒、試験は空。`Server` は blocking で `Send` とは限らないので、1 枚分の通信は `spawn_blocking` の中で factory から作って使う）
-  - `LocalEvent` に `Send(SendView)` を足す
-  - `pub enum SendError { NotDone, Busy, NotFound }`（取り込みが終わっていない盤は `NotDone`、`busy()` が返す盤（吸い出し / 再照合中）は `Busy`。送り始めの直前にも `busy()` を見直す）
+  - `queue.rs`: `pub struct SendView { pub active: Option<DiscId>, pub queued: Vec<DiscId>, pub done_in_run: usize, pub total_in_run: usize, pub bytes_sent: u64, pub bytes_total: u64, pub bytes_per_sec: Option<f64>, pub eta_secs: Option<u64>, pub blocked: Option<FailureKind> }`、`pub struct SendQueue`、`impl SendQueue { pub fn new(cfg: SendConfig) -> Arc<Self>; pub fn spawn(self: &Arc<Self>, shutdown: CancellationToken) -> JoinHandle<()>; pub fn enqueue(&self, ids: &[DiscId], resend: bool) -> Result<(), SendError>; pub fn stop(&self); pub fn resume(&self, ids: Option<&[DiscId]>) -> Result<(), SendError>; pub fn view(&self) -> SendView; pub async fn wait_idle(&self) }`、`pub struct SendConfig { pub store: Arc<StagingStore>, pub server: Arc<ServerFactory>, pub events: EventBus, pub busy: Arc<dyn Fn() -> Option<DiscId> + Send + Sync>, pub retry_delays: Vec<Duration> }`（`ServerFactory` は `agent::ui` の `Box<dyn Fn() -> Result<Box<dyn Server>> + Send + Sync>`。`busy` は本番は `RipManager::busy_disc`（配線は Task 12）。`retry_delays` は本番は 2・5・10 秒、試験は空。`Server` は blocking で `Send` とは限らないので、1 枚分の通信は `spawn_blocking` の中で factory から作って使う）
+  - 出来事: 盤ごとの送信の状態が変わったら（`StagingStore::update` で `send` を書いた後）状態を持たない `LocalEvent::SendChanged { id }` を流す（受け手はその盤を取り直す。計画 4 の `DraftSaved` と同じ理由で、送信の経路は `LocalEvent::Disc` を流さない: 複数の書き手の Disc は順序が逆転しうる）。待ち行列の進み具合は `LocalEvent::Send(SendView)` を待ち行列のタスクだけが流す（1 秒に 1 回まで。相の変わり目は必ず流す）
+  - `pub enum SendError { NotDone, Busy, NotFound, AlreadyPlaced }`（`record_gone_at` のある盤（最後に確かめた状態が配置済み・承認済みで、サーバの受信記録は整理済み。Task 12）は送り直すとサーバで新しい件になり Library にある盤がもう一度 Inbox に入るので、`resend` を問わず `AlreadyPlaced`。取り込みが終わっていない盤は `NotDone`、`busy()` が返す盤（吸い出し / 再照合中）は `Busy`。送り始めの直前にも `busy()` を見直す）
 
 1 枚の送り方:
 
@@ -570,8 +586,12 @@ rip_begin(BeginRequest { manifest, resend }):
                   publish_draft_sha256 でもない）
   既存（PendingApproval / Approved / Placed）→ Sent。confirmed_draft = status.draft（無ければ None のまま）
   Discarded（resend: false）→ Sent のまま last_status に Discarded（画面が「送り直す」を出す）
+  Unconfirmed（resend: false）→ Sent のまま last_status に Unconfirmed（送り直しは出さない）
+誤りの写像（上に書いたもの以外）: Error::Rip の 409（offset 以外。still_in_inbox・already_placed・uncertain・rip_content_mismatch など）→ Failed(Conflict)、
+  本文の message をそのまま。507 → Failed(NoSpace)。403 などほかの Error::Rip・Error::Server → Failed(Server)。
+  Error::Stop（401 = pair し直し・トークンが無い）→ Failed(NotPaired) で待ち行列全体を止める
 止める（stop）: 今のチャンクが返ったところで Paused（「送信を止めました（続きから送れます）」）。Queued は Paused に
-各段で disc.json の send を書き、LocalEvent::Disc / Send を流す
+各段で disc.json の send を StagingStore::update で書き、LocalEvent::SendChanged / Send を流す
 ```
 
 - [ ] **Step 1: 失敗するテストを書く**（`FakeServer` と計画 4 の `rip_disc` で作った Done の盤。`flac` が要るものは `require_flac!`）
@@ -601,6 +621,8 @@ async fn lost_publish_response_keeps_later_edit_dirty() {
 #[test] fn recover_turns_sending_into_paused() { }
 #[tokio::test] async fn busy_disc_is_refused() { /* busy が盤を返す → enqueue は Err(SendError::Busy) */ }
 #[tokio::test] async fn send_state_survives_concurrent_commit() { /* 送信の update と、別スレッドの commit_generation 相当の update が重なっても send と artifacts の両方が残る */ }
+#[tokio::test] async fn stale_send_state_after_rip_id_change_is_reset() { /* send.rip_id と r.rip_id が違う盤 → current_send は None、enqueue は新しい rip_id で作り直して 0 から送る */ }
+#[tokio::test] async fn send_emits_send_changed_not_disc() { /* 1 枚送る間に流れる出来事に LocalEvent::Disc が無く、SendChanged と Send がある */ }
 ```
 
 - [ ] **Step 2: 落ちることを確かめる** — `cargo test -p spindle-agent --features fake --test send_queue`
@@ -614,17 +636,17 @@ async fn lost_publish_response_keeps_later_edit_dirty() {
 
 **Files:**
 - Create: `agent/src/send/status.rs`、`agent/src/ui/send_api.rs`
-- Modify: `agent/src/ui/mod.rs`（`UiState` に `send: Arc<SendQueue>`、ルート）、`agent/src/ui/rips_api.rs`（`DiscSummary` / `DiscDetail` に送信の要約。下書きの PUT と再照合の制限）、`agent/src/rips/events.rs`（`DiscSummary.send: Option<SendSummary>`）
+- Modify: `agent/src/ui/mod.rs`（`UiState` に `send: Arc<SendQueue>`、ルート。`run_ui` で受け取った `server_factory` を `Arc` に包み、SendQueue の `SendConfig.server` と、包み直した Box の `UiState.server_factory` で共有する（既存の呼び出し `(s.server_factory)()` は変えない）。`busy` は `services.rips` があれば `busy_disc`、無ければ常に None。`SendQueue::spawn(shutdown.clone())` を見張りと並べて回す）、`agent/src/ui/rips_api.rs`（下書きの PUT と再照合の制限）、`agent/src/rips/events.rs`（`DiscSummary.send: Option<SendSummary>`。`summary_of` が `current_send` から作る。詳細は `DiscDetail.summary` で同じものを返す）、`UiState` を組み立てる既存の試験（`agent/tests/ui.rs` の `env_with`、`agent/tests/ui_rips.rs` の 3 箇所）に `send` を足す
 - Test: `agent/tests/ui_send.rs`
 
 **Interfaces:**
 - Produces:
-  - `pub struct SendSummary { pub phase: SendPhase, pub failure: Option<SendFailure>, pub server_state: Option<ServerRipState>, pub bytes_sent: u64, pub bytes_total: u64, pub draft_dirty: bool, pub server_edited: bool, pub can_resend: bool }`（`draft_dirty` = 今の下書きの `draft_sha256` != `confirmed_draft.sha256`（`confirmed_draft` が無ければ真））
-  - `status.rs`: `pub fn refresh_status(store: &StagingStore, server: &dyn Server, now: i64) -> Result<RefreshOutcome>`（送ったことのある盤の `rip_id` をまとめて問い合わせ、`last_status` / `checked_at` を `StagingStore::update` で書く）、`pub enum RefreshOutcome { Updated(usize), AccessLogin }`、`pub fn send_draft(store: &StagingStore, server: &dyn Server, id: &DiscId) -> Result<DraftSent>`、`pub enum DraftSent { Sent { rev: u64 }, ServerEdited, NotPending }`（`base_rev` は `confirmed_draft.rev`。成功したら `confirmed_draft` を { 応答の rev, 送った sha256 } に。`draft_conflict` / `server_edited` の 409 は `ServerEdited`）。`refresh_status` は `last_status.draft` があれば `confirmed_draft` をその値に合わせる
+  - `pub struct SendSummary { pub phase: SendPhase, pub failure: Option<SendFailure>, pub server_state: Option<ServerRipState>, pub bytes_sent: u64, pub bytes_total: u64, pub draft_dirty: bool, pub server_edited: bool, pub can_resend: bool, pub record_gone: bool }`（`current_send(r)` が None なら要約も None。`draft_dirty` = 今の下書きの `draft_sha256` != `confirmed_draft.sha256`（`confirmed_draft` が無ければ真）。`bytes_total` は `r.tracks[].size` の合計、`bytes_sent` は `last_status.files[].received` の合計（送信中の盤の刻々の値は `SendView`）。`server_edited` / `can_resend` は `last_status` から。`record_gone: bool` = `record_gone_at.is_some()`、真のとき `can_resend` は偽）
+  - `status.rs`: `pub fn refresh_status(store: &StagingStore, server: &dyn Server, now: i64) -> Result<RefreshOutcome>`（送ったことのある盤の `rip_id` をまとめて問い合わせ、`last_status` / `checked_at` を `StagingStore::update` で書く）、`pub enum RefreshOutcome { Updated(usize), AccessLogin }`、`pub fn send_draft(store: &StagingStore, server: &dyn Server, id: &DiscId) -> Result<DraftSent>`、`pub enum DraftSent { Sent { rev: u64 }, ServerEdited, NotPending }`（`base_rev` は `confirmed_draft.rev`。成功したら `confirmed_draft` を { 応答の rev, 送った sha256 } に。`server_edited` の 409 は `ServerEdited`、`not_pending` は `NotPending`。`draft_conflict` は、mac の下書きを書けるのがこの端末だけなので「前の送り直しの応答が失われた」ことを意味する（サーバの人の編集は DB の下書き = `server_edited` になる）: 本文の `rev` を基点に 1 回だけ送り直し、それでも `draft_conflict` なら誤りとして返す）。`refresh_status` は、サーバの答えが `Unknown` で、今の `last_status.state` が `Placed` / `Approved` なら `last_status` を上書きせず（最後に確かめた状態を保つ）、`record_gone_at` に今の時刻を入れる（すでにあれば保つ。記録が整理済みでも配置済み・承認済みから下げない）。それ以外の答えでは `last_status` を書き換え `record_gone_at` を消す。`refresh_status` は `last_status.draft` があれば `confirmed_draft` をその値に合わせ、書き換えた盤ごとに `LocalEvent::SendChanged` を流す
   - 局所の経路（`guard` の内側）:
 
 ```text
-POST /api/local/send                     { ids: DiscId[], resend?: bool } → 202。409 not_done / busy
+POST /api/local/send                     { ids: DiscId[], resend?: bool } → 202。409 not_done / busy / already_placed
 POST /api/local/send/stop                → 202
 POST /api/local/send/resume              { ids?: DiscId[] } → 202
 GET  /api/local/send                     → SendView
@@ -633,10 +655,10 @@ POST /api/local/send/refresh             { quiet: bool } → 200 { updated } / 2
 POST /api/local/discs/{id}/draft/send    → 200 { rev } / 409 server_edited / not_pending / not_sent
 ```
 
-  - 下書きの PUT（計画 4）の制限: `last_status.state` が `Approved` / `Placed` なら 409 `server_owned`（「サーバで承認済みのため Mac では直せません（Library の一括編集で直してください）」）。送信済みの盤で `base` を変える PUT（候補の選び直し）は 409 `sent`
-  - 再照合（計画 4 の Task 10）の制限: 送信の状態があり、`last_status` が `Discarded` / `Unknown` でなければ 409 `sent`（`Unconfirmed` も 409）（送ったものと中身が食い違わないため。修復で中身が変わったら `rip_id` が変わるので、破棄の後は新しい取り込みとして送れる）
+  - 下書きの PUT（`rips_api::put_draft` / `save_draft`）の制限: `current_send` の `last_status.state` が `Approved` / `Placed` なら 409 `server_owned`（「サーバで承認済みのため Mac では直せません（Library の一括編集で直してください）」。disc.json で見るので下書きの鍵の前）。送信の状態がある盤で `base` を変える PUT（候補の選び直し）は 409 `sent`。画面は毎回 `base` を送るので、判定は `update_draft` の閉包の中で `body.base` が Some かつ今の `d.base` と違うときだけ（同じ `base` の PUT は通す）。どちらも `draft_conflict` とは別の code
+  - 再照合（`rips_api::recheck`、`POST /api/local/discs/{id}/recheck`）の制限: `current_send` があり、`last_status` が `Discarded` / `Unknown` でなければ 409 `sent`（`last_status` が None の送信途中・`Unconfirmed` も 409）（送ったものと中身が食い違わないため。修復で中身が変わったら `rip_id` が変わるので、破棄の後は新しい取り込みとして送れる）。検査と送り始めの競合は SendQueue の送り始めの直前の `busy()` の見直しで覆う
 
-- [ ] **Step 1: 失敗するテストを書く** — `send_requires_csrf_and_session`、`send_refresh_quiet_reports_access_login_without_409`、`draft_send_after_server_edit_reports_server_edited`、`draft_put_refused_after_approval`、`candidate_change_refused_after_send`、`recheck_refused_after_send_unless_discarded`、`disc_summary_marks_draft_dirty_after_edit`
+- [ ] **Step 1: 失敗するテストを書く** — `send_requires_csrf_and_session`、`send_refresh_quiet_reports_access_login_without_409`、`draft_send_after_server_edit_reports_server_edited`、`draft_send_recovers_from_lost_response_conflict`（`set_draft(rip, 2, 別のハッシュ)`・Mac の confirmed は rev 1 → 409 draft_conflict { rev: 2 } → base 2 で送り直して Sent { rev: 3 }）、`draft_put_refused_after_approval`、`candidate_change_refused_after_send`（同じ `base` の PUT は通る）、`recheck_refused_after_send_unless_discarded`、`placed_disc_is_not_downgraded_when_server_record_is_gone`（`last_status` が Placed の盤で FakeServer が Unknown を返す → `last_status` は Placed のまま、要約は `record_gone: true`・`can_resend: false`、`POST /api/local/send`（`resend: true` でも）は 409 `already_placed`。Approved でも同じ。Discarded の盤で Unknown なら Unknown に書き換え `can_resend: true`）、`disc_summary_marks_draft_dirty_after_edit`
 - [ ] **Step 2: 落ちることを確かめる** — `cargo test -p spindle-agent --features fake --test ui_send`
 - [ ] **Step 3: 実装する**
 - [ ] **Step 4: 通す** — 同じコマンドと `--test ui_rips --test ui`
@@ -648,13 +670,13 @@ POST /api/local/discs/{id}/draft/send    → 200 { rev } / 409 server_edited / n
 
 **Files:**
 - Create: `web/src/local/lib/send.ts`・`send.test.ts`、`web/src/local/AccessLoginDialog.tsx`、`web/src/local/SendPanel.tsx`
-- Modify: `web/src/local/api.ts`（Task 12 の呼び出しと型）、`web/src/local/lib/discs.ts`（`discSections` に `sent` を足す）、`web/src/local/DiscList.tsx`（未送信にチェックと「選んだものを送信」、送信済みの節）、`web/src/local/DiscDetail.tsx`（送信の状態・失敗の理由と次の操作・「下書きを送り直す」・「サーバで編集済み」・承認後は下書きを読み取りだけ・送信後は候補を隠す）、`web/src/local/App.tsx`（帯に送信の要約と「送信を止める」、画面を開いたときに `send/refresh { quiet: true }`、「状態を更新」）
+- Modify: `web/src/local/api.ts`（Task 12 の呼び出しと型。`DiscSummary.send`、`LocalEvent` に `{ type: 'send' } & SendView` と `{ type: 'send_changed'; id: string }`）、`web/src/local/useLocalEvents.ts`（`onSend(v: SendView)`・`onSendChanged(id)` の受け手と event 名 `send`・`send_changed`）、`web/src/local/useDiscs.ts`（`send_changed` は `draft_saved` と同じくその盤を取り直す。`SendView` を持ち、最初と resync・繋がったときに `GET /api/local/send` を取り直す）、`web/src/local/lib/discs.ts`（`discSections` に `sent` を足す: `done` で `send?.phase === 'sent'` の盤。送信途中・止めた・失敗の盤は `unsent` に残して状態を出す）、`web/src/local/DiscList.tsx`（未送信にチェックと「選んだものを送信」。未送信の節の見出しに「すべて選ぶ」のチェック（`selectAllState`。一部なら indeterminate、押すと選べる盤を全部選ぶ／全部外す）。全部を送るのは「すべて選ぶ」→「選んだものを送信」の 2 回。送信済みの節は `sendStateLabel`）、`web/src/local/DiscDetail.tsx`（送信の状態・失敗の理由と次の操作・「下書きを送り直す」・「サーバで編集済み」・承認後は下書きを読み取りだけ（読み取りだけの間は自動保存の列（`saveQueue`）に積まない）・送信後は候補を隠す。PUT の 409 `server_owned` / `sent` は `draft_conflict` と別に扱い、競合の保管（`conflictStore`）に入れず、盤を取り直して理由を出す）、`web/src/local/App.tsx`（帯に送信の要約と「送信を止める」、画面を開いたときに `send/refresh { quiet: true }`、「状態を更新」。小窓のログインは既存の `lib/accessLogin.ts`（`isAccessLogin`・`isToolMissing`・`showInstallGuide`）と `accessLogin()` を使い回す）
 
 **Interfaces:**
 - Produces（`send.ts`）:
-  - `export function serverStateLabel(s: ServerRipState): string` — `receiving` 「サーバで受信中」、`pending_approval` 「サーバの Inbox で承認待ち」、`approved` 「サーバで承認済み（配置待ち）」、`placed` 「Library に配置済み」、`discarded` 「サーバで破棄」、`unconfirmed` 「サーバで確かめられません（配置済みか破棄かが分かりません）」、`unknown` 「サーバに記録がありません」
+  - `export function serverStateLabel(s: ServerRipState): string` — `receiving` 「サーバで受信中」、`pending_approval` 「サーバの Inbox で承認待ち」、`approved` 「サーバで承認済み（配置待ち）」、`placed` 「Library に配置済み」、`discarded` 「サーバで破棄」、`unconfirmed` 「サーバで確かめられません（配置済みか破棄かが分かりません）」、`unknown` 「サーバに記録がありません」。`export function sendStateLabel(s: SendSummary): string | null` — `record_gone` なら `serverStateLabel` に「（サーバの記録は整理済み）」を添える（例「Library に配置済み（サーバの記録は整理済み）」）、ほかは `serverStateLabel`
   - `export function failureView(f: SendFailure): { text: string; action: '続きから送る' | 'ログインして続ける' | '送り直す' | null }` — `network` → 「回線が切れました」/「続きから送る」、`access_login` → 「ログインの期限が切れました」/「ログインして続ける」、`verify_mismatch` → 「サーバでの照合が一致しませんでした」/「送り直す」（照合を待つ間は失敗ではなく、帯と盤に「サーバで照合中」）、`no_space` → 「サーバの空き容量が足りません」/「続きから送る」、`server` / `conflict` → 本文の message /「続きから送る」、`not_paired` → 「spindle と pair していません」/ null
-  - `export function formatSpeed(bps: number | null): string`（例「1.2 MB/秒」。null は「—」）、`export function formatEta(secs: number | null): string`（「残り 約 3 分」「残り 1 分未満」）、`export function bandSendSummary(v: SendView): string | null`（例「送信中 2/5 枚 · 1.2 MB/秒 · 残り 約 3 分」。動いていなければ null）、`export function selectableForSend(d: DiscSummary): boolean`（Done で、送信の状態が無い・Paused・Failed・`can_resend`）
+  - `export function formatSpeed(bps: number | null): string`（例「1.2 MB/秒」。null は「—」）、`export function formatEta(secs: number | null): string`（「残り 約 3 分」「残り 1 分未満」）、`export function bandSendSummary(v: SendView): string | null`（例「送信中 2/5 枚 · 1.2 MB/秒 · 残り 約 3 分」。動いていなければ null）、`export function selectableForSend(d: DiscSummary): boolean`（Done で、送信の状態が無い・Paused・Failed・`can_resend`。`record_gone` なら偽）、`export function selectAllState(discs: DiscSummary[], selected: ReadonlySet<string>): 'none' | 'some' | 'all'`（未送信の節の選べる盤だけで数える。選べる盤が無ければ 'none'）
 
 画面の流れ（設計「画面」の送信）:
 
@@ -663,7 +685,7 @@ POST /api/local/discs/{id}/draft/send    → 200 { rev } / 409 server_edited / n
 - 盤ごとの失敗は `failureView` の文とボタン（「続きから送る」→ `send/resume { ids: [id] }`、「ログインして続ける」→ 小窓 → resume、「送り直す」→ `send { ids: [id], resend: true }`）。Mac のファイルは消えない旨を小さく出す
 - 送信済みの節は `serverStateLabel`。「サーバで破棄」には「送り直す」。`draft_dirty` かつ承認待ちかつ `server_edited` でなければ「下書きを送り直す」。`server_edited` なら「サーバで編集済み」（Mac の下書きは送れない）
 
-- [ ] **Step 1: 失敗するテストを書く** — 各関数の文言と境界（`formatEta(59) === '残り 1 分未満'`、`bandSendSummary` が blocked のとき「ログインが必要です」を含む、`selectableForSend` が Reading の盤で偽、Discarded で `can_resend` なら真）
+- [ ] **Step 1: 失敗するテストを書く** — 各関数の文言と境界（`formatEta(59) === '残り 1 分未満'`、`bandSendSummary` が blocked のとき「ログインが必要です」を含む、`selectableForSend` が Reading の盤で偽、Discarded で `can_resend` なら真、`record_gone` なら偽、`sendStateLabel` の「（サーバの記録は整理済み）」、`selectAllState` が none / some / all と選べない盤を数えないこと）、`discs.test.ts` に `discSections` の `sent`（phase `sent` だけ、`paused` / `failed` は `unsent`）
 - [ ] **Step 2: 落ちることを確かめる** — `cd web && npx vitest run src/local/lib/send.test.ts`
 - [ ] **Step 3: 実装する**
 - [ ] **Step 4: 通す** — `cd web && npx vitest run && npm run lint && npm run build`
@@ -686,7 +708,7 @@ POST /api/local/discs/{id}/draft/send    → 200 { rev } / 409 server_edited / n
 
 **Files:**
 - Create: `docs/decisions/D-124.md`、`docs/decisions/D-125.md`
-- Modify: `docs/decisions/README.md`、`docs/spec/07-pipeline/11-device-delivery.md`（送信: 待ち行列・状態・Access・失敗と次の操作）、`docs/spec/07-pipeline/08-inbox.md`（Mac 由来の件: サイドカーの `mac`・下書きの重ね方・版・承認の `draft_rev`・「Mac で取り込み」の表示）、`docs/spec/09-http-api.md`（`/api/agent/rips/*`・`POST /api/inbox/:id/approve?draft_rev`・`GET /api/inbox` の `mac_rip`）、`docs/spec/12-ui/06-other-screens.md` の Inbox の節（出どころの表示と承認の 409）、`docs/spec/15-rust-modules.md`（`import/macrip/`・`gc/macrip.rs`・`spindle-cd::sendproto`・agent の `send/`）、`docs/spec/13-config.md`（受信が `[upload]` の上限と `[gc].retention_days` を使うこと）、`agent/README.md`（送信の操作）
+- Modify: `docs/decisions/README.md`、`docs/spec/07-pipeline/11-device-delivery.md`（送信: 待ち行列・状態・Access・失敗と次の操作。「Mac での CD 取り込み」の API の表に `/api/local/send*`・`/draft/send`・下書きの PUT の 409 `server_owned` / `sent`・再照合の 409 `sent`、SSE の event 名に `send`・`send_changed`）、`docs/spec/05-library-layout.md`（Inbox 直下の `.spindle-macrip-<rip_id>/`。`.spindle-upload-<id>/` の行の隣）、`docs/spec/06-data-model.md` の GC の段落（受信記録の GC の区分。`GET /api/gc/preview` の区分も）、`docs/spec/07-pipeline/08-inbox.md`（Mac 由来の件: サイドカーの `mac`・下書きの重ね方・版・承認の `draft_rev`・「Mac で取り込み」の表示）、`docs/spec/09-http-api.md`（`/api/agent/rips/*`・`POST /api/inbox/:id/approve?draft_rev`・`GET /api/inbox` の `mac_rip`）、`docs/spec/12-ui/06-other-screens.md` の Inbox の節（出どころの表示と承認の 409）、`docs/spec/15-rust-modules.md`（`import/macrip/`・`gc/macrip.rs`・`spindle-cd::sendproto`・agent の `send/`）、`docs/spec/13-config.md`（受信が `[upload]` の上限と `[gc].retention_days` を使うこと）、`agent/README.md`（送信の操作）
 - Delete: `docs/development/2026-12-08-mac-rip-send.md`（設計書は計画 6 が済むまで残す）
 
 D-124 の要点: 受け口はアップロードの「タグで件に分ける」経路に乗せず 1 盤 = 1 件で公開／状態の正は受信記録のファイル（DB に表を作らない）／再送の状態機械の表／中身の id は音声（PCM の MD5・サンプル数）と TOC で決め、端末の uuid に結ぶ／sha256 と全デコードの役割分担／公開はタグ・サイドカーまで組み立ててから 1 回の rename・名前の衝突は ` (n)`／チャンク 8 MiB・自動のやり直し 3 回／受信記録の GC の規則／照合は要求の外（照合係・受信記録に永続化したファイルの状態・触れたときの復旧）／所有端末の検査を全経路で／照合の失敗の戻し（Resetting を先に永続化）／却下の記録を受信記録に残し（書く順序）、行が無い・作り直された pending の行より優先、確かめられないものは `Unconfirmed`（新しい世代を作らない）／「Library に配置済み」の表示の判定（計画 6 の証跡までは表示だけ）／却下: アップロードのマニフェストへの相乗り・DB の表・要求の中での全デコード（Cloudflare の 100 秒の上限）。
