@@ -502,6 +502,9 @@ fn resume(
 ///   [`MacRipError::Offset`]（復旧の結果は書く）
 /// - 揃ったら `NN.flac` へ rename して Complete を書き、[`VerifyTicket`] を返す（API 層が照合係に渡す）。
 ///   Complete / Verifying のファイルへの空の確かめ（`offset == size`）も札を返す（照合が失われていても積み直る）
+/// - **`offset == 0` の要求は、受け取り中・照合の失敗のファイルの `.part` を長さ 0 に切り詰めてから書く**
+///   （中身が空でも切り詰める。送り直しの始まりの意味）。受け取り済みの位置を知りたいクライアントは状態の
+///   問い合わせを使い、空の offset 0 の PUT で探ってはならない（それまでに受け取った分が消える）
 #[allow(clippy::too_many_arguments)]
 pub fn receive_chunk(
     inbox: &RootDir,

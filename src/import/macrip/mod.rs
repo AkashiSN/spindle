@@ -22,5 +22,5 @@ pub use receive::{
     begin, begin_with, check_verified, file_progress, receive_chunk, repair_files, BeginOutcome,
     ChunkStep, SPACE_MARGIN,
 };
-pub use verifier::{MacRipVerifier, ResetStep, VerifyFn, VerifyTicket};
+pub use verifier::{MacRipVerifier, ResetStep, VerifyFn, VerifyTicket, MAX_STRIKES};
 pub use verify::{verify_file, VerifyFailure};

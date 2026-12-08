@@ -15,7 +15,7 @@ use spindle::import::macrip::{
     begin, begin_with, check_verified, file_progress, read_receipt, receipt_dir, receive_chunk,
     repair_files, with_receipt, BeginOutcome, ChunkStep, FileState, MacRipError, MacRipLocks,
     MacRipVerifier, Placement, Published, ResetStep, VerifyFailure, VerifyFn, VerifyTicket,
-    SPACE_MARGIN,
+    MAX_STRIKES, SPACE_MARGIN,
 };
 use spindle_cd::sendproto::{
     content_sha256, BeginRequest, ChunkResponse, FileProgress, FileVerify, ManifestFile,
@@ -169,13 +169,14 @@ impl Env {
         p
     }
 
-    /// 公開の検査（復旧してから全部 Verified か）
+    /// 公開の検査（復旧してから全部 Verified か）。NotComplete でも復旧の結果は書く（ファイルの rename と
+    /// 受信記録が食い違ったままにしない）
     fn publish_check(&self, rip_id: &str) -> Result<(), MacRipError> {
         with_receipt(&self.inbox, &self.locks, rip_id, |cur| {
             let g = cur.as_mut().unwrap().latest_mut().unwrap();
             repair_files(&self.inbox, g)?;
-            check_verified(g)
-        })
+            Ok(check_verified(g))
+        })?
     }
 
     fn state(&self, rip_id: &str, name: &str) -> FileState {
@@ -1040,4 +1041,174 @@ fn chunk_for_unknown_or_old_generation_is_rejected() {
         &|_| false,
     );
     assert!(matches!(r, Err(MacRipError::Generation)));
+}
+
+// ------------------------------------------------------------------ 照合係の堅牢化（Task 3 のレビュー）
+
+/// 切り替えられる偽の照合: 0 = 通る、1 = 通らない（PcmMd5）、2 = 読み取りの一時的な失敗、3 = panic
+fn switch_verify(mode: &Arc<AtomicUsize>) -> VerifyFn {
+    let mode = mode.clone();
+    Arc::new(move |_, _| match mode.load(Ordering::SeqCst) {
+        0 => Ok(()),
+        1 => Err(VerifyFailure::PcmMd5),
+        2 => Err(VerifyFailure::Io("一時的な読み取りの失敗".into())),
+        _ => panic!("照合の panic（試験）"),
+    })
+}
+
+fn ticket01() -> VerifyTicket {
+    VerifyTicket {
+        rip_id: RIP.into(),
+        generation: 1,
+        name: "01.flac".into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transient_read_error_keeps_file_verifying() {
+    let e = env();
+    let (m, bytes) = fake(RIP, [1000, 2000]);
+    e.begin(&m).unwrap();
+    let mode = Arc::new(AtomicUsize::new(2));
+    let v = e.verifier(switch_verify(&mode));
+    let (_, t) = e.chunk(RIP, "01.flac", 0, &bytes[0]).unwrap();
+    v.submit(t.unwrap());
+    idle(&v).await;
+    // 戻さない: Verifying のまま、NN.flac はそのまま
+    assert_eq!(e.state(RIP, "01.flac"), FileState::Verifying);
+    assert_eq!(
+        std::fs::metadata(e.fin(RIP, "01.flac")).unwrap().len(),
+        1000
+    );
+    assert!(!e.part(RIP, "01.flac").exists());
+    assert_eq!(v.strikes(&ticket01()), 1);
+    let p = e.status(RIP, None);
+    assert_eq!(
+        (p[0].received, &p[0].verify),
+        (1000, &FileVerify::Verifying)
+    );
+
+    // 読めるようになれば、次に触れたときの積み直しで Verified
+    mode.store(0, Ordering::SeqCst);
+    e.status(RIP, Some(&v));
+    idle(&v).await;
+    assert_eq!(e.state(RIP, "01.flac"), FileState::Verified);
+    assert_eq!(v.strikes(&ticket01()), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_verifier_panic_turns_into_failed() {
+    let e = env();
+    let (m, bytes) = fake(RIP, [1000, 2000]);
+    e.begin(&m).unwrap();
+    let mode = Arc::new(AtomicUsize::new(3));
+    let v = e.verifier(switch_verify(&mode));
+    let (_, t) = e.chunk(RIP, "01.flac", 0, &bytes[0]).unwrap();
+    v.submit(t.unwrap());
+    idle(&v).await;
+    for n in 1..MAX_STRIKES {
+        assert_eq!(e.state(RIP, "01.flac"), FileState::Verifying, "{n} 回目");
+        assert_eq!(v.strikes(&ticket01()), n);
+        e.status(RIP, Some(&v));
+        idle(&v).await;
+    }
+    // MAX_STRIKES 回続いたら、通常の戻しで Failed（Decode）
+    let p = e.status(RIP, None);
+    let reason = failed_reason(&p[0]);
+    assert!(
+        reason.contains("デコードできません") && reason.contains("回続けて"),
+        "{reason}"
+    );
+    assert_eq!(p[0].received, 0);
+    assert!(!e.fin(RIP, "01.flac").exists());
+    assert_eq!(std::fs::metadata(e.part(RIP, "01.flac")).unwrap().len(), 0);
+    assert_eq!(v.strikes(&ticket01()), 0);
+    // 0 から送り直せる
+    let (r, _) = e.chunk(RIP, "01.flac", 0, &bytes[0][..400]).unwrap();
+    assert_eq!(r.received, 400);
+}
+
+/// 広げた復旧の規則 1: Failed から送り直した最後のチャンクが追記の後・rename の後で止まった
+/// → 触れると Complete → Verified
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_then_resent_chunk_crash_recovers_to_verified() {
+    for step in [ChunkStep::AfterAppend, ChunkStep::AfterRename] {
+        let e = env();
+        let (m, bytes) = fake(RIP, [1000, 2000]);
+        e.begin(&m).unwrap();
+        let mode = Arc::new(AtomicUsize::new(1));
+        let v = e.verifier(switch_verify(&mode));
+        let (_, t) = e.chunk(RIP, "01.flac", 0, &bytes[0]).unwrap();
+        v.submit(t.unwrap());
+        idle(&v).await;
+        assert!(matches!(e.state(RIP, "01.flac"), FileState::Failed { .. }));
+
+        // 1 チャンク（= 最後のチャンク）で送り直し、途中で止まる → 状態は Failed のまま
+        mode.store(0, Ordering::SeqCst);
+        let r = e.chunk_by(DEV, RIP, "01.flac", 0, &bytes[0], &|s| s == step);
+        assert!(r.is_err(), "{step:?}");
+        assert!(
+            matches!(e.state(RIP, "01.flac"), FileState::Failed { .. }),
+            "{step:?}"
+        );
+
+        let p = e.status(RIP, Some(&v));
+        assert_eq!(
+            (p[0].received, &p[0].verify),
+            (1000, &FileVerify::Pending),
+            "{step:?}"
+        );
+        assert!(e.fin(RIP, "01.flac").exists());
+        idle(&v).await;
+        assert_eq!(e.state(RIP, "01.flac"), FileState::Verified, "{step:?}");
+    }
+}
+
+/// 広げた復旧の規則 2: Verified なのに NN.flac が無い → 揃った .part なら照合し直し、
+/// 無い・足りない .part なら Receiving
+#[tokio::test(flavor = "multi_thread")]
+async fn verified_without_final_file_is_reverified_or_received_again() {
+    for case in ["full_part", "missing", "partial_part"] {
+        let e = env();
+        let (m, bytes) = fake(RIP, [1000, 2000]);
+        e.begin(&m).unwrap();
+        let v = e.verifier(ok_verify());
+        let (_, t) = e.chunk(RIP, "01.flac", 0, &bytes[0]).unwrap();
+        v.submit(t.unwrap());
+        idle(&v).await;
+        assert_eq!(e.state(RIP, "01.flac"), FileState::Verified);
+
+        match case {
+            "full_part" => std::fs::rename(e.fin(RIP, "01.flac"), e.part(RIP, "01.flac")).unwrap(),
+            "missing" => std::fs::remove_file(e.fin(RIP, "01.flac")).unwrap(),
+            _ => {
+                std::fs::remove_file(e.fin(RIP, "01.flac")).unwrap();
+                std::fs::write(e.part(RIP, "01.flac"), &bytes[0][..300]).unwrap();
+            }
+        }
+        // 公開の検査も復旧を通してから答える（照合係には積まないので、ここでは決まって NotComplete）
+        assert!(matches!(
+            e.publish_check(RIP),
+            Err(MacRipError::NotComplete)
+        ));
+        let p = e.status(RIP, Some(&v));
+        match case {
+            "full_part" => {
+                assert_eq!((p[0].received, &p[0].verify), (1000, &FileVerify::Pending));
+                idle(&v).await;
+                assert_eq!(e.state(RIP, "01.flac"), FileState::Verified);
+                assert!(e.fin(RIP, "01.flac").exists());
+            }
+            "missing" => {
+                assert_eq!((p[0].received, &p[0].verify), (0, &FileVerify::Pending));
+                assert_eq!(e.state(RIP, "01.flac"), FileState::Receiving);
+            }
+            _ => {
+                assert_eq!((p[0].received, &p[0].verify), (300, &FileVerify::Pending));
+                assert_eq!(e.state(RIP, "01.flac"), FileState::Receiving);
+                let (r, t) = e.chunk(RIP, "01.flac", 300, &bytes[0][300..]).unwrap();
+                assert!(r.complete && t.is_some());
+            }
+        }
+    }
 }

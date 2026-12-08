@@ -13,7 +13,7 @@
 //!
 //! どこで止まっても、次に触れたとき（[`super::repair_files`]）か起動時の [`MacRipVerifier::sweep`] で進む
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -55,6 +55,9 @@ pub enum ResetStep {
     AfterFailedSaved,
 }
 
+/// 同じ札で照合が続けて完了しなかったら照合の失敗にする回数
+pub const MAX_STRIKES: u32 = 3;
+
 type ResetFault = Arc<dyn Fn(ResetStep) -> bool + Send + Sync>;
 
 #[derive(Default)]
@@ -71,6 +74,8 @@ struct Inner {
     verify: VerifyFn,
     fault: Option<ResetFault>,
     queue: Mutex<Queue>,
+    /// 札ごとの、照合が続けて完了しなかった（I/O・task の失敗・panic）回数。プロセスの中だけ
+    strikes: Mutex<HashMap<VerifyTicket, u32>>,
     /// 待ち行列が空になって処理の task が止まったときに起こす
     idle: Notify,
 }
@@ -108,6 +113,7 @@ impl MacRipVerifier {
                 verify,
                 fault: None,
                 queue: Mutex::new(Queue::default()),
+                strikes: Mutex::new(HashMap::new()),
                 idle: Notify::new(),
             }),
         }
@@ -122,6 +128,7 @@ impl MacRipVerifier {
                 verify: self.inner.verify.clone(),
                 fault: Some(Arc::new(fault)),
                 queue: Mutex::new(Queue::default()),
+                strikes: Mutex::new(HashMap::new()),
                 idle: Notify::new(),
             }),
         }
@@ -207,17 +214,57 @@ impl MacRipVerifier {
                     }
                 }
             };
-            if let Err(e) = self.process(&t).await {
-                // 状態は受信記録に残っている（Verifying / Resetting）。次に触れたときに積み直る・戻しが進む
-                tracing::warn!(
-                    "Mac の取り込み {} 世代 {} の {} の照合を中断: {e}",
-                    t.rip_id,
-                    t.generation,
-                    t.name
-                );
+            match self.process(&t).await {
+                Ok(()) => {
+                    lock(&self.inner.strikes).remove(&t);
+                }
+                Err(e) => self.strike(&t, e).await,
             }
             lock(&self.inner.queue).active = None;
         }
+    }
+
+    /// 照合が完了しなかった（I/O・task の失敗・panic）。状態は受信記録に残っている（Verifying / Resetting）
+    /// ので、次に触れたときに積み直る・戻しが進む。ただし同じ札で [`MAX_STRIKES`] 回続いたら、いつまでも
+    /// Verifying のままにしないよう、照合の失敗（Decode）として通常の戻し（Resetting → Failed）を行う
+    async fn strike(&self, t: &VerifyTicket, e: MacRipError) {
+        tracing::warn!(
+            "Mac の取り込み {} 世代 {} の {} の照合を中断: {e}",
+            t.rip_id,
+            t.generation,
+            t.name
+        );
+        let n = {
+            let mut s = lock(&self.inner.strikes);
+            let n = s.entry(t.clone()).or_insert(0);
+            *n += 1;
+            *n
+        };
+        if n < MAX_STRIKES {
+            return;
+        }
+        lock(&self.inner.strikes).remove(t);
+        let failure = VerifyFailure::Decode(format!(
+            "照合が {MAX_STRIKES} 回続けて完了しませんでした（最後: {e}）"
+        ));
+        let inner = self.inner.clone();
+        let tt = t.clone();
+        let r = tokio::task::spawn_blocking(move || finish(&inner, &tt, None, Err(failure))).await;
+        match r.map_err(join_error).and_then(|r| r) {
+            Ok(()) => {}
+            Err(e) => tracing::warn!(
+                "Mac の取り込み {} 世代 {} の {} を照合の失敗にできない（次に触れたときに戻しが進む）: {e}",
+                t.rip_id,
+                t.generation,
+                t.name
+            ),
+        }
+    }
+
+    /// 札の、照合が続けて完了しなかった回数（試験用）
+    #[doc(hidden)]
+    pub fn strikes(&self, t: &VerifyTicket) -> u32 {
+        lock(&self.inner.strikes).get(t).copied().unwrap_or(0)
     }
 
     async fn process(&self, t: &VerifyTicket) -> Result<(), MacRipError> {
@@ -234,9 +281,13 @@ impl MacRipVerifier {
         let result = tokio::task::spawn_blocking(move || verify(file, &expect))
             .await
             .map_err(join_error)?;
+        if let Err(VerifyFailure::Io(msg)) = &result {
+            // 読み取りの一時的な失敗はファイルの不良ではない。戻さず Verifying のまま残す（積み直しで照合し直す）
+            return Err(MacRipError::Io(std::io::Error::other(msg.clone())));
+        }
         let inner = self.inner.clone();
         let tt = t.clone();
-        tokio::task::spawn_blocking(move || finish(&inner, &tt, &mf, result))
+        tokio::task::spawn_blocking(move || finish(&inner, &tt, Some(&mf), result))
             .await
             .map_err(join_error)?
     }
@@ -290,7 +341,7 @@ fn start(inner: &Inner, t: &VerifyTicket) -> Result<Option<(File, ManifestFile)>
 fn finish(
     inner: &Inner,
     t: &VerifyTicket,
-    mf: &ManifestFile,
+    mf: Option<&ManifestFile>,
     result: Result<(), VerifyFailure>,
 ) -> Result<(), MacRipError> {
     let inbox = inner.inbox.as_ref();
@@ -303,13 +354,21 @@ fn finish(
             return Ok(());
         };
         let g = &r.generations[gi];
-        if g.manifest.files.iter().find(|f| f.name == t.name) != Some(mf) {
+        let entry = g.manifest.files.iter().find(|f| f.name == t.name);
+        if entry.is_none() || mf.is_some_and(|mf| entry != Some(mf)) {
             return Ok(());
         }
         let Some(i) = record_position(g, &t.name) else {
             return Ok(());
         };
-        if g.files[i].state != FileState::Verifying {
+        // 照合の結果は Verifying のときだけ書く。続けて完了しなかったための失敗（`mf` が None）は、
+        // Verifying を書く前に止まり続けた Complete も対象にする
+        let applies = match &g.files[i].state {
+            FileState::Verifying => true,
+            FileState::Complete => mf.is_none(),
+            _ => false,
+        };
+        if !applies {
             // 照合の間に送り直された（または別の処理が先に進めた）。古い結果は捨てる
             return Ok(());
         }

@@ -32,6 +32,10 @@ pub enum VerifyFailure {
     PcmMd5,
     #[error("デコードできません: {0}")]
     Decode(String),
+    /// 読み取りの一時的な失敗。ファイルの不良ではないので、照合係はファイルを戻さず Verifying のまま残し、
+    /// 次に触れたときに照合し直す（続けば照合係が [`super::verifier::MAX_STRIKES`] 回で Decode の失敗にする）
+    #[error("読み取りに失敗しました: {0}")]
+    Io(String),
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -43,7 +47,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn read_error(e: std::io::Error) -> VerifyFailure {
-    VerifyFailure::Decode(format!("読み取りに失敗しました: {e}"))
+    VerifyFailure::Io(e.to_string())
 }
 
 /// `file`（受け取った `NN.flac`）を `expect`（送信のマニフェストの期待値）と照合する:
