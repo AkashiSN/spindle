@@ -238,6 +238,12 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
   「引き継ぎ」）、`sync`、`status`（引き継ぎが途中なら `adopt_pending` を出す）、
   `resolve`、`abandon`。多重起動は state のディレクトリの `lock`（`flock`）で防ぐ。平文の http は
   `--insecure-http` なしでは拒む
+- **Cloudflare Access の後ろ**（出先）: サーバの手前に Cloudflare Access があると、認証前の要求は 3xx（`Location` の
+  ホストが `cloudflareaccess.com` の下）か `WWW-Authenticate: Cloudflare-Access` で返る。エージェントはリダイレクトを追わず、
+  これを見たら `cloudflared access token -app=<origin>`（15 秒で打ち切る。`SPINDLE_AGENT_CLOUDFLARED` で場所を変えられる）で
+  トークンを取り、`cf-access-token` を付けて**一度だけ**送り直す。トークンは https のときだけ付け、取れなければ
+  `cloudflared access login <origin>` を案内して止まる。spindle 自身の 401 はこれと区別し、従来どおり pair し直しを案内する。
+  判断は [D-119](../../decisions/D-119.md)
 - **保存先の所有権**: ローカルの root は `~/Music/spindle`（起動時にシンボリックリンクを解いた
   実パスにする。ミュージック.app が track の場所をそう持つため。root の中のリンクは辿らない）。
   pair のときに**無いか空のときだけ**使い、`.spindle-device` に `device_uuid` と nonce を書いて

@@ -55,6 +55,24 @@ mkdir -p ~/.local/bin && cp spindle-agent ~/.local/bin/
 
 選曲を変えたときは、端末タブで変えてからもう一度 `sync` します。
 
+### 出先から（Cloudflare Access）
+
+出先の回線から `https://musics.akashisn.info` のような公開の URL へつなぐと、サーバの手前の Cloudflare Access がログインを求めます。エージェントは Access のログインを自分では行わず、`cloudflared` が持つトークンを借ります。出先では最初に一度、次を実行してください。
+
+```sh
+cloudflared access login https://musics.akashisn.info
+```
+
+ブラウザが開くので Google でログインします。そのあとは `spindle-agent sync` などがそのまま通ります（トークンは `cloudflared` が保管し、期限が切れたらもう一度ログインします）。ログイン前に実行すると、次のように案内して止まります。
+
+```
+spindle は Cloudflare Access の後ろにあります。cloudflared access login https://musics.akashisn.info でログインしてから、もう一度実行してください
+```
+
+- 家の LAN から直接つなぐときは Access を通らないので、`cloudflared` もログインも要りません
+- `cloudflared` が PATH に無いときは、環境変数 `SPINDLE_AGENT_CLOUDFLARED` にフルパスを指定します
+- Access のトークンは https のときだけ付けます。リダイレクトは追いません（判断は [D-119](../docs/decisions/D-119.md)）
+
 ### サーバの DB を失った後（`pair --adopt`）
 
 spindle の DB を失って作り直したとき（端末の登録が消え、Library を走査し直したとき）は、この Mac の `~/Music/spindle` とミュージック.app の track を残したまま、新しい登録へ引き継げます。
@@ -107,5 +125,7 @@ root の下に `.spindle-device` と、バッチ中だけ `.moving/` ができ�
 - **ssh 越しで Keychain が使えない**（`User interaction is not allowed`）: ssh のセッションではログイン Keychain に触れません。Mac の Terminal.app で実行するか、環境変数 `SPINDLE_AGENT_SECRETS=file` を付けてトークンを state のディレクトリのファイル（0600）に置きます。pair はコードを使う前にこれを確かめて止まるので、同じコードでやり直せます。`SPINDLE_AGENT_SECRETS=file` は pair の後も毎回付けてください
 - **「トークンがありません」で止まった**: pair をまだしていないか、pair のときと `SPINDLE_AGENT_SECRETS` の指定が違います。同じ指定で実行するか、pair し直します
 - **ミュージック.app が応答しない**: `osascript` は 1 回 120 秒で打ち切ります（プレイリストの中身の入れ替えだけは曲数に応じて延ばします。1 曲あたり 100 ms）。ミュージック.app を起動して落ち着いてから `sync` し直します。途中で止まっても、次の `sync` が回復して続きを行います
+
+- **「Cloudflare Access の後ろにあります」で止まった**: 出先の回線などで、サーバの手前の Cloudflare Access に止められています。表示された `cloudflared access login <URL>` を実行してログインし、もう一度実行します。`cloudflared` が無い、または見つからないと言われたら、入れるか `SPINDLE_AGENT_CLOUDFLARED` にパスを指定します。ログイン済みでも止まるときは、期限切れの可能性があるので同じコマンドでログインし直します
 
 環境変数 `SPINDLE_AGENT_STATE_DIR` / `SPINDLE_AGENT_ROOT` で state と root の場所を変えられます（試験用）。
