@@ -253,6 +253,9 @@ jobs:
         run: test -f web/dist-local/index.html
       - run: cargo clippy -p spindle-agent --all-targets --features fake --locked -- -D warnings
       - run: cargo test -p spindle-agent --features fake --locked
+      # Mac の光学ドライブ（spindle-cd の MacDrive。IOKit / ioctl）は macOS でしかビルドされないので、ここで lint と試験を通す
+      - run: cargo clippy -p spindle-cd --all-targets --locked -- -D warnings
+      - run: cargo test -p spindle-cd --locked
       - run: cargo build -p spindle-agent --release --locked
       - name: tar.gz（spindle-agent-<git describe>-aarch64-apple-darwin.tar.gz）
         id: pack
