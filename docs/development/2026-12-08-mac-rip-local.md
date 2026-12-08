@@ -31,7 +31,7 @@
 
 - CLAUDE.md の規約: 非テストコードで `unwrap()` / `expect()` / `panic!()` を使わない。外部プロセスは必ずタイムアウトと終了コード検査、stderr はログか失敗の文に出す。`sh -c` は使わず引数配列、パスは `--` の後（`ExternalCommand` の `PathStyle::DoubleDash`）。パスは `Path` / `PathBuf`。時刻は UNIX epoch 秒（`i64`）。ユーザ向け文字列・コメントは日本語
 - 不変条件 1（ファイルが正）: Mac のステージングの状態の正は各盤のディレクトリのファイル（`disc.json`・`draft.json`・`spindle-inbox.json`・FLAC）。メモリの状態は起動時にファイルから作り直せること
-- 禁止事項: 送る前の Mac の取り込みを消さない。この計画のコードは完成した盤のファイルを unlink しない（消してよいのは自分の作業用 `tmp/` と、失敗した自分の実行の途中のファイルだけ。完成した FLAC の置き換えは `superseded/` へ移す）
+- 禁止事項: 送る前の Mac の取り込みを消さない。この計画のコードは完成した盤のファイルを unlink しない（消してよいのは自分の作業用 `tmp/` だけ。成果物は世代 `a<N>/` ごとに作り、disc.json の 1 回の書き込みで切り替える。前の世代と確定しなかった世代は消さずに残す / 外す）
 - 品質の同等性（設計「してはいけないこと」）: 照合の段・再リップ・修復・`flac --verify` は `spindle_cd::rip::rip_core` と共有のエンコードで通し、Mac 用に判定を書き直さない。既定値は `retry_on_mismatch = 2`、`prefer_ctdb = true`（`rip_core` が CTDB を優先する。D-13）、`flac -<flac_compression> --verify`（サーバと同じ引数列）
 - 照合の結論が OK でないのに OK に見える表示をしない。「DB に無い」と「未照合（通信に失敗）」は OK と見た目を変える
 - 画面の文言（設計で固定）: 帯「Mac（ローカル）」「サーバではありません」・琥珀色。左の見出し「取り込んだ盤」。結論「✓ 照合 OK — 返却して大丈夫です」「一部不一致」「DB に無い（照合できない）」「未照合（通信に失敗）」。一覧の印「照合 OK」「未照合」「DB に無い」。ライブラリの見出しは既存（「ライブラリ　サーバのライブラリの写し（<取得日時> 時点）」）。入れ方の案内は `brew install libcdio-paranoia` / `brew install flac`
@@ -47,7 +47,7 @@
 
 1. 照会の通信が失敗した盤（CTDB が落ち、AccurateRip は 404）を「DB に無い」や「照合 OK」と見せてしまう → 「未照合（通信に失敗）」になる（Task 2 `verdict_lookup_failure_is_unverified_not_not_in_db`）
 2. 吸い出しの途中で盤が抜かれる・別の盤に替わる → 盤は「失敗」になり、FLAC が完成扱いで残らず、結論は出ない（Task 8 `disc_swapped_mid_rip_marks_failed`）
-3. 取り込み中に `spindle-agent ui` が落ちる・Mac が再起動する → 次の起動で「中断」になり、作業用の PCM は消え、下書きは残る（Task 5 `recover_marks_reading_as_interrupted_and_clears_tmp`）
+3. 取り込み中・再照合の差し替え中に `spindle-agent ui` が落ちる・Mac が再起動する → 次の起動で「中断」になり、作業用の PCM は消え、下書きは残り、成果物は確定した世代だけを指す（新旧が混ざらない）（Task 5 `recover_marks_reading_as_interrupted_and_clears_tmp`・`crash_before_commit_keeps_old_generation`、Task 10 `recheck_crash_at_each_step_recovers`）
 4. 取り込み済みの盤をうっかり入れ直す → 自動で吸い直さず、前の取り込みは上書きされない（Task 8 `reinserted_disc_does_not_start_new_rip`）
 5. Mac の空き容量が足りない → 吸い始める前に止まり、帯に理由が出る（Task 8 `insufficient_space_refuses_rip`）
 
@@ -247,14 +247,26 @@ fn rip_sidecar_parses_as_server_sidecar() {
 
 ```text
 <state_dir>/rips/<disc id 16 桁の 16 進>/
-  disc.json            盤の状態（正）。DiscRecord
+  disc.json            盤の状態（正）。DiscRecord。artifacts = 今の成果物の世代番号（0 = まだ無い）
   draft.json           下書き。DraftFile（disc.json と別のファイル: 吸い出し中の書き込みと下書きの保存がぶつからない）
-  NN.flac              完成したトラック（タグなし。TOC の番号。サーバの track_file_names と同じ名前）
-  rip.log disc.cue disc.toc
-  spindle-inbox.json   RipSidecar（吸い出しの記録 + 取り込んだ機器）
-  tmp/                 作業用（PCM・エンコード途中）。起動時と各実行の終わりに消す
-  superseded/<epoch>/  再照合の修復で置き換えた前の FLAC と同梱ファイル（Task 10）
+  a<N>/                成果物の世代 N（一式で 1 単位。中身は書いた後に変えない）
+    NN.flac            完成したトラック（タグなし。TOC の番号。サーバの track_file_names と同じ名前）
+    rip.log disc.cue disc.toc
+    spindle-inbox.json RipSidecar（吸い出しの記録 + 取り込んだ機器）
+  tmp/                 作業用（PCM・エンコード途中）。起動時と各実行の終わりに消す。成果物は決して置かない
 <state_dir>/cd/offsets.json   学習したオフセット（型番ごと）
+```
+
+**成果物の世代の切り替え**（計画での判断: ファイルを 1 本ずつ入れ替えると途中で止まったときに新旧が混ざるので、世代で切り替える）:
+
+```text
+組み立て: 新しい世代 a<N+1>/ に一式（FLAC・rip.log・disc.cue・disc.toc・spindle-inbox.json）を書いて fsync する。
+          FLAC が変わらないとき（修復なしの再照合）は a<N>/ の FLAC を a<N+1>/ へ hard link する（中身を書き換えない）
+確定:     disc.json を artifacts = N+1・tracks・rip_id・verdict に書き換える 1 回の write_durable（tmp + rename + fsync）が唯一の確定点。
+          ここより前に止まれば旧世代のまま、後なら新世代
+前の世代: a<N>/ は消さない（Library に入るまで残す。消すのは計画 6）
+recover:  disc.json の artifacts より大きい番号の a<M>/ は確定していない組み立ての残り → abandoned-a<M>-<epoch>/ へ rename して外す
+          （消さない。確定した世代と旧世代には触れない）。tmp/ の掃除は成果物の世代に及ばない
 ```
 
 **Interfaces:**
@@ -262,12 +274,14 @@ fn rip_sidecar_parses_as_server_sidecar() {
   - `pub struct DiscId(String)`（16 桁の小文字 16 進。`DiscId::new() -> Result<DiscId>`、`DiscId::parse(&str) -> Option<DiscId>`。パスの部品にする前に必ず検証）
   - `pub enum RipState { Reading, Encoding, Done, Failed, Interrupted, Cancelled }`（serde snake_case）
   - `pub struct TrackFile { pub name: String, pub number: u8, pub pcm_md5: String, pub samples: u64, pub size: u64 }`（`pcm_md5` は 16 進 32 桁）
-  - `pub struct DiscRecord { pub version: u32, pub id: DiscId, pub rip_id: String, pub created_at: i64, pub updated_at: i64, pub host: String, pub drive_model: Option<String>, pub toc: String, pub ids: DiscIds, pub state: RipState, pub error: Option<String>, pub tracks: Vec<TrackFile>, pub verdict: Option<VerdictSummary> }`。`rip_id` は 32 桁の 16 進の乱数で、**完成した FLAC の中身が変わるたびに振り直す**（計画 5 の送信の id。中身と結びつける）
+  - `pub struct DiscRecord { pub version: u32, pub id: DiscId, pub rip_id: String, pub created_at: i64, pub updated_at: i64, pub host: String, pub drive_model: Option<String>, pub toc: String, pub ids: DiscIds, pub state: RipState, pub error: Option<String>, pub tracks: Vec<TrackFile>, pub verdict: Option<VerdictSummary>, pub artifacts: u32 }`。`rip_id` は 32 桁の 16 進の乱数で、**完成した FLAC の中身が変わるたびに振り直す**（計画 5 の送信の id。中身と結びつける）
   - `pub struct TypedIds { pub catno: String, pub barcode: String }`、`pub struct DraftFile { pub version: u32, pub metadata: DiscMetadata, pub base: DiscMetadata, pub typed: TypedIds, pub rev: u64, pub updated_at: i64 }`（`base` は候補を写した直後の値。画面の「直した欄」の比較元）
-  - `pub struct StagingStore`、`impl StagingStore { pub fn new(state_dir: &Path) -> Self; pub fn create(&self, n: NewDisc) -> Result<DiscRecord>; pub fn load(&self, id: &DiscId) -> Result<DiscRecord>; pub fn save(&self, r: &DiscRecord) -> Result<()>; pub fn list(&self) -> Result<Vec<Listed>>; pub fn disc_dir(&self, id: &DiscId) -> PathBuf; pub fn tmp_dir(&self, id: &DiscId) -> PathBuf; pub fn load_draft(&self, id: &DiscId) -> Result<DraftFile>; pub fn save_draft(&self, id: &DiscId, d: &DraftFile) -> Result<()>; pub fn recover(&self) -> Result<Vec<DiscId>>; pub fn find_by_toc(&self, ctdb_toc: &str) -> Result<Option<DiscRecord>> }`
+  - `pub struct StagingStore`、`impl StagingStore { pub fn new(state_dir: &Path) -> Self; pub fn create(&self, n: NewDisc) -> Result<DiscRecord>; pub fn load(&self, id: &DiscId) -> Result<DiscRecord>; pub fn save(&self, r: &DiscRecord) -> Result<()>; pub fn list(&self) -> Result<Vec<Listed>>; pub fn disc_dir(&self, id: &DiscId) -> PathBuf; pub fn tmp_dir(&self, id: &DiscId) -> PathBuf; pub fn artifact_dir(&self, id: &DiscId, generation: u32) -> PathBuf; pub fn begin_generation(&self, r: &DiscRecord) -> Result<(u32, PathBuf)>; pub fn commit_generation(&self, r: &mut DiscRecord, generation: u32, fault: &dyn Fn(CommitStep) -> bool) -> Result<()>; pub fn load_draft(&self, id: &DiscId) -> Result<DraftFile>; pub fn save_draft(&self, id: &DiscId, d: &DraftFile) -> Result<()>; pub fn recover(&self) -> Result<Vec<DiscId>>; pub fn find_by_toc(&self, ctdb_toc: &str) -> Result<Option<DiscRecord>> }`
   - `pub struct NewDisc { pub toc: Toc, pub ids: DiscIds, pub drive_model: Option<String>, pub host: String, pub now: i64 }`（`create` は空の下書き（TOC の曲数の空行、`disc_no = 1`・`disc_count = 1`）も書く）
   - `pub enum Listed { Ok(DiscRecord), Broken { dir: String, reason: String } }`（読めない盤は消さずに一覧に理由つきで出す）
-  - `recover`: `Reading` / `Encoding` の盤を `Interrupted`（`error` = 「取り込みが中断されました。盤を入れて「取り込み直す」を押してください」）にし、全盤の `tmp/` を消す。返り値は直した盤
+  - `begin_generation`: `a<artifacts+1>/` を作って返す（既にあれば上の recover と同じく外してから作る）。`commit_generation`: 新世代の全ファイルを fsync 済みと確かめ、`artifacts` を書き換えた disc.json を 1 回の `write_durable` で書く（確定点）
+  - `pub enum CommitStep { AfterAssemble, BeforeCommit, AfterCommit }`（障害注入。本番は `&|_| false`）
+  - `recover`: `Reading` / `Encoding` の盤を `Interrupted`（`error` = 「取り込みが中断されました。盤を入れて「取り込み直す」を押してください」）にし、確定していない世代 `a<M>/`（M > artifacts）を `abandoned-a<M>-<epoch>/` へ外し、全盤の `tmp/` を消す。返り値は直した盤
   - `find_by_toc`: 同じ CTDB 形式の TOC の盤のうち一番新しいもの（状態を問わない）
   - `offsets.rs`: `pub struct FileOffsetStore`、`FileOffsetStore::new(state_dir: &Path)`、`impl spindle_cd::rip::OffsetStore`（`learned` / `learn`。同じ型番は置き換え、`{ "<型番>": { "offset", "method", "confidence", "learned_at" } }`。読めないファイルは `OffsetStoreError`（D-120 の 4: 吸い出しを止める。文に `offsets.json` のパスと「消すと AccurateRip の表からやり直します」を含める））。blocking の I/O は `spawn_blocking`
 
@@ -285,7 +299,17 @@ fn recover_marks_reading_as_interrupted_and_clears_tmp() {
     assert!(!store.tmp_dir(&id).join("x.pcm").exists());
     assert_eq!(store.load_draft(&id).unwrap().metadata.tracks[0].title, "直した曲名");
 }
-#[test] fn recover_leaves_done_discs_untouched() { /* Done の FLAC と disc.json は変わらない */ }
+#[test] fn recover_leaves_done_discs_untouched() { /* Done の a<N>/ と disc.json は変わらない */ }
+#[test]
+fn crash_before_commit_keeps_old_generation() {
+    // a1 が確定済み。begin_generation → 新しいファイルを途中まで置く（AfterAssemble / BeforeCommit の各点で止める）→ recover
+    // → disc.json.artifacts == 1、a1 の全ファイルが元のまま、a2 は abandoned-a2-* に外れている（消えていない）
+}
+#[test]
+fn crash_after_commit_keeps_new_generation() {
+    // AfterCommit で止める → recover → artifacts == 2、a2 の全ファイルがそろっている、a1 も残る
+}
+#[test] fn tmp_cleanup_never_touches_artifact_generations() { }
 #[test] fn list_reports_broken_dir_with_reason_and_keeps_it() { /* 壊れた disc.json → Listed::Broken、ディレクトリは残る */ }
 #[test] fn find_by_toc_returns_newest() { }
 #[test] fn disc_id_rejects_path_like_values() { assert!(DiscId::parse("../x").is_none()); }
@@ -345,14 +369,14 @@ fn recover_marks_reading_as_interrupted_and_clears_tmp() {
 1. disc.json を Reading に。RipCoreEnv は呼び出し側が作る（retries = settings.retry_on_mismatch、drive_offset = Auto、
    tmp_dir = store.tmp_dir(id)、encoder_label = "flac -<min(c,8)> --verify"（サーバと同じ文字列））
 2. rip_core(core, &toc, draft.metadata.disc_no, progress → events.Progress, token)
-3. Encoding に。pcm_md5s → トラックごとに tmp/NN.flac へ encode_raw_track → verify_streaminfo_md5 → disc_dir/NN.flac へ rename
+3. Encoding に。begin_generation で a<1>/ を作る。pcm_md5s → トラックごとに tmp/NN.flac へ encode_raw_track → verify_streaminfo_md5 → a<1>/NN.flac へ rename
 4. report.origin = Some(RipOrigin::Mac { host, drive: report.drive.clone() })
 5. 同梱ファイル: 今の下書き（with_placeholder_titles）で render_log / render_cue / render_toc（states は track_state の写像。
-   サーバの place_disc と同じ "not_attempted" の既定）→ rip.log / disc.cue / disc.toc を tmp で書いて rename
-6. spindle-inbox.json = RipSidecar { version: 1, category: draft.metadata.category, rip: RipEntry { toc: ctdb_toc,
+   サーバの place_disc と同じ "not_attempted" の既定）→ a<1>/ に rip.log / disc.cue / disc.toc
+6. a<1>/spindle-inbox.json = RipSidecar { version: 1, category: draft.metadata.category, rip: RipEntry { toc: ctdb_toc,
    metadata: draft.metadata, files, isrcs, mcn, log: "rip.log", report } }
-7. tracks（pcm_md5・samples・size）と verdict = disc_verdict を disc.json に入れ Done。tmp を消す
-失敗・取り消し: disc.json を Failed / Cancelled（error に文）にし、tmp と、この実行が置いた NN.flac / 同梱ファイルを消す
+7. commit_generation（tracks（pcm_md5・samples・size）・verdict = disc_verdict・state = Done を同じ 1 回の書き込みで）。tmp を消す
+失敗・取り消し: disc.json を Failed / Cancelled（error に文）にし、tmp を消し、確定していない a<1>/ を recover と同じ規則で外す
 （この実行の前に完成していたファイルは無い: 取り込み直しは新しい盤として作るため）
 ```
 
@@ -368,9 +392,9 @@ async fn rip_disc_produces_verified_staging() {
     assert_eq!(r.verdict.unwrap().verdict, DiscVerdict::Ok);
     let names: Vec<_> = r.tracks.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, ["01.flac", "02.flac", "03.flac"]);
-    let side: RipSidecar = read_json(env.store.disc_dir(&id).join("spindle-inbox.json"));
+    let side: RipSidecar = read_json(env.store.artifact_dir(&id, r.artifacts).join("spindle-inbox.json"));
     assert!(matches!(side.rip.report.origin, Some(RipOrigin::Mac { .. })));
-    assert!(read_to_string(env.store.disc_dir(&id).join("rip.log")).contains("取り込み: Mac で取り込み"));
+    assert!(read_to_string(env.store.artifact_dir(&id, r.artifacts).join("rip.log")).contains("取り込み: Mac で取り込み"));
     assert!(!env.store.tmp_dir(&id).exists() || is_empty_dir(env.store.tmp_dir(&id)));
 }
 #[tokio::test] async fn rip_disc_uses_server_retry_count() { /* 照合が通らない FakeLookup・retry 2 → FakeReader.calls == 3 */ }
@@ -450,7 +474,7 @@ async fn disc_swapped_mid_rip_marks_failed() {
     let r = store.load(&id).unwrap();
     assert_eq!(r.state, RipState::Failed);
     assert!(r.verdict.is_none());
-    assert!(no_flac_in(store.disc_dir(&id)));
+    assert_eq!(r.artifacts, 0);                                   // 確定した成果物が無い
     assert_eq!(drive.eject_calls(), 0);
 }
 #[tokio::test] async fn same_toc_is_judged_once() { /* blocked のまま tick を 3 回 → create は 0 回、Drive イベントは状態が変わったときだけ */ }
@@ -528,10 +552,12 @@ POST /api/local/drive/eject       → 200。409 busy（吸い出し中）
 ```text
 Done の盤だけ（それ以外は 409 not_done）。RipCoreEnv { reader: StagedPcmReader, drive: OfflineDrive, lookup, offsets: 本物の FileOffsetStore（下の理由で読み書きされない）,
   drive_offset: DriveOffset::Samples(0)（オフセットは適用済み。Manual なので学習も表の参照もしない）, retries: 0 } で rip_core
-修復なし: report を merge_recheck で差し替え → rip.log / spindle-inbox.json を書き直し → verdict 更新（Updated。結論が同じなら Unchanged）
-修復あり（fresh.repaired_words が Some）: 返った PCM から Task 7 と同じ手順で tmp に FLAC を作って MD5 を照合 →
-  今の NN.flac・rip.log・disc.cue・disc.toc・spindle-inbox.json を superseded/<now>/ へ rename（消さない。Library に入るまで残す）→
-  新しいファイルを置く → tracks を作り直し、rip_id を振り直す（中身が変わったため）→ Repaired
+どちらの結果も Task 5 の世代の切り替えで反映する（ファイルを 1 本ずつ入れ替えない）:
+修復なし: begin_generation → a<N>/ の FLAC を a<N+1>/ へ hard link、merge_recheck した report で rip.log / disc.cue / disc.toc /
+  spindle-inbox.json を a<N+1>/ に書く → commit_generation（verdict だけ変わる。rip_id・tracks は同じ）→ Updated（結論が同じなら Unchanged）
+修復あり（fresh.repaired_words が Some）: begin_generation → 返った PCM から Task 7 と同じ手順で a<N+1>/ に FLAC を作って MD5 を照合 →
+  同梱ファイルとサイドカーも a<N+1>/ に → commit_generation（tracks を作り直し、rip_id を振り直す: 中身が変わったため）→ Repaired。
+  a<N>/ は残す（消さない。Library に入るまで残す）
 ```
 
 - [ ] **Step 1: 失敗するテストを書く**
@@ -549,7 +575,8 @@ async fn recheck_after_lookup_failure_becomes_ok() {
     assert_eq!(after.tracks, before.tracks);
 }
 #[tokio::test] async fn recheck_needs_no_drive() { /* マネージャのドライブが NoDisc でも動く */ }
-#[tokio::test] async fn recheck_repair_supersedes_old_files() { require_flac!(); /* 1 サンプル壊した FLAC + 修復できる syndromes → Repaired、superseded/ に元の 01.flac、rip_id が変わる */ }
+#[tokio::test] async fn recheck_repair_switches_generation() { require_flac!(); /* 1 サンプル壊した FLAC + 修復できる syndromes → Repaired、artifacts が 2 に、a1/01.flac は元のまま残る、rip_id が変わる */ }
+#[tokio::test] async fn recheck_crash_at_each_step_recovers() { require_flac!(); /* CommitStep の各点と、a2 に FLAC を 1 本置いた直後で止める → recover → 止めた点が確定前なら artifacts == 1 で a1 が完全・rip_id 不変、確定後なら artifacts == 2 で a2 が完全。どちらも FLAC が欠けた・新旧が混ざった世代を指さない */ }
 #[test] fn merge_recheck_keeps_read_facts() { }
 #[tokio::test] async fn recheck_refused_while_ripping() { /* 409 busy */ }
 ```
@@ -612,7 +639,7 @@ async fn recheck_after_lookup_failure_becomes_ok() {
 - Modify: `docs/decisions/README.md`（一覧に D-123）、`docs/spec/07-pipeline/11-device-delivery.md`（「ローカル画面」に Mac での取り込み: ステージングの形・状態・自動開始の規則・結論の規則・再照合・外部コマンド・スリープ・API）、`docs/spec/07-pipeline/02-cd-rip.md`（Mac の取り込みは同じ中核を通すことと §7.11 への参照）、`docs/spec/09-http-api.md`（`GET /api/agent/rip-settings`）、`docs/spec/15-rust-modules.md`（`spindle-cd` の `encode` / `flacinfo` / `sidecar` / `lookupapi` / `endpoints` / `verdict` / `fake`、agent の `rips/` / `tools` / `sleep`）、`agent/README.md`（依存ツール `brew install libcdio-paranoia flac`・`spindle-agent ui` での取り込みの流れ・環境変数）、`docs/development/README.md`（置いてあるものの表から消す行があれば）
 - Delete: `docs/development/2026-12-08-mac-rip-local.md`（設計書は計画 5・6 が済むまで残す）
 
-D-123 の要点: Mac の取り込みは `rip_core` と共有のエンコードを通す（品質の同等性）／ステージングはファイルが正（形・状態・`rip_id` は中身と結びつけ振り直す）／FLAC はタグなし（理由）／取り込み済みの盤は自動で吸い直さず、取り込み直しは新しい盤／結論の 4 区分の規則と「照会の失敗」の記録（rip.log は変えない）／学習オフセットは Mac の state（D-120 の 4 に従い読めなければ止める）／空き容量 4 GiB／ディスクなしの再照合（`OfflineDrive` + 保存 PCM で `rip_core`、置き換えは `superseded/`）／却下: Mac 用に判定を書き直す・`caffeinate` の起動・取り込み直しで上書き。
+D-123 の要点: Mac の取り込みは `rip_core` と共有のエンコードを通す（品質の同等性）／ステージングはファイルが正（形・状態・`rip_id` は中身と結びつけ振り直す）／FLAC はタグなし（理由）／取り込み済みの盤は自動で吸い直さず、取り込み直しは新しい盤／結論の 4 区分の規則と「照会の失敗」の記録（rip.log は変えない）／学習オフセットは Mac の state（D-120 の 4 に従い読めなければ止める）／空き容量 4 GiB／成果物の世代 `a<N>/` と disc.json の 1 回の書き込みでの切り替え（途中で止まっても新旧が混ざらない。recover の規則）／ディスクなしの再照合（`OfflineDrive` + 保存 PCM で `rip_core`、反映は世代の切り替え）／却下: Mac 用に判定を書き直す・`caffeinate` の起動・取り込み直しで上書き。
 
 - [ ] **Step 1: 書く**（利用者に見える操作の変化は `agent/README.md` に）
 - [ ] **Step 2: 確かめる** — 文書内のリンク（`D-123.md`・§ の参照）が実在するファイルを指すこと（`grep -o '([^)]*\.md)' …` で目で追う）
