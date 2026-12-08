@@ -236,7 +236,8 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
 - **コマンド**: `pair <URL> <コード> [--insecure-http] [--adopt]`（端末タブで発行した 10 分・1 回限り・
   5 回まで試せるワンタイムコードでトークンを受け取る。発行すると旧トークンは失効。`--adopt` は下の
   「引き継ぎ」）、`sync`、`status`（引き継ぎが途中なら `adopt_pending` を出す）、
-  `resolve`、`abandon`、`ui`（下の「ローカル画面」）。多重起動は state のディレクトリの `lock`（`flock`）で防ぐ。平文の http は
+  `resolve`、`abandon`、`ui`（下の「ローカル画面」）、`drive [--eject]`（Mac の光学ドライブの確認。状態・型番・AccurateRip の表のオフセット・TOC・
+  MusicBrainz Disc ID・ISRC・MCN を表示し、`--eject` で排出する。[D-122](../../decisions/D-122.md)）。多重起動は state のディレクトリの `lock`（`flock`）で防ぐ。平文の http は
   `--insecure-http` なしでは拒む
 - **Cloudflare Access のログインが要るとき**（LAN 外）: サーバの手前に Cloudflare Access があると、認証前の要求は 3xx（`Location` の
   ホストが `cloudflareaccess.com` の下）か `WWW-Authenticate: Cloudflare-Access` で返る。エージェントはリダイレクトを追わず、

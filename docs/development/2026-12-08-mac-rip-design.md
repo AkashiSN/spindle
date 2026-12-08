@@ -147,10 +147,10 @@ Mac (spindle-agent ui)                                 サーバ (spindle)
 
 | 段 | サーバ | Mac |
 |---|---|---|
-| ディスク検出・TOC・ドライブ型番・トレイ | `device.rs`（Linux の ioctl） | **Mac 用の実装を新しく作る**（`Drive` trait の別実装）。方式はフェーズ 0 の実験で決める |
+| ディスク検出・TOC・ドライブ型番・トレイ | `device.rs`（Linux の ioctl） | **Mac 用の実装 `MacDrive`（`Drive` trait の別実装）。IOKit（ドライブ・型番・メディア・TOC プロパティ）+ ioctl（ISRC / MCN）+ `diskutil` / `drutil`（排出）。cddafs の自動マウントは外さない。トレイの開閉は区別しない（[D-122](../decisions/D-122.md)）** |
 | ID 算出・MusicBrainz 照会（3 段・品番・JAN） | `src/cd` | 同じコードを使う |
 | オフセット | 学習値（DB の `drive_offsets`）→ AccurateRip の表 → 0 | 同じ順序。学習値は Mac の state に持つ（Mac のドライブはサーバと別物） |
-| 吸い出し | `cd-paranoia` で全体を 1 本の PCM に | 同じ（`cd-paranoia` は Homebrew の libcdio-paranoia。デバイスの指定方法はフェーズ 0 で確かめる） |
+| 吸い出し | `cd-paranoia` で全体を 1 本の PCM に | 同じ（`cd-paranoia` は Homebrew の libcdio-paranoia。デバイスは今のディスクの `/dev/r<BSD 名>`。フェーズ 0 で AccurateRip / CTDB とも Verified。[D-122](../decisions/D-122.md)） |
 | CRC・照合・自動再リップ・CTDB 修復 | `src/cd` | 同じコード・同じ既定値（`retry_on_mismatch = 2`、`prefer_ctdb = true`） |
 | エンコード | `flac -N --verify`（PCM の MD5 照合） | 同じ。`flac_compression` もサーバと同じ値 |
 | 置き場所 | Inbox の `.spindle-rip-<DiscID>` → `CD/…` へ公開 | Mac のステージング（後述）。組み立ててから公開する考え方は同じ |
@@ -306,6 +306,17 @@ Mac (spindle-agent ui)                                 サーバ (spindle)
     もう 1 つの方式でも読み、**照合の結果が良い方を送る**。採らなかった方の結果も、その盤が Library に入るまで
     Mac のステージングに残す（送らない。返却後に比べ直せるように）。照合はどの方式でも同じコードで行う。
     AccurateRip / CTDB で一致すれば、照合の及ぶ範囲（先頭・末尾の端を除く。D-83）はどの方式で読んでも正しいと言える
+- **フェーズ 0 の結果（2026-12-08）**: 判断と理由は [D-122](../decisions/D-122.md)。実機は PIONEER BD-RW BDR-UD02（USB、トレイ）、盤は 2 トラックのシングル
+  - 自動マウント（`cddafs`）は外さなくてよい。マウント中でも外した後でも `cd-paranoia` で読め、2 回の sha1 が一致した
+  - ディスクの出し入れは IOKit のポーリングで約 1 秒以内に検知できた（`IOCDMedia` が現れる）。数秒後に cddafs が自動マウントした
+  - TOC は `IOCDMedia` の `TOC` プロパティ（format 2 の生バイト列）から、サーバの `Toc` と同じ LBA（0 / 20144、リードアウト 40290）を得た。
+    MusicBrainz Disc ID は `Pmj4hPdkGckCxpSFFMoexmR6r1s-`
+  - ドライブ型番は `Device Characteristics` の Vendor / Product で、AccurateRip の表の `PIONEER  - BD-RW   BDR-UD02`（オフセット +667）と引けた
+  - `cd-paranoia -e -r -d /dev/rdisk4 -- "1-2[04:28.45]"` で全体を 1 本で読め、+667 を当てて AccurateRip Verified（信頼度 2）・CTDB Verified（信頼度 31）。
+    ARv1 / ARv2 / CTDB は `e94e5715 2c844ee4 1a2c374c` / `81089498 4374c733 2aa4359b`。IOKit での直読みの実験は要らなかった
+  - ISRC は ioctl で読めた。MCN は EIO（盤に MCN が無い）。ioctl は sudo 不要で、マウント中も動く
+  - **まだ確かめていない**: 同じ盤をサーバでも取り込んだときの CRC との比較（利用者の確認待ち）、傷のある盤、Enhanced CD の実盤、別のドライブ、
+    トレイの排出の実機確認、Cloudflare Access のトークンで `/api/agent/` に届くか
 - 仕様にない判断を見つけたら止めて聞く（CLAUDE.md）。新しい判断は `docs/decisions/` の次の番号（D-120〜）で記録
 - DB のスキーマを変えるなら新しいマイグレーションを足す（既存は書き換えない）
 
