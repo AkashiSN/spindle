@@ -92,7 +92,27 @@ impl From<crate::Error> for ManagerError {
 
 struct Running {
     id: DiscId,
+    /// 吸っている盤の TOC（CTDB 形式）
+    toc: String,
     token: CancellationToken,
+    /// 吸い出しの間に盤が抜かれた・別の盤を見た。終わっても自動では排出しない
+    disturbed: bool,
+}
+
+/// 取り込みを始められなかった理由。`Retry` は読み取り側の一時的な誤りで次の周回でやり直し、
+/// `Hold` は盤を入れ直すか利用者がやり直すまで同じ盤では試さない（create の途中の失敗で
+/// 壊れた盤のディレクトリを毎秒作らないため）
+enum StartError {
+    Retry(ManagerError),
+    Hold(ManagerError),
+}
+
+impl From<StartError> for ManagerError {
+    fn from(e: StartError) -> Self {
+        match e {
+            StartError::Retry(e) | StartError::Hold(e) => e,
+        }
+    }
 }
 
 struct Inner {
@@ -112,7 +132,8 @@ pub struct RipManager {
     inner: Mutex<Inner>,
     /// tick・rerip・eject を直列にする（同じ盤を 2 回始めない）
     op: tokio::sync::Mutex<()>,
-    task: Mutex<Option<JoinHandle<()>>>,
+    /// 取り込みのタスク（wait_idle が全部待つ。rerip が前の終わり際を落とさないよう積む）
+    tasks: Mutex<Vec<JoinHandle<()>>>,
     me: Weak<RipManager>,
 }
 
@@ -183,7 +204,7 @@ impl RipManager {
                 },
             }),
             op: tokio::sync::Mutex::new(()),
-            task: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
             me: me.clone(),
         })
     }
@@ -233,14 +254,14 @@ impl RipManager {
             return Err(ManagerError::Busy);
         }
         let store = Arc::clone(&self.cfg.pipeline.store);
-        if !store.disc_dir(from).is_dir() {
-            return Err(ManagerError::NotFound);
-        }
         let old = {
             let (store, from) = (Arc::clone(&store), from.clone());
-            tokio::task::spawn_blocking(move || store.load(&from))
-                .await
-                .map_err(|e| ManagerError::Store(joined(e).into()))??
+            tokio::task::spawn_blocking(move || {
+                store.disc_dir(&from).is_dir().then(|| store.load(&from))
+            })
+            .await
+            .map_err(|e| ManagerError::Store(joined(e).into()))?
+            .ok_or(ManagerError::NotFound)??
         };
         let snap = self.monitor.snapshot();
         let toc = audio_toc(&snap).ok_or(ManagerError::NoDisc)?.clone();
@@ -258,7 +279,10 @@ impl RipManager {
         if free < MIN_FREE_BYTES {
             return Err(ManagerError::Blocked(space_message(free)));
         }
-        let id = self.start(toc, &snap, now_epoch()).await?;
+        let id = self
+            .start(toc, &snap, now_epoch())
+            .await
+            .map_err(ManagerError::from)?;
         lock(&self.inner).handled = Some(ctdb);
         self.publish();
         Ok(id)
@@ -295,7 +319,7 @@ impl RipManager {
     /// 走っている取り込みが終わるまで待つ
     pub async fn wait_idle(&self) {
         loop {
-            let h = lock(&self.task).take();
+            let h = lock(&self.tasks).pop();
             match h {
                 Some(h) => {
                     if let Err(e) = h.await {
@@ -343,20 +367,18 @@ impl RipManager {
     async fn judge(&self, snap: &DriveStatus, now: i64) {
         let toc = match audio_toc(snap) {
             Some(t) => t.clone(),
-            None => {
-                let mut inner = lock(&self.inner);
-                inner.handled = None;
-                inner.known_disc = None;
-                // DiscOk で TOC が読めない・音声トラックが無い（DVD・データ CD など）
-                inner.blocked = (snap.state == DriveState::DiscOk && inner.ripping.is_none())
-                    .then(|| NOT_AUDIO.to_owned());
-                return;
-            }
+            None => return self.forget_disc(snap),
         };
         let ctdb = toc.ctdb_toc();
         {
             let mut inner = lock(&self.inner);
-            if inner.ripping.is_some() || inner.handled.as_deref() == Some(ctdb.as_str()) {
+            if let Some(r) = inner.ripping.as_mut() {
+                if r.toc != ctdb {
+                    r.disturbed = true;
+                }
+                return;
+            }
+            if inner.handled.as_deref() == Some(ctdb.as_str()) {
                 return;
             }
             inner.handled = Some(ctdb.clone());
@@ -390,9 +412,31 @@ impl RipManager {
             Ok(_) => {}
             Err(e) => return self.retry_later(format!("Mac の空き容量を調べられません（{e}）")),
         }
-        if let Err(e) = self.start(toc, snap, now).await {
-            self.retry_later(format!("取り込みを始められません（{e}）"));
+        match self.start(toc, snap, now).await {
+            Ok(_) => {}
+            Err(StartError::Retry(e)) => {
+                self.retry_later(format!("取り込みを始められません（{e}）"))
+            }
+            Err(StartError::Hold(e)) => {
+                lock(&self.inner).blocked = Some(format!(
+                    "取り込みを始められません（{e}）。盤を入れ直すとやり直します"
+                ));
+            }
         }
+    }
+
+    /// 音楽 CD の TOC が無い（盤が無い・読めない）ときの状態: 扱った TOC を忘れ（入れ直せばまた
+    /// 判断する）、吸い出し中なら盤が抜かれたと覚える
+    fn forget_disc(&self, snap: &DriveStatus) {
+        let mut inner = lock(&self.inner);
+        inner.handled = None;
+        inner.known_disc = None;
+        if let Some(r) = inner.ripping.as_mut() {
+            r.disturbed = true;
+        }
+        // DiscOk で TOC が読めない・音声トラックが無い（DVD・データ CD など）
+        inner.blocked = (snap.state == DriveState::DiscOk && inner.ripping.is_none())
+            .then(|| NOT_AUDIO.to_owned());
     }
 
     /// 帯に理由を出し、同じ盤を次の周回でもう一度判断する
@@ -403,16 +447,22 @@ impl RipManager {
     }
 
     /// 新しい盤を作って取り込みのタスクを始める
-    async fn start(&self, toc: Toc, snap: &DriveStatus, now: i64) -> Result<DiscId, ManagerError> {
-        let me = self.me.upgrade().ok_or(ManagerError::Busy)?;
-        let env = self.cfg.pipeline.env()?;
+    async fn start(&self, toc: Toc, snap: &DriveStatus, now: i64) -> Result<DiscId, StartError> {
+        use StartError::{Hold, Retry};
+        let me = self.me.upgrade().ok_or(Hold(ManagerError::Busy))?;
+        let env = self
+            .cfg
+            .pipeline
+            .env()
+            .map_err(|e| Retry(ManagerError::Store(e)))?;
         let device = {
             let f = Arc::clone(&self.cfg.device_path);
             tokio::task::spawn_blocking(move || f())
                 .await
-                .map_err(|e| ManagerError::Store(joined(e).into()))?
-                .map_err(ManagerError::Drive)?
+                .map_err(|e| Retry(ManagerError::Store(joined(e).into())))?
+                .map_err(|e| Retry(ManagerError::Drive(e)))?
         };
+        let ctdb = toc.ctdb_toc();
         let record = {
             let store = Arc::clone(&env.store);
             let n = NewDisc {
@@ -424,7 +474,8 @@ impl RipManager {
             };
             tokio::task::spawn_blocking(move || store.create(n))
                 .await
-                .map_err(|e| ManagerError::Store(joined(e).into()))??
+                .map_err(|e| Hold(ManagerError::Store(joined(e).into())))?
+                .map_err(|e| Hold(ManagerError::Store(e)))?
         };
         let id = record.id.clone();
         let reader = (self.cfg.reader)(&device);
@@ -441,7 +492,9 @@ impl RipManager {
             let mut inner = lock(&self.inner);
             inner.ripping = Some(Running {
                 id: id.clone(),
+                toc: ctdb,
                 token: token.clone(),
+                disturbed: false,
             });
             inner.known_disc = None;
             inner.blocked = None;
@@ -449,7 +502,10 @@ impl RipManager {
         emit_disc(&env, &id).await;
         let task_id = id.clone();
         let handle = tokio::spawn(async move { me.run(env, core, task_id, token).await });
-        *lock(&self.task) = Some(handle);
+        let mut tasks = lock(&self.tasks);
+        tasks.retain(|h| !h.is_finished());
+        tasks.push(handle);
+        drop(tasks);
         self.publish();
         Ok(id)
     }
@@ -475,33 +531,63 @@ impl RipManager {
             }
         };
         if let Some(r) = &done {
-            let (drive, monitor) = (Arc::clone(&self.cfg.drive), Arc::clone(&self.monitor));
-            match tokio::task::spawn_blocking(move || {
-                monitor.eject_and_poll(drive.as_ref(), now_epoch())
-            })
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("警告: 取り込みの後の排出に失敗しました（{e}）"),
-                Err(e) => eprintln!("警告: 排出のタスクが異常終了しました（{e}）"),
+            let disturbed = lock(&self.inner)
+                .ripping
+                .as_ref()
+                .is_some_and(|x| x.id == id && x.disturbed);
+            if disturbed {
+                eprintln!("盤 {id} の取り込みの間に盤が入れ替わったので、排出しません");
+            } else {
+                self.eject_if_same(&r.toc).await;
             }
-            // 排出できずに盤が残っていれば、それは取り込み済みの盤
             let snap = self.monitor.snapshot();
-            if audio_toc(&snap).is_some_and(|t| t.ctdb_toc() == r.toc) {
-                lock(&self.inner).known_disc = Some(id.clone());
+            match audio_toc(&snap) {
+                // 排出した（盤が無い）: 扱った TOC を忘れ、同じ盤を入れ直せば「取り込み済み」と出す
+                None => self.forget_disc(&snap),
+                // 排出しなかった・できなかった盤が残っていれば、それは取り込み済みの盤
+                Some(t) if t.ctdb_toc() == r.toc => {
+                    lock(&self.inner).known_disc = Some(id.clone());
+                }
+                Some(_) => {}
             }
         }
         emit_disc(&env, &id).await;
+        // 照合でオフセットを学習していれば帯の値も変わる
+        let snap = self.monitor.snapshot();
+        self.refresh_offset(&snap).await;
+        // 吸い出し中を外すのは最後（ここから先に await は無い）
         {
             let mut inner = lock(&self.inner);
             if inner.ripping.as_ref().is_some_and(|r| r.id == id) {
                 inner.ripping = None;
             }
         }
-        // 照合でオフセットを学習していれば帯の値も変わる
-        let snap = self.monitor.snapshot();
-        self.refresh_offset(&snap).await;
         self.publish();
+    }
+
+    /// いまドライブの盤を読み直し、`toc` の盤のときだけ排出する（取り込んだ盤でない盤を出さない）
+    async fn eject_if_same(&self, toc: &str) {
+        let (drive, monitor, want) = (
+            Arc::clone(&self.cfg.drive),
+            Arc::clone(&self.monitor),
+            toc.to_owned(),
+        );
+        let res = tokio::task::spawn_blocking(move || {
+            match drive.read_toc() {
+                Ok(t) if t.ctdb_toc() == want => {}
+                Ok(_) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+            monitor.eject_and_poll(drive.as_ref(), now_epoch())?;
+            Ok(true)
+        })
+        .await;
+        match res {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => eprintln!("ドライブの盤が取り込んだ盤と違うので、排出しません"),
+            Ok(Err(e)) => eprintln!("警告: 取り込みの後の排出に失敗しました（{e}）"),
+            Err(e) => eprintln!("警告: 排出のタスクが異常終了しました（{e}）"),
+        }
     }
 
     /// 今の状態から帯を作り、変わっていれば流す
