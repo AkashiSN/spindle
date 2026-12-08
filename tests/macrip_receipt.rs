@@ -5,8 +5,8 @@
 
 use spindle::fsroot::RootDir;
 use spindle::import::macrip::{
-    read_receipt, receipt_dir, with_receipt, FileRecord, FileState, Generation, MacRipError,
-    MacRipLocks, Receipt, RECEIPT_NAME, RECEIPT_VERSION,
+    read_receipt, receipt_dir, with_macrip_lock, with_receipt, with_receipt_forced, FileRecord,
+    FileState, Generation, MacRipError, MacRipLocks, Receipt, RECEIPT_NAME, RECEIPT_VERSION,
 };
 use spindle_cd::sendproto::{content_sha256, ManifestFile, RipManifest};
 
@@ -145,6 +145,88 @@ fn with_receipt_writes_atomically_and_survives_reread() {
     // 新しい RootDir で開き直しても同じものが読める
     let reopened = RootDir::open(dir.path()).unwrap();
     assert_eq!(read_receipt(&reopened, RIP).unwrap().unwrap(), second);
+}
+
+#[test]
+fn forced_write_bumps_seq_even_without_change() {
+    let (_dir, inbox) = inbox();
+    let locks = MacRipLocks::default();
+    with_receipt(&inbox, &locks, RIP, |r| {
+        *r = Some(new_receipt());
+        Ok(())
+    })
+    .unwrap();
+    let before = read_receipt(&inbox, RIP).unwrap().unwrap();
+    assert_eq!(before.seq, 1);
+    // 同じ秒・同じ値で 2 回: 強制の書き込みはそのたびに seq を 1 上げる
+    for expected in [2, 3] {
+        with_receipt_forced(&inbox, &locks, RIP, |r| {
+            r.as_mut().unwrap().updated_at = NOW;
+            Ok(())
+        })
+        .unwrap();
+        let now = read_receipt(&inbox, RIP).unwrap().unwrap();
+        assert_eq!(now.seq, expected);
+        assert_eq!(Receipt { seq: 1, ..now }, before, "seq のほかは変わらない");
+    }
+    // 通常の呼び出しは同じ値なら書かない
+    with_receipt(&inbox, &locks, RIP, |_| Ok(())).unwrap();
+    assert_eq!(read_receipt(&inbox, RIP).unwrap().unwrap().seq, 3);
+    // 受信記録が無いままなら強制でも何も作らない
+    let other = "ffffffffffffffffffffffffffffffff";
+    with_receipt_forced(&inbox, &locks, other, |_| Ok(())).unwrap();
+    assert!(read_receipt(&inbox, other).unwrap().is_none());
+}
+
+#[test]
+fn macrip_lock_serializes_with_with_receipt() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    let (_dir, inbox) = inbox();
+    let inbox = Arc::new(inbox);
+    let locks = MacRipLocks::default();
+    let released = Arc::new(AtomicBool::new(false));
+    let (held_tx, held_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+
+    let holder = {
+        let locks = locks.clone();
+        let released = released.clone();
+        std::thread::spawn(move || {
+            with_macrip_lock(&locks, RIP, || {
+                held_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                released.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+        })
+    };
+    held_rx.recv().unwrap();
+
+    let writer = {
+        let locks = locks.clone();
+        let inbox = inbox.clone();
+        let released = released.clone();
+        std::thread::spawn(move || {
+            with_receipt(&inbox, &locks, RIP, |r| {
+                // 鍵を持つ側が手放すまで中に入れない
+                assert!(released.load(Ordering::SeqCst));
+                *r = Some(new_receipt());
+                Ok(())
+            })
+            .unwrap();
+        })
+    };
+    // writer が鍵を待っている間は受信記録ができない
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(read_receipt(&inbox, RIP).unwrap().is_none());
+    go_tx.send(()).unwrap();
+    holder.join().unwrap();
+    writer.join().unwrap();
+    assert_eq!(read_receipt(&inbox, RIP).unwrap().unwrap().seq, 1);
 }
 
 #[test]

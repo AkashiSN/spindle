@@ -311,6 +311,17 @@ mod tests {
     }
 
     #[test]
+    fn begin_with_receipt_without_generations_starts_generation_1() {
+        let r = receipt(Vec::new());
+        for resend in [false, true] {
+            assert_eq!(
+                decide_begin(Some(&r), &req(resend), DEV, None).unwrap(),
+                BeginDecision::NewGeneration { generation: 1 }
+            );
+        }
+    }
+
+    #[test]
     fn begin_same_content_after_publish_returns_existing() {
         let r = receipt(vec![published(1)]);
         for p in [

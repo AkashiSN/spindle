@@ -9,6 +9,7 @@ pub mod receipt;
 
 pub use begin::{decide_begin, validate_manifest, BeginDecision, Placement};
 pub use receipt::{
-    generation_dir, read_receipt, receipt_dir, with_receipt, FileRecord, FileState, Generation,
-    MacRipError, MacRipLocks, Published, Receipt, RECEIPT_NAME, RECEIPT_PREFIX, RECEIPT_VERSION,
+    generation_dir, read_receipt, receipt_dir, with_macrip_lock, with_receipt, with_receipt_forced,
+    FileRecord, FileState, Generation, MacRipError, MacRipLocks, Published, Receipt, RECEIPT_NAME,
+    RECEIPT_PREFIX, RECEIPT_VERSION,
 };

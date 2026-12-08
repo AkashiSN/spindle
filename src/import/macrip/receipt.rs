@@ -235,28 +235,75 @@ pub fn read_receipt(inbox: &RootDir, rip_id: &str) -> Result<Option<Receipt>, Ma
     Ok(Some(r))
 }
 
-/// tmp + fsync + rename で書く（呼び出し側が鍵を持つ）。ディレクトリが無ければ作る
-fn write_receipt(inbox: &RootDir, r: &Receipt) -> Result<(), MacRipError> {
+/// [`write_receipt`] の途中の段階。試験で故障を差し込む・段階を記録するためのもの
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteStep {
+    /// 受信記録のディレクトリがある（作った直後を含む）
+    DirReady,
+    /// tmp に書いて fsync した（rename の前）
+    TmpWritten,
+    /// Inbox の root を fsync した（受信記録のファイルが無かったときだけ）
+    ParentSynced,
+}
+
+type Hook<'a> = &'a dyn Fn(WriteStep) -> Result<(), MacRipError>;
+
+fn no_hook(_: WriteStep) -> Result<(), MacRipError> {
+    Ok(())
+}
+
+/// tmp + fsync + rename で書く（呼び出し側が鍵を持つ）。ディレクトリが無ければ作る。
+/// `fresh`（書く前に `rip.json` が無かった）なら、rename の後で Inbox の root も fsync して
+/// 受信記録のディレクトリのエントリを永続化する。ディレクトリの有無ではなくファイルの有無で決めるので、
+/// mkdir の後で書き込みに失敗した後のやり直し（ディレクトリは既にある）でも root を fsync する。
+/// 失敗したら tmp を消す（消せなければ残す。`.spindle-tmp-*` は GC が片付ける）
+fn write_receipt(
+    inbox: &RootDir,
+    r: &Receipt,
+    fresh: bool,
+    hook: Hook<'_>,
+) -> Result<(), MacRipError> {
     let dir = receipt_dir(&r.rip_id)?;
-    let created = match inbox.stat(&dir) {
-        Ok(_) => false,
-        Err(FsError::NotFound) => {
-            inbox.create_dir_all(&dir)?;
-            true
-        }
-        Err(e) => return Err(e.into()),
-    };
+    inbox.create_dir_all(&dir)?;
+    hook(WriteStep::DirReady)?;
     let bytes = serde_json::to_vec_pretty(r)?;
     let (tmp, mut file) = inbox.create_tmp(Some(&dir))?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
+    let written = (|| -> Result<(), MacRipError> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        hook(WriteStep::TmpWritten)?;
+        inbox.replace_file(&tmp, &receipt_path(&r.rip_id)?)?;
+        Ok(())
+    })();
     drop(file);
-    inbox.replace_file(&tmp, &receipt_path(&r.rip_id)?)?;
-    if created {
-        // 新しく作ったディレクトリのエントリを Inbox の側でも永続化する
+    if let Err(e) = written {
+        match inbox.unlink(&tmp) {
+            Ok(()) | Err(FsError::NotFound) => {}
+            Err(u) => tracing::warn!(
+                "受信記録の tmp {} を消せない（GC に任せる）: {u}",
+                tmp.as_str()
+            ),
+        }
+        return Err(e);
+    }
+    if fresh {
         inbox.fsync_dir(None)?;
+        hook(WriteStep::ParentSynced)?;
     }
     Ok(())
+}
+
+/// rip_id ごとの鍵だけを取って `f` を走らせる（受信記録は読み書きしない）。受信記録が読めない・無いときにも
+/// 同じ鍵で直列化したい処理（却下の記録・壊れた受信記録の GC など）が使う。不正な id では鍵の表に項を作らない
+pub fn with_macrip_lock<T>(
+    locks: &MacRipLocks,
+    rip_id: &str,
+    f: impl FnOnce() -> Result<T, MacRipError>,
+) -> Result<T, MacRipError> {
+    check_rip_id(rip_id)?;
+    let entry = locks.entry(rip_id);
+    let _guard = lock(&entry);
+    f()
 }
 
 /// 鍵の中で受信記録を読み、`f` で変え、変わっていれば `seq` を 1 上げて書く。`f` が Err なら書かない。
@@ -268,34 +315,54 @@ pub fn with_receipt<T>(
     rip_id: &str,
     f: impl FnOnce(&mut Option<Receipt>) -> Result<T, MacRipError>,
 ) -> Result<T, MacRipError> {
-    // 不正な id で鍵の表に項を作らない
-    check_rip_id(rip_id)?;
-    let entry = locks.entry(rip_id);
-    let _guard = lock(&entry);
-    let before = read_receipt(inbox, rip_id)?;
-    let mut cur = before.clone();
-    let out = f(&mut cur)?;
-    match (&before, cur) {
-        (Some(_), None) => Err(MacRipError::BadRequest(
-            "受信記録は with_receipt では消さない".into(),
-        )),
-        (_, None) => Ok(out),
-        (before, Some(mut r)) => {
-            if r.rip_id != rip_id {
-                return Err(MacRipError::BadRequest(format!(
-                    "受信記録の rip_id {:?} が鍵と合わない",
-                    r.rip_id
-                )));
+    with_receipt_impl(inbox, locks, rip_id, false, &no_hook, f)
+}
+
+/// [`with_receipt`] と同じだが、`f` の後に受信記録があれば中身が変わっていなくても書き、`seq` を 1 上げる
+/// （同じ秒・同じ値の書き込みでも、状態の問い合わせの順序づけを進めたいとき）
+pub fn with_receipt_forced<T>(
+    inbox: &RootDir,
+    locks: &MacRipLocks,
+    rip_id: &str,
+    f: impl FnOnce(&mut Option<Receipt>) -> Result<T, MacRipError>,
+) -> Result<T, MacRipError> {
+    with_receipt_impl(inbox, locks, rip_id, true, &no_hook, f)
+}
+
+fn with_receipt_impl<T>(
+    inbox: &RootDir,
+    locks: &MacRipLocks,
+    rip_id: &str,
+    force: bool,
+    hook: Hook<'_>,
+    f: impl FnOnce(&mut Option<Receipt>) -> Result<T, MacRipError>,
+) -> Result<T, MacRipError> {
+    with_macrip_lock(locks, rip_id, || {
+        let before = read_receipt(inbox, rip_id)?;
+        let mut cur = before.clone();
+        let out = f(&mut cur)?;
+        match (&before, cur) {
+            (Some(_), None) => Err(MacRipError::BadRequest(
+                "受信記録は with_receipt では消さない".into(),
+            )),
+            (_, None) => Ok(out),
+            (before, Some(mut r)) => {
+                if r.rip_id != rip_id {
+                    return Err(MacRipError::BadRequest(format!(
+                        "受信記録の rip_id {:?} が鍵と合わない",
+                        r.rip_id
+                    )));
+                }
+                let prev_seq = before.as_ref().map_or(0, |b| b.seq);
+                r.seq = prev_seq;
+                if force || before.as_ref() != Some(&r) {
+                    r.seq = prev_seq.saturating_add(1);
+                    write_receipt(inbox, &r, before.is_none(), hook)?;
+                }
+                Ok(out)
             }
-            let prev_seq = before.as_ref().map_or(0, |b| b.seq);
-            r.seq = prev_seq;
-            if before.as_ref() != Some(&r) {
-                r.seq = prev_seq.saturating_add(1);
-                write_receipt(inbox, &r)?;
-            }
-            Ok(out)
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -329,5 +396,90 @@ mod tests {
         let s = serde_json::to_string(&rec).unwrap();
         let back: FileRecord = serde_json::from_str(&s).unwrap();
         assert_eq!(back, rec);
+    }
+
+    #[test]
+    fn macrip_lock_rejects_bad_ids_without_growing_table() {
+        let locks = MacRipLocks::default();
+        let r = with_macrip_lock(&locks, "../x", || Ok(()));
+        assert!(matches!(r, Err(MacRipError::BadRequest(_))));
+        assert_eq!(locks.entries(), 0);
+        with_macrip_lock(&locks, "0123456789abcdef0123456789abcdef", || Ok(())).unwrap();
+        assert_eq!(locks.entries(), 1);
+    }
+
+    /// mkdir の後で書き込みが失敗 → tmp は消え、やり直し（ディレクトリは既にある）でも Inbox の root を fsync する
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retry_after_failure_past_mkdir_still_syncs_parent_and_leaves_no_tmp() {
+        use std::cell::RefCell;
+
+        const RIP: &str = "0123456789abcdef0123456789abcdef";
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = RootDir::open(dir.path()).unwrap();
+        let locks = MacRipLocks::default();
+        let new = || Receipt {
+            version: RECEIPT_VERSION,
+            rip_id: RIP.into(),
+            device_uuid: "device-a".into(),
+            content_sha256: "0".repeat(64),
+            created_at: 1,
+            updated_at: 1,
+            generations: Vec::new(),
+            gone_at: None,
+            seq: 0,
+        };
+
+        // 1 回目: tmp に書いた後（rename の前）で落ちる
+        let fail = |s: WriteStep| match s {
+            WriteStep::TmpWritten => Err(MacRipError::NoSpace),
+            _ => Ok(()),
+        };
+        let r = with_receipt_impl(&inbox, &locks, RIP, false, &fail, |r| {
+            *r = Some(new());
+            Ok(())
+        });
+        assert!(matches!(r, Err(MacRipError::NoSpace)));
+        let rdir = dir.path().join(receipt_dir(RIP).unwrap().as_str());
+        assert!(rdir.is_dir(), "mkdir は済んでいる");
+        assert_eq!(
+            std::fs::read_dir(&rdir).unwrap().count(),
+            0,
+            "tmp を残さない"
+        );
+        assert!(read_receipt(&inbox, RIP).unwrap().is_none());
+
+        // やり直し: ディレクトリはあるが rip.json が無いので root を fsync する
+        let steps = RefCell::new(Vec::new());
+        let record = |s: WriteStep| {
+            steps.borrow_mut().push(s);
+            Ok(())
+        };
+        with_receipt_impl(&inbox, &locks, RIP, false, &record, |r| {
+            *r = Some(new());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            *steps.borrow(),
+            vec![
+                WriteStep::DirReady,
+                WriteStep::TmpWritten,
+                WriteStep::ParentSynced
+            ]
+        );
+        assert_eq!(read_receipt(&inbox, RIP).unwrap().unwrap().seq, 1);
+
+        // 既にある受信記録の更新では root を fsync しない
+        steps.borrow_mut().clear();
+        with_receipt_impl(&inbox, &locks, RIP, false, &record, |r| {
+            r.as_mut().unwrap().updated_at = 2;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            *steps.borrow(),
+            vec![WriteStep::DirReady, WriteStep::TmpWritten]
+        );
     }
 }
