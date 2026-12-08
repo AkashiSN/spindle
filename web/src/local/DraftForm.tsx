@@ -98,7 +98,7 @@ export function DraftForm({ draft, base, categories, onChange, onSearch, readOnl
   const [editingState, setEditing] = useState<Editing | null>(null)
   // 読み取りだけの間は編集中の欄を持たない（編集の途中で読み取りだけになったら、欄は文字に戻り、確定・
   // 取り消しの経路はどれも何もしない）。描画中に state は変えず、ここで導く
-  // （承認済み・配置済みは戻らないので、読み取りだけが外れて前の編集が見えることは実際には無い）
+  // （読み取りだけの切り替えでは親が key を変えてこのフォームを作り直すので、外れたときに前の編集は戻らない）
   const editing = readOnly ? null : editingState
   const session = useRef(editSession())
   const albumRef = useRef<HTMLTableElement>(null)

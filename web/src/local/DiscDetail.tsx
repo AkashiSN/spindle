@@ -65,7 +65,7 @@ import {
   type CopyTarget,
 } from './lib/draft'
 import { newerRev, SaveQueues } from './lib/saveQueue'
-import { serverOwned } from './lib/send'
+import { draftFormKey, serverOwned } from './lib/send'
 
 const OFFSET_SOURCE_LABELS: Record<OffsetSource, string> = {
   manual: '手動で指定',
@@ -748,6 +748,7 @@ export function DiscPane({
           </p>
         )}
         <DraftForm
+          key={draftFormKey(id, readOnly)}
           draft={form}
           base={base}
           categories={categories}

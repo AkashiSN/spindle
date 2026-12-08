@@ -5,6 +5,7 @@ import {
   bandSendSummary,
   canSendDraft,
   discSendLine,
+  draftFormKey,
   failureView,
   formatEta,
   formatSpeed,
@@ -288,6 +289,17 @@ describe('shouldOpenLogin', () => {
   it('止まっていない進み具合では開かず、待ちは保つ', () => {
     expect(shouldOpenLogin(view({ active: 'a', total_in_run: 1 }), true)).toEqual({ open: false, awaiting: true })
     expect(shouldOpenLogin(null, true)).toEqual({ open: false, awaiting: true })
+  })
+})
+
+describe('draftFormKey', () => {
+  it('読み取りだけの切り替え（false → true → false）のたびに変わる', () => {
+    const a = draftFormKey('d', false)
+    const b = draftFormKey('d', true)
+    const c = draftFormKey('d', false)
+    expect(b).not.toBe(a)
+    expect(c).not.toBe(b)
+    expect(draftFormKey('e', false)).not.toBe(a)
   })
 })
 

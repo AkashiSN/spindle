@@ -212,6 +212,14 @@ export function shouldOpenLogin(next: SendView | null, awaiting: boolean): { ope
   return { open: false, awaiting }
 }
 
+/**
+ * 下書きのフォームの key。読み取りだけに切り替わるたびに変え、フォームを作り直して編集中の欄（と編集の
+ * セッション）を捨てる（承認済みの件はサーバで差し戻されうるので、読み取りだけが外れたとき前の編集を戻さない）
+ */
+export function draftFormKey(discId: string, readOnly: boolean): string {
+  return `${discId}:${readOnly ? 'ro' : 'rw'}`
+}
+
 /** 送信の操作の失敗を画面の一行に */
 export function sendErrorMessage(e: unknown): string {
   if (e instanceof ApiError) {
