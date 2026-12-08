@@ -9,7 +9,8 @@
 //!   空き容量が MIN_FREE_BYTES 未満 → blocked
 //!   それ以外                 → 新しい盤を作り、スリープを止めて rip_disc をタスクで走らせる
 //!                              → Done なら排出、失敗・取り消しは排出しない（すぐ取り込み直せるように）
-//! 盤が抜かれたら扱った TOC を忘れる（入れ直せばまた判断する）
+//! 盤が抜かれたら扱った TOC を忘れる（入れ直せばまた判断する）。吸い出し中に盤が無いと見えても
+//! 忘れず、終わった後の周回で盤が無いのを見たときに忘れる
 //! ```
 //!
 //! 状態が変わるたびに `LocalEvent::Drive`（帯）と `LocalEvent::Disc`（盤の作成・終わり）を流す。
@@ -513,13 +514,15 @@ impl RipManager {
     }
 
     /// 音楽 CD の TOC が無い（盤が無い・読めない）ときの状態: 扱った TOC を忘れ（入れ直せばまた
-    /// 判断する）、吸い出し中なら盤が抜かれたと覚える
+    /// 判断する）、吸い出し中なら盤が抜かれたと覚える。吸い出し中は扱った TOC を残す（読み取り中に
+    /// ドライブが一瞬 NotReady を返しただけで忘れると、取り消し・失敗で終わった直後の周回で同じ盤を
+    /// また吸い始めてしまう）。終わった後に盤が無いのを見た周回で忘れる
     fn forget_disc(&self, snap: &DriveStatus) {
         let mut inner = lock(&self.inner);
-        inner.handled = None;
         inner.known_disc = None;
-        if let Some(r) = inner.ripping.as_mut() {
-            r.disturbed = true;
+        match inner.ripping.as_mut() {
+            Some(r) => r.disturbed = true,
+            None => inner.handled = None,
         }
         // DiscOk で TOC が読めない・音声トラックが無い（DVD・データ CD など）
         inner.blocked = (snap.state == DriveState::DiscOk && inner.ripping.is_none())
@@ -630,7 +633,11 @@ impl RipManager {
             let snap = self.monitor.snapshot();
             match audio_toc(&snap) {
                 // 排出した（盤が無い）: 扱った TOC を忘れ、同じ盤を入れ直せば「取り込み済み」と出す
-                None => self.forget_disc(&snap),
+                // （まだ吸い出し中の扱いなので forget_disc は扱った TOC を残す。ここで忘れる）
+                None => {
+                    self.forget_disc(&snap);
+                    lock(&self.inner).handled = None;
+                }
                 // 排出しなかった・できなかった盤が残っていれば、それは取り込み済みの盤
                 Some(t) if t.ctdb_toc() == r.toc => {
                     lock(&self.inner).known_disc = Some(id.clone());

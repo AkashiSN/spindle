@@ -13,7 +13,6 @@ use serde::Serialize;
 use super::{error, UiState};
 use crate::access;
 use crate::catalog::{self, RefreshSummary};
-use crate::rips::settings::RipSettingsStore;
 use crate::state::StateFile;
 use crate::{Error, Result};
 
@@ -210,12 +209,7 @@ pub async fn refresh(State(s): State<Arc<UiState>>) -> Response {
         }
         // 毎回作る（Access のトークンの控えを持ち越さない。ログイン直後の更新が新しいトークンを拾う）
         let server = (s2.server_factory)()?;
-        let summary = catalog::refresh(
-            &s2.catalog,
-            &RipSettingsStore::new(&s2.paths.state_dir),
-            server.as_ref(),
-            now(),
-        )?;
+        let summary = catalog::refresh(&s2.catalog, &s2.settings, server.as_ref(), now())?;
         Ok(Outcome::Done(Json(summary.into())))
     })
     .await;

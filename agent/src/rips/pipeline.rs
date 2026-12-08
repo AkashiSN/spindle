@@ -37,7 +37,7 @@ use spindle_cd::verdict::disc_verdict;
 use spindle_cd::verify::track_state;
 use tokio_util::sync::CancellationToken;
 
-use super::events::{EventBus, LocalEvent};
+use super::events::{summary_of, EventBus, LocalEvent};
 use super::settings::RipSettingsStore;
 use super::store::{DiscId, DiscRecord, DraftFile, RipState, StagingStore, TrackFile};
 use crate::{Error, Result};
@@ -464,6 +464,9 @@ async fn run(
     };
     // 吸い出しの間に直した下書きで同梱ファイルを描く
     let draft = env.store.load_draft(id)?;
+    // 読み取り → エンコードの移りを画面の見出しへ届ける
+    env.events
+        .send(LocalEvent::Disc(summary_of(&record, &draft)));
     // 下書きの保存の API（Task 9）は TOC と合わない下書きを拒むので、ここで合わないのは壊れた
     // draft.json だけ。読み終えた盤を捨てるほうが損が大きいので、警告を出して続ける
     if let Err(e) = draft.metadata.validate(&toc) {

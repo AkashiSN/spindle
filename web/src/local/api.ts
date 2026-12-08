@@ -249,11 +249,14 @@ export function getDisc(id: string, signal?: AbortSignal): Promise<DiscDetail> {
 export function putDraft(
   id: string,
   body: { metadata: DiscMetadata; base?: DiscMetadata; typed: TypedIds; base_rev?: number },
+  opts?: { keepalive?: boolean },
 ): Promise<DraftFile> {
   return apiFetch<DraftFile>(`/api/local/discs/${encodeURIComponent(id)}/draft`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    // タブを閉じるときの送信（ページが消えても要求を最後まで送る）
+    keepalive: opts?.keepalive,
   })
 }
 

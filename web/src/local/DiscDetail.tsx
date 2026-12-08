@@ -1,8 +1,8 @@
 // 真ん中の列: 左で選んだ盤。上から 照合の結論 → トラックごとの照合 → 候補（MusicBrainz）と品番・JAN →
 // 下書きのフォーム。ほかの盤を取り込み中なら、その進み具合を上に小さく出す。
 //
-// 下書きの正はエージェントの draft.json。フォームは開いたときの下書きから作り、入力をやめて 1 秒で
-// PUT する（保存ボタンは置かない）。ほかから保存された（rev が進んだ）下書きは、手元に保存していない
+// 下書きの正はエージェントの draft.json。フォームは開いたときの下書きから作り、欄の入力を確定して
+// （Enter・欄を離れる）1 秒で PUT する（保存ボタンは置かない。タブを閉じるときは待たずに送る）。ほかから保存された（rev が進んだ）下書きは、手元に保存していない
 // 変更が無いときだけ取り込む。
 //
 // 照会は useCdLookup('/api/local/cd/lookup')（サーバの CD 画面と同じ reducer）。reducer の draft は使わず、
@@ -113,7 +113,7 @@ function methodText(m: MethodTrack | null): string {
 }
 
 function recheckMessage(r: RecheckOutcome): string {
-  if (r.outcome === 'repaired') return `CTDB で修復して FLAC を作り直しました: ${verdictHeadline(r.verdict.verdict).text}`
+  if (r.outcome === 'repaired') return `照合した音声で FLAC を作り直しました: ${verdictHeadline(r.verdict.verdict).text}`
   if (r.outcome === 'updated') return `照合し直しました: ${verdictHeadline(r.verdict).text}`
   return '照合し直しました（結果は変わりません）'
 }
@@ -194,7 +194,7 @@ export function DiscPane({
     setEdit((n) => n + 1)
   }, [])
 
-  // ---------------------------------------------------------------- 自動保存（入力をやめて 1 秒）
+  // ---------------------------------------------------------------- 自動保存（確定して 1 秒）
   const latest = useRef({ form, base, typed, edit })
   useEffect(() => {
     latest.current = { form, base, typed, edit }
@@ -309,6 +309,43 @@ export function DiscPane({
     },
     [id],
   )
+
+  // タブを閉じる・再読み込みする（画面が外れる前にページごと消える）ときも、保存していない変更を送る。
+  // 1 秒の待ちを待たずに keepalive で送る（ページが消えても要求は最後まで届く）。届くかは保証されない。
+  // pagehide と beforeunload の両方が来ても同じ変更は 1 回だけ送る。ページが戻ってきた（bfcache）ときは
+  // 保存の結果を取り込む。弾かれたら捨てる（次に開いたとき保存前の下書きに戻る）
+  const leaveSent = useRef(-1)
+  useEffect(() => {
+    const onLeave = () => {
+      const p = pending.current
+      const snap = latest.current
+      if (!(p.dirty && p.valid) || leaveSent.current === snap.edit) return
+      leaveSent.current = snap.edit
+      putDraft(
+        id,
+        {
+          metadata: metadataFromDiscDraft(snap.form),
+          base: snap.base,
+          typed: snap.typed,
+          base_rev: baseRev.current,
+        },
+        { keepalive: true },
+      ).then(
+        (d) => {
+          baseRev.current = d.rev
+          setKnownRev(d.rev)
+          setSaved((cur) => Math.max(cur, snap.edit))
+        },
+        () => {},
+      )
+    }
+    window.addEventListener('pagehide', onLeave)
+    window.addEventListener('beforeunload', onLeave)
+    return () => {
+      window.removeEventListener('pagehide', onLeave)
+      window.removeEventListener('beforeunload', onLeave)
+    }
+  }, [id])
 
   const reapplyMine = (k: Kept<DraftSnapshot>) => {
     conflicts.remove(id, k.key)

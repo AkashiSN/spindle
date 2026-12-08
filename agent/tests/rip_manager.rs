@@ -252,7 +252,10 @@ async fn inserted_disc_starts_rip_automatically() {
     // ScriptedDrive は排出しても盤が残るので、その盤は取り込み済みとして出る
     assert_eq!(v.known_disc, Some(id.clone()));
     let evs = drain(&mut rx);
-    assert_eq!(disc_states(&evs, &id), [RipState::Reading, RipState::Done]);
+    assert_eq!(
+        disc_states(&evs, &id),
+        [RipState::Reading, RipState::Encoding, RipState::Done]
+    );
     assert!(matches!(evs.last(), Some(LocalEvent::Drive(d)) if d.ripping.is_none()));
     // 同じ盤のまま回しても吸い直さない
     r.m.tick(now()).await;
@@ -826,4 +829,98 @@ async fn removal_seen_during_rip_disables_auto_eject() {
     // 入れ直した盤は次の周回で「取り込み済み」と出る
     r.m.tick(now()).await;
     assert_eq!(r.m.drive_view().known_disc, Some(a));
+}
+
+/// 読み始めたら `started` を切り、`gate` が切られたら失敗を返す
+struct GatedFailReader {
+    gate: CancellationToken,
+    started: CancellationToken,
+}
+
+impl DiscReader for GatedFailReader {
+    fn read<'a>(
+        &'a self,
+        _toc: &'a Toc,
+        _out: &'a Path,
+        _progress: &'a (dyn Fn(u64, u64) + Send + Sync),
+        _token: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Vec<TrackRead>, RipError>> {
+        Box::pin(async move {
+            self.started.cancel();
+            self.gate.cancelled().await;
+            Err(RipError::Io(std::io::Error::other("読み取りに失敗した")))
+        })
+    }
+}
+
+/// 吸い出し中にドライブが一瞬 NotReady を返す（盤はそのまま）
+async fn flap(r: &Rig) {
+    r.drive.set_state(DriveState::NotReady);
+    r.m.tick(now()).await;
+    r.drive.set_state(DriveState::DiscOk);
+    r.m.tick(now()).await;
+}
+
+/// 終わった後も同じ盤が入ったままなら吸い直さず、抜いて入れ直せば新しく吸う
+async fn assert_no_restart_until_reinsert(r: &Rig) {
+    for _ in 0..3 {
+        r.m.tick(now()).await;
+        assert_eq!(r.m.busy_disc(), None, "同じ盤のまま吸い直さない");
+    }
+    assert_eq!(
+        store_disc_count(r),
+        1,
+        "失敗した盤のディレクトリを作り足さない"
+    );
+    r.drive.set_state(DriveState::NoDisc);
+    r.m.tick(now()).await;
+    r.drive.set_state(DriveState::DiscOk);
+    r.m.tick(now()).await;
+    if let Some(b) = r.m.busy_disc() {
+        // 取り消しの試験の読み取りは終わらないので止める（失敗の試験はすぐ終わる）
+        let _ = r.m.cancel(&b);
+    }
+    r.m.wait_idle().await;
+    assert_eq!(
+        store_disc_count(r),
+        2,
+        "入れ直した盤の取り込みが始まっていない"
+    );
+}
+
+#[tokio::test]
+async fn flap_during_rip_then_cancel_does_not_restart() {
+    let r = rig(Opts {
+        reader: Arc::new(HangingReader),
+        ..opts()
+    });
+    r.m.tick(now()).await;
+    let a = r.m.busy_disc().expect("取り込みが始まっていない");
+    flap(&r).await;
+    assert_eq!(r.m.busy_disc(), Some(a.clone()));
+    r.m.cancel(&a).unwrap();
+    r.m.wait_idle().await;
+    assert_eq!(r.store.load(&a).unwrap().state, RipState::Cancelled);
+    assert_no_restart_until_reinsert(&r).await;
+}
+
+#[tokio::test]
+async fn flap_during_rip_then_failure_does_not_restart() {
+    let (gate, started) = (CancellationToken::new(), CancellationToken::new());
+    let r = rig(Opts {
+        reader: Arc::new(GatedFailReader {
+            gate: gate.clone(),
+            started: started.clone(),
+        }),
+        ..opts()
+    });
+    r.m.tick(now()).await;
+    let a = r.m.busy_disc().expect("取り込みが始まっていない");
+    started.cancelled().await;
+    flap(&r).await;
+    assert_eq!(r.m.busy_disc(), Some(a.clone()));
+    gate.cancel();
+    r.m.wait_idle().await;
+    assert_eq!(r.store.load(&a).unwrap().state, RipState::Failed);
+    assert_no_restart_until_reinsert(&r).await;
 }
