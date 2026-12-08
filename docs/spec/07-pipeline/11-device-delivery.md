@@ -373,7 +373,7 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
   （`Origin` があれば完全一致、無ければ `Sec-Fetch-Site`）を通す。CORS は許可せず、全応答に `Referrer-Policy: no-referrer` と
   `frame-ancestors 'none'` を付ける。`ui` の多重起動は state の `ui.lock` で防ぐ
   - **見分け**: 上の帯を琥珀色（`#b45309`。サーバの青と別）にし、常に「Mac（ローカル）」「サーバではありません」と出す
-  - **画面構成**: 3 列。左「取り込んだ盤」と真ん中は CD 取り込みの段で中身を入れる（今は枠だけ）。右「ライブラリ」は畳め、
+  - **画面構成**: 3 列。左「取り込んだ盤」と真ん中は CD の取り込み（下の「Mac での CD 取り込み」）。右「ライブラリ」は畳め、
     起動時は開いている。開閉はブラウザの `localStorage` に覚える（オリジンごとなので、既定のポートを固定して起動をまたいで残す）。畳むと右端に細い帯が残る。再生はしない
   - **ライブラリ**: サーバの目録（`GET /api/agent/catalog`）の写しを state の `catalog.json` に、サムネイル（256px）を
     `thumbs/<sha256>.webp` に置く。取得は「ライブラリを更新」を押したときだけ（自動では取らない）。`If-None-Match` で
@@ -383,6 +383,80 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
     品番・JAN を NFKC + 小文字で比べ、品番と JAN は両側から英数字以外を除いて比べる）
   - **Cloudflare Access**: 更新で Access のログインを求められたら（409 `access_login`）、ダイアログの「Cloudflare にログイン」で
     `cloudflared access login <origin>` を走らせ（5 分で打ち切る）、済めば更新をやり直す。更新とログインは同時にそれぞれ 1 つまで
+- **Mac での CD 取り込み**（[D-123](../../decisions/D-123.md)。ドライブは [D-122](../../decisions/D-122.md)、共通部分は [D-120](../../decisions/D-120.md)）:
+  `spindle-agent ui` を開いた Mac に USB ドライブで CD を入れると、すぐ吸い出し・照合・再リップ・CTDB 修復・`flac --verify` まで進み、Mac の
+  ステージングに「未送信」の盤として溜まる（サーバへの送信は別の段。この節は Mac の中で完結する部分）。品質の中核は §7.2 と同じ
+  `rip_core` と共有のエンコード（`flac -<flac_compression> --verify`、STREAMINFO の MD5 照合）で、既定値も同じ（`retry_on_mismatch = 2`、CTDB 優先）。
+  `flac_compression` と `retry_on_mismatch` はサーバの設定の写しを state の `cd/rip-settings.json` に持ち（`GET /api/agent/rip-settings`。
+  「ライブラリを更新」のときだけ取る）、まだ取っていなければ 8 と 2 で吸う
+  - **ステージング**（ファイルが正。メモリの状態は起動時にここから作り直す）:
+    ```
+    <state_dir>/rips/<disc id 16 桁の 16 進>/
+      disc.json   盤の状態。state（reading / encoding / done / failed / interrupted / cancelled）・TOC・ids・tracks・verdict・
+                  rip_id・artifacts（今の成果物の世代。0 = まだ無い）
+      draft.json  下書き（メタデータ・候補を写した直後の値 base・利用者が打った品番 / JAN・rev）。disc.json と別
+      a<N>/       成果物の世代 N。NN.flac・rip.log・disc.cue・disc.toc・spindle-inbox.json。一式で 1 単位で、書いた後に中身を変えない
+      tmp/        作業用（PCM・エンコード途中）。成果物は置かない
+    <state_dir>/cd/offsets.json   学習した読み取りオフセット（型番 → offset・method・confidence・learned_at）
+    ```
+    成果物は新しい世代 `a<N+1>/` に一式を書いて fsync し、`disc.json` の `artifacts` などを書き換える**1 回の耐久書き込みだけが確定点**。
+    途中で止まっても前の世代のままで、新旧は混ざらない。前の世代と確定しなかった世代は消さない（確定しなかった世代は
+    `abandoned-a<M>-<epoch>/` へ外す）。`disc.json` を書くのは盤ごとの鍵の中だけ（ファイルの排他ロックは使わない）。
+    `rip_id`（32 桁の 16 進の乱数）は完成した FLAC の中身と結びつけ、中身が変わるたびに振り直す。起動時に `reading` / `encoding` で残っていた盤は
+    `interrupted` にして `tmp/` を消す（下書きと成果物は残す）。ステージングの同梱ファイルの名前は `rip.log` / `disc.cue` / `disc.toc` で固定
+    （公開の名前は送信のときに描き直す）。FLAC にタグは書かない（サーバが公開のときに下書きから書く。Mac のステージングの FLAC は曲名が出ない）
+  - **自動開始**: 1 秒ごとにドライブを見て、音楽 CD の TOC が前の周回と違うときだけ判断する。吸い出し中なら何もしない。外部コマンドが
+    無ければ止まって入れ方を案内する。同じ TOC の `done` の盤があれば吸わず「取り込み済み」と出す（`failed` / `interrupted` / `cancelled` の盤は
+    数えないので、入れ直せば自動で新しい盤として吸う）。Mac の空きが 4 GiB 未満なら始めない。それ以外は新しい盤を作って吸い始める。
+    盤を作れなかったときは、盤を入れ直すか利用者がやり直すまで同じ盤で毎秒やり直さない。取り込み済みの盤の「もう一度取り込む」と、
+    終わった盤の「取り込み直す」は、いまドライブにある盤が同じ TOC のときだけ受け、いつも**新しい盤**を作る（前の取り込みは残す）。
+    取り込みの間はスリープを止める
+  - **終わり方**: 完了（`done`）なら結論が OK でなくても排出する。ただし排出の直前に TOC を読み直し、取り込んだ盤のときだけ出す
+    （別の盤に替わっていたら出さず、見張りの TOC も読み直す）。失敗（読めない・盤が替わった・抜かれた）と取り消しは排出しない
+    （すぐ取り込み直せるように）。盤が替わる・抜かれる場合、`rip_core` が見るのは開始時だけで、読み取り中の抜き取りは読み取りの誤りとして出る。
+    FLAC は完成扱いで残らない
+  - **結論**（`spindle_cd::verdict`。サーバと共通の規則）: トラックは CTDB か AccurateRip のどちらかがオフセット 0 で一致すれば ok。
+    全トラック ok なら「照合 OK」。どちらかの手法に候補があって合わなければ「一部不一致」。それ以外で、照会の通信が落ちた手法がある
+    なら「未照合（通信に失敗）」、両方を照会できてどちらも見つからなければ「DB に無い」。通信の失敗は `RipReport.lookup_failures`（手法と理由）に
+    記録し、取り込んだ機器は `RipReport.origin` に記録する（`rip.log` の書式は変えない）。画面は「✓ 照合 OK — 返却して大丈夫です」を OK だけに出し、
+    ほかの 3 つは OK と見た目を変える
+  - **再照合**（盤を抜いた後でもできる）: `done` の盤の保存した FLAC をデコードした PCM を、ドライブの代わりの `OfflineDrive`（読み手は `StagedPcmReader`。
+    オフセット 0・吸い直し 0）で `rip_core` に流し、照会・照合・CTDB 修復を吸い出しと同じコードで通し直す。修復もオフセットの検出も無ければ、
+    `a<N+1>/` に FLAC を hard link して、直した記録の同梱ファイルとサイドカーだけを書き、確定する（`rip_id` は同じ）。修復した・オフセットを
+    検出したときは返った PCM で `a<N+1>/` を作り直して確定し、`rip_id` を振り直す。確定はどちらも 1 回の書き込みで、盤の state（`done`）は変えない。
+    音声が同じで、今の記録に結果がある手法の照会が失敗したときは確定せず（502 `lookup_failed`）、今の世代のまま残る。失敗したら `tmp/` を消し、
+    確定しなかった世代を外す。吸い出し中・再照合中は 409 `busy`
+  - **オフセット**: 学習したオフセットは `cd/offsets.json` に置く。読めなければ吸い出しを止める（黙って AccurateRip の表からやり直さない。D-120）。
+    ドライブの表は D-122 の `cd/DriveOffsets.bin`
+  - **外部コマンド**（`tools.rs`）: `cd-paranoia`（`SPINDLE_AGENT_CD_PARANOIA`。`brew install libcdio-paranoia`）・`flac`（`SPINDLE_AGENT_FLAC`。
+    `brew install flac`）・`cloudflared`（`SPINDLE_AGENT_CLOUDFLARED`）。環境変数があればそのファイル、無ければ PATH から探す。
+    環境変数のファイルが実行できなければ誤りにして止め、無ければ帯で案内する
+  - **スリープ**（`sleep.rs`）: 取り込み・再照合の間は IOKit の `IOPMAssertion`（`PreventUserIdleSystemSleep`）でスリープを止める。`caffeinate` は起動しない。
+    プロセスが落ちれば OS が解く。macOS 以外は何もしない
+  - **API**（`/api/local/*`。すべて既存の `guard` の内側）:
+
+    | メソッド・パス | 内容 |
+    |---|---|
+    | `GET /api/local/discs` | 盤の一覧（取り込み中 → 新しい順）と、読めない盤（`broken`。理由つき） |
+    | `GET /api/local/discs/{id}` | 詳細: `summary`・`toc`・`tracks`・`ids`・`report`（rip.log の元の記録）・`verdict`・`draft`・`progress` |
+    | `PUT /api/local/discs/{id}/draft` | 下書きの保存。盤の TOC と合うものだけ。任意の `base_rev` が今の `rev` と違えば 409 `draft_conflict`（書かない） |
+    | `POST /api/local/discs/{id}/rerip` | 新しい盤として取り込み直す（202 `{ id }`）。409 `no_disc` / `different_disc` / `busy` / `blocked` |
+    | `POST /api/local/discs/{id}/recheck` | ディスクなしの再照合（終わるまで待つ。`Unchanged` / `Updated` / `Repaired`）。409 `busy` / `not_done` / `blocked`、502 `lookup_failed` |
+    | `POST /api/local/discs/{id}/cancel` | 吸い出し中の盤の取り消し（202）。409 `not_ripping` |
+    | `POST /api/local/drive/eject` | トレイを開ける。吸い出し中は 409 `busy` |
+    | `POST /api/local/cd/lookup` | MusicBrainz の照会。サーバの `/api/cd/lookup` と同じ入出力・検証 |
+    | `GET /api/local/cd/cover/{release_id}` | ジャケット（Cover Art Archive。サーバの `/api/cd/cover/{release_id}` と同じ写像・キャッシュ） |
+    | `GET /api/local/events` | SSE |
+
+    ドライブを扱えない環境（macOS 以外）では 503 `cd_unavailable`。SSE の event 名は `drive`（帯。ドライブの状態・型番・オフセット・
+    取り込み済みの盤・取り込み中の盤・止めている理由）・`disc`（一覧の 1 件）・`draft_saved`（`{ id, rev }`。状態を持たない。下書きの保存では
+    `disc` を流さない）・`progress`（吸い出しの進捗）。15 秒ごとに keep-alive。受け手が遅れて出来事を落としたら `resync` を流し、画面は一覧と
+    開いている盤を取り直す。盤ごとの最後の進捗は詳細の `progress` で返す（開いた直後に空に見せない）
+  - **画面**: 左は「取り込んだ盤」（印は「照合 OK」「未照合」「DB に無い」など）。真ん中は盤の詳細（結論・トラック・メタデータの下書き）。
+    下書きは入力をやめて 1 秒で自動で保存する（保存ボタンは無い）。MusicBrainz の候補・品番 / JAN の手入力・ジャケットはサーバの取り込みと同じ照会を通す。
+    category の選択肢はライブラリの写しにある category の一覧（Mac は統制語彙を持たない。確定はサーバの承認）
+  - **まだ確かめていないこと**: 新しい画面の実ブラウザでの操作と、実機のドライブでの `spindle-agent ui` からの取り込みの通し
+    （D-123 の「確かめていないこと」）
 - **配布**: macOS（arm64）のバイナリは CI で作り、**署名・公証せず** tar.gz を GitHub
   Release に置く（README に `xattr -d com.apple.quarantine` と Automation の許可を書く。[D-101](../../decisions/D-101.md)）。
   ローカル画面は CI の web ジョブが作った `web/dist-local` を受け取ってから release ビルドに同梱する（空の画面を出さない）

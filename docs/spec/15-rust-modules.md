@@ -110,6 +110,18 @@ agent/                   ワークスペースのクレート `spindle-agent`（
 ├── src/pair.rs          pair と冪等な初期化（`.spindle-device`、「spindle」フォルダ）
 ├── src/adopt.rs         `pair --adopt`（DB 全損後の引き継ぎ）と、途中で落ちたときの続き（D-104）
 ├── src/state.rs  ctx.rs state.json（エージェントの実状態の正本）と耐久化
+├── src/rips/            Mac での CD 取り込み（§7.11、D-123）
+│   ├── store.rs         ステージング（`<state_dir>/rips/<id>/`）。disc.json・draft.json・成果物の世代 `a<N>/`・`tmp/`。確定は 1 回の耐久書き込み、盤ごとの鍵
+│   ├── pipeline.rs      1 枚の取り込み（`rip_core` → エンコード → 世代の確定）と同梱ファイル・サイドカーの書き出し
+│   ├── manager.rs       ドライブの見張り（1 秒）と自動開始・取り込み直し・取り消し・排出・再照合の入口。空き容量・外部コマンドの判断
+│   ├── recheck.rs       ディスクなしの再照合（`OfflineDrive` + 保存 PCM を `rip_core` へ。反映は世代の切り替え）
+│   ├── offsets.rs       学習オフセットの置き場（`cd/offsets.json`。`OffsetStore` の Mac 版）
+│   ├── settings.rs      サーバから写した吸い出しの設定（`cd/rip-settings.json`）
+│   └── events.rs        ローカル画面へ流す出来事（`LocalEvent`: drive / disc / draft_saved / progress。broadcast）
+├── src/ui/              ローカル画面の axum（D-121）: mod.rs（ルート・入口・Cookie）、guard.rs、api.rs（ライブラリ）、
+│                        rips_api.rs（盤・下書き・照会・取り込みの操作）、events.rs（SSE と進捗の控え）、assets.rs
+├── src/tools.rs         外部コマンド（cd-paranoia / flac / cloudflared）の検出と入れ方の案内
+├── src/sleep.rs         取り込み中のスリープ抑止（IOPMAssertion。macOS のみ）
 ├── src/recover.rs  rediscover.rs  plan.rs  exec.rs  batch.rs  playlist.rs
 │                        回復・再発見・再開の照合・実行・パス変更のバッチ・プレイリストの入れ替え
 ├── src/local.rs  pathkey.rs   ローカルの root（`~/Music/spindle`）と canonical_key
@@ -143,6 +155,14 @@ spindle-cd/              ワークスペースのクレート。CD 取り込み�
 ├── src/record.rs        照合の記録の型（読み書きは本体の `db::verify`）
 ├── src/process.rs  temp.rs
 │                        外部プロセスの実行（ExternalCommand。プロセスグループ・タイムアウト・終了コード）と一時ファイルのガード
+├── src/encode.rs        raw PCM の `flac` エンコード（`flac -<N> --verify`）と STREAMINFO の MD5 の照合。サーバ（`cd::place`）と Mac の agent が共有（タグは書かない）
+├── src/flacinfo.rs      FLAC の STREAMINFO の読み取り（デコード不要）。サーバ（`media::fingerprint`）と共有
+├── src/sidecar.rs       サイドカー `spindle-inbox.json` の CD の吸い出しの記録（`RipEntry` / `RipSidecar`）。サーバ（Inbox の配置）と Mac（送信）が同じ形
+├── src/lookupapi.rs     照会 API（`POST /api/cd/lookup`）の入出力と入力の検証・エラー文。サーバのハンドラと Mac の agent が共有
+├── src/endpoints.rs     照会先（AccurateRip・MusicBrainz）の既定値と UA。サーバの設定と Mac が同じ値を使う
+├── src/verdict.rs       盤の照合の結論（`DiscVerdict`: Ok / PartialMismatch / NotInDb / Unverified）とトラックごとの内訳。照会の失敗を「DB に無い」にしない（D-123）
+├── src/fake.rs          試験用の偽物（機能 `fake`）: 偽の Drive・DiscReader・RipLookup・OffsetStore と TOC / CRC 表の組み立て。`spindle-cd` と `spindle-agent` の試験が共有
+├── src/macdrive.rs + macdrive/   Mac の光学ドライブ（`MacDrive`。macOS のみ。IOKit + ioctl。D-122）と、IOKit の生の値を読む純粋関数
 ├── src/net.rs  offset.rs  time.rs  companion.rs
 │                        設定値の型（net.rs: AddressFamily、offset.rs: DriveOffset）、UNIX epoch 秒（time.rs）、
 │                        同梱カバー画像の名前（companion.rs）

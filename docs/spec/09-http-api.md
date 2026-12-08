@@ -184,6 +184,8 @@ GET    /api/agent/catalog                         If-None-Match 可 → 200 { ge
                                                   「ライブラリ」（サーバの目録の写し）。active なアルバムと active なトラックだけ。並びはカテゴリの
                                                   sort_key → アルバムアーティスト → アルバム、曲はディスク番号 → トラック番号。ETag は albums の
                                                   JSON の sha256（generated_at を含めない）。差分は返さず、変われば全体を返す（D-121）
+GET    /api/agent/rip-settings                    → 200 { flac_compression, retry_on_mismatch }（`[encode].flac_compression`・`[rip].retry_on_mismatch`）。
+                                                  Bearer 必須（401）。Mac の取り込みがサーバと同じ値で吸うための写し。「ライブラリを更新」のときだけ取る（D-123）
 GET    /api/agent/artwork/:hash                   → 200 image/webp（256px のサムネイル。原画像は返さない。immutable で長くキャッシュ可）。
                                                   400 bad_request（64 桁の 16 進でない）、404 not_found（サムネイルが無い）、503 artwork_unavailable
 // CatalogAlbum = { id, category, albumartist, album, date, catalog_numbers: [品番], barcodes: [JAN], artwork: sha256 | null,
