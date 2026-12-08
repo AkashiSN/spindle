@@ -5,7 +5,9 @@
 
 pub mod api;
 pub mod assets;
+pub mod events;
 pub mod guard;
+pub mod rips_api;
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -16,15 +18,24 @@ use std::time::Duration;
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{middleware, Json, Router};
 use serde::{Deserialize, Serialize};
+use spindle_cd::coverart::CoverArtClient;
+use spindle_cd::driveoffsets::DriveOffsetTable;
+use spindle_cd::musicbrainz::MusicBrainzClient;
+use tokio_util::sync::CancellationToken;
 
 use crate::catalog::CatalogStore;
 use crate::proc::{drain_shared, snapshot, wait_until};
+use crate::rips::events::{DriveView, EventBus};
+use crate::rips::manager::RipManager;
+use crate::rips::settings::RipSettingsStore;
+use crate::rips::store::{RipState, StagingStore};
 use crate::server::Server;
 use crate::state::StateFile;
 use crate::sync::Paths;
+use crate::tools::{ToolInfo, ToolReport};
 use crate::{Error, Result};
 
 /// ブラウザを開く `open` の上限
@@ -47,6 +58,32 @@ pub struct UiState {
     pub server_factory: ServerFactory,
     /// `cloudflared access login` に使う実行ファイル
     pub cloudflared: PathBuf,
+    /// Mac のステージング（取り込んだ盤）
+    pub store: Arc<StagingStore>,
+    /// 取り込みの見張り。Mac 以外（ドライブを扱えない）なら None
+    pub rips: Option<Arc<RipManager>>,
+    pub events: EventBus,
+    pub musicbrainz: Option<Arc<MusicBrainzClient>>,
+    pub coverart: Option<Arc<CoverArtClient>>,
+    /// 起動時に調べた外部コマンド（cd-paranoia / flac）
+    pub tools: ToolReport,
+    pub settings: Arc<RipSettingsStore>,
+    /// 盤ごとの最後の進捗（`run_ui` が出来事から更新する）
+    pub progress: Arc<events::ProgressBoard>,
+}
+
+/// `run_ui` に渡す取り込み・照会の部品（`main` が OS に合わせて作る）
+pub struct UiServices {
+    pub store: Arc<StagingStore>,
+    pub events: EventBus,
+    pub settings: Arc<RipSettingsStore>,
+    /// `store`・`events`・`settings` を共有して作ったマネージャ。Mac 以外は None
+    pub rips: Option<Arc<RipManager>>,
+    pub musicbrainz: Option<Arc<MusicBrainzClient>>,
+    pub coverart: Option<Arc<CoverArtClient>>,
+    pub tools: ToolReport,
+    /// AccurateRip のドライブ表（`rips` に渡したもの）。起動時に読み、常駐中も期限を見て取り直す
+    pub drive_table: Option<Arc<DriveOffsetTable>>,
 }
 
 pub fn router(state: Arc<UiState>) -> Router {
@@ -57,6 +94,15 @@ pub fn router(state: Arc<UiState>) -> Router {
         .route("/api/local/artwork/{hash}", get(api::artwork))
         .route("/api/local/catalog/refresh", post(api::refresh))
         .route("/api/local/access/login", post(api::access_login))
+        .route("/api/local/events", get(events::events))
+        .route("/api/local/discs", get(rips_api::discs))
+        .route("/api/local/discs/{id}", get(rips_api::disc))
+        .route("/api/local/discs/{id}/draft", put(rips_api::put_draft))
+        .route("/api/local/discs/{id}/rerip", post(rips_api::rerip))
+        .route("/api/local/discs/{id}/cancel", post(rips_api::cancel))
+        .route("/api/local/drive/eject", post(rips_api::eject))
+        .route("/api/local/cd/lookup", post(rips_api::lookup))
+        .route("/api/local/cd/cover/{release_id}", get(rips_api::cover))
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
         .layer(middleware::from_fn(guard::security_headers))
@@ -117,6 +163,12 @@ pub struct StatusResponse {
     pub device_name: Option<String>,
     pub catalog_fetched_at: Option<i64>,
     pub tools: Tools,
+    /// ドライブの帯（取り込みの見張りが無ければ null）
+    pub drive: Option<DriveView>,
+    pub cd_tools: CdTools,
+    pub rip_settings: RipSettingsView,
+    /// CD 取り込みを使えない理由（使えれば null）
+    pub cd_unavailable: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -124,11 +176,57 @@ pub struct Tools {
     pub cloudflared: bool,
 }
 
+#[derive(Debug, Serialize)]
+pub struct CdTools {
+    pub cd_paranoia: ToolView,
+    pub flac: ToolView,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ToolView {
+    pub found: bool,
+    /// 入れ方の案内（見つからないときだけ。`brew install flac` など）
+    pub hint: Option<String>,
+    /// 環境変数のファイルを実行できないなどの説明
+    pub problem: Option<String>,
+}
+
+impl From<&ToolInfo> for ToolView {
+    fn from(i: &ToolInfo) -> Self {
+        Self {
+            found: i.available(),
+            hint: (!i.available()).then(|| i.tool.install_hint().to_owned()),
+            problem: i.problem.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct RipSettingsView {
+    pub flac_compression: u8,
+    pub retry_on_mismatch: u32,
+    /// サーバから写した時刻（まだなら null。既定値で吸う）
+    pub fetched_at: Option<i64>,
+}
+
+/// CD 取り込みを使えない理由（取り込みの見張りがあれば None）
+pub fn cd_unavailable_message(s: &UiState) -> Option<String> {
+    if s.rips.is_some() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    let msg = "CD ドライブを扱えないため、CD 取り込みは使えません";
+    #[cfg(not(target_os = "macos"))]
+    let msg = "CD 取り込みは Mac だけで使えます";
+    Some(msg.to_owned())
+}
+
 /// `GET /api/local/status`: ペアの相手（state.json）・手元の目録の取得時刻・cloudflared の有無
 async fn status(State(s): State<Arc<UiState>>) -> Response {
     let res = tokio::task::spawn_blocking(move || -> Result<StatusResponse> {
         let state = StateFile::new(&s.paths.state_dir).load()?;
         let fetched_at = s.catalog.load()?.map(|c| c.fetched_at);
+        let rip = s.settings.load()?;
         Ok(StatusResponse {
             server_url: state.server.as_ref().map(|i| i.url.clone()),
             device_name: state.server.as_ref().map(|i| i.device_name.clone()),
@@ -136,6 +234,17 @@ async fn status(State(s): State<Arc<UiState>>) -> Response {
             tools: Tools {
                 cloudflared: crate::tools::locate(crate::tools::Tool::Cloudflared).available(),
             },
+            drive: s.rips.as_ref().map(|m| m.drive_view()),
+            cd_tools: CdTools {
+                cd_paranoia: (&s.tools.cd_paranoia).into(),
+                flac: (&s.tools.flac).into(),
+            },
+            rip_settings: RipSettingsView {
+                flac_compression: rip.settings.flac_compression,
+                retry_on_mismatch: rip.settings.retry_on_mismatch,
+                fetched_at: rip.fetched_at,
+            },
+            cd_unavailable: cd_unavailable_message(&s),
         })
     })
     .await;
@@ -209,14 +318,26 @@ pub async fn bind_ui_listener(requested: Option<u16>) -> Result<(tokio::net::Tcp
 }
 
 /// `spindle-agent ui`。127.0.0.1 の `port`（無ければ `DEFAULT_PORT`、使われていれば空いているポート）で待ち受け、`open` ならブラウザで開く。
-/// `open` でないときと、ブラウザを開けなかったときは URL を標準出力に出す。Ctrl-C で止まるまで戻らない
+/// `open` でないときと、ブラウザを開けなかったときは URL を標準出力に出す。Ctrl-C で止まるまで戻らない。
+/// 待ち受ける前にステージングを回復し（前の起動で取り込み途中だった盤は「中断」）、それから取り込みの見張りを回す
 pub fn run_ui(
     paths: &Paths,
     port: Option<u16>,
     open: bool,
     server_factory: ServerFactory,
+    services: UiServices,
 ) -> Result<()> {
     let _lock = ui_lock(&paths.state_dir)?;
+    // 見張りより前に 1 回だけ（ロックを取った後: 別の ui が吸っている盤を「中断」にしない）
+    for id in services.store.recover()? {
+        if services
+            .store
+            .load(&id)
+            .is_ok_and(|r| r.state == RipState::Interrupted)
+        {
+            eprintln!("盤 {id} の取り込みは前回の起動で中断されました");
+        }
+    }
     let session = new_session()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -232,6 +353,18 @@ pub fn run_ui(
             );
         }
         let url = format!("http://127.0.0.1:{port}/?k={session}");
+        let shutdown = CancellationToken::new();
+        let progress = Arc::new(events::ProgressBoard::default());
+        let _tracker =
+            events::spawn_progress_tracker(&services.events, Arc::clone(&progress), shutdown.clone());
+        let _refresher = services.drive_table.as_ref().map(|t| {
+            spindle_cd::driveoffsets::spawn_refresher(
+                Arc::clone(t),
+                spindle_cd::driveoffsets::REFRESH_INTERVAL,
+                shutdown.clone(),
+            )
+        });
+        let _watcher = services.rips.as_ref().map(|m| m.spawn(shutdown.clone()));
         let state = Arc::new(UiState {
             port,
             session,
@@ -241,6 +374,14 @@ pub fn run_ui(
             login_lock: Arc::default(),
             server_factory,
             cloudflared: crate::access::program_from_env(),
+            store: services.store,
+            rips: services.rips,
+            events: services.events,
+            musicbrainz: services.musicbrainz,
+            coverart: services.coverart,
+            tools: services.tools,
+            settings: services.settings,
+            progress,
         });
         if open {
             let u = url.clone();
@@ -262,7 +403,9 @@ pub fn run_ui(
         } else {
             println!("次の URL をブラウザで開いてください（止めるには Ctrl-C）: {url}");
         }
-        axum::serve(listener, router(state)).await?;
+        let served = axum::serve(listener, router(state)).await;
+        shutdown.cancel();
+        served?;
         Ok(())
     })
 }

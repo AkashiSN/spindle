@@ -589,6 +589,23 @@ impl StagingStore {
         write_durable(&self.disc_dir(id), DRAFT_FILE, &bytes)
     }
 
+    /// 下書きの鍵の中で load → `f` → 書き込み（同時の保存が同じ rev を 2 回振らない）。`f` が Err なら書かない
+    pub fn update_draft(
+        &self,
+        id: &DiscId,
+        f: impl FnOnce(&mut DraftFile) -> Result<()>,
+    ) -> Result<DraftFile> {
+        let lock = file_lock(&self.draft_path(id));
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = self.load_draft(id)?;
+        f(&mut d)?;
+        d.version = DRAFT_VERSION;
+        let bytes = serde_json::to_vec_pretty(&d)
+            .map_err(|e| invalid(format!("{DRAFT_FILE} を書けない: {e}")))?;
+        write_durable(&self.disc_dir(id), DRAFT_FILE, &bytes)?;
+        Ok(d)
+    }
+
     /// 起動時の回復（取り込みを動かす前に 1 回だけ呼ぶ）。`Reading` / `Encoding` の盤を `Interrupted`
     /// にし、確定していない世代 `a<M>/`（M > artifacts）を外し、全盤の `tmp/` を空にする。
     /// 返り値は直した盤（状態か世代を直したもの）。状態は `Done` のままで確定していない世代だけを
