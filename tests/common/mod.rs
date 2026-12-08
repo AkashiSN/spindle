@@ -288,6 +288,8 @@ pub fn rip_entry(files: &[&str], ctdb_matched: &[bool]) -> spindle::import::side
             }),
             accuraterip: None,
             repaired_words: None,
+            origin: None,
+            lookup_failures: Vec::new(),
         },
     }
 }

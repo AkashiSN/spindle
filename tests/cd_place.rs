@@ -129,6 +129,8 @@ fn report() -> RipReport {
         }),
         accuraterip: None,
         repaired_words: None,
+        origin: None,
+        lookup_failures: Vec::new(),
     }
 }
 

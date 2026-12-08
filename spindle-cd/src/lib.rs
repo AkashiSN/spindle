@@ -13,6 +13,8 @@ pub mod ctdb;
 pub mod device;
 pub mod driveoffsets;
 pub mod encode;
+#[cfg(feature = "fake")]
+pub mod fake;
 pub mod flacinfo;
 pub mod macdrive;
 pub mod metadata;
@@ -27,6 +29,7 @@ pub mod riplog;
 pub mod temp;
 pub mod time;
 pub mod toc;
+pub mod verdict;
 pub mod verify;
 
 use std::net::SocketAddr;

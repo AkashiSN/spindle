@@ -130,13 +130,6 @@ pub fn verify_streaminfo_md5(path: &Path, expected: [u8; 16]) -> Result<(), Enco
 mod tests {
     use super::*;
 
-    fn flac_available() -> bool {
-        std::process::Command::new("flac")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-
     #[test]
     fn encode_args_match_server() {
         let e = RawEncode {
@@ -186,10 +179,7 @@ mod tests {
 
     #[tokio::test]
     async fn encode_then_verify_md5_roundtrip() {
-        if !flac_available() {
-            eprintln!("flac が無いので skip");
-            return;
-        }
+        crate::require_flac!();
         let dir = tempfile::tempdir().unwrap();
         let pcm = dir.path().join("d.pcm");
         let counts = [4410u64, 8820];

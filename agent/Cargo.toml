@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [features]
 # 偽のミュージック.app と偽のサーバ（spindle 本体の結合試験から使う）
-fake = []
+fake = ["spindle-cd/fake"]
 
 [dependencies]
 agent-proto = { version = "0.1.0", path = "../agent-proto" }

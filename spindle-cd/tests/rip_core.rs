@@ -196,3 +196,26 @@ async fn rip_core_stops_when_store_learn_fails() {
     assert!(f.store.learns.lock().unwrap().is_empty());
     assert!(pcm_files(&f).is_empty(), "{:?}", pcm_files(&f));
 }
+
+/// CTDB の照会が失敗した盤: その手法は「照会しなかった」になり、失敗の理由が記録に残る
+#[tokio::test]
+async fn rip_core_records_lookup_failures() {
+    use spindle_cd::riplog::{LookupFailure, LookupKind};
+    let t = truth();
+    let mut f = fixture(vec![bytes(&t)], MemStore::default());
+    f.env.lookup = Arc::new(FakeLookup {
+        ctdb: None,
+        ar: Some(Vec::new()),
+        syndromes: None,
+        table: None,
+        table_calls: Default::default(),
+    });
+    let report = run(&f).await.0.unwrap().report;
+    assert!(report.ctdb.is_none());
+    assert!(report.accuraterip.is_some());
+    assert_eq!(report.lookup_failures.len(), 1);
+    let LookupFailure { kind, error } = &report.lookup_failures[0];
+    assert_eq!(*kind, LookupKind::Ctdb);
+    assert!(error.contains("503"), "{error}");
+    assert!(report.origin.is_none());
+}
