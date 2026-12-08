@@ -537,14 +537,37 @@ export function applyTracklist(
   disc: number,
   parsed: Array<{ no: number; title: string; artist: string | null }>,
 ): { draft: InboxDraft; warnings: string[] } {
-  const warnings: string[] = []
   const rows = new Map<number, number[]>()
   draft.tracks.forEach((t, i) => {
     if (t.disc_no === disc) rows.set(t.track_no, [...(rows.get(t.track_no) ?? []), i])
   })
-  const count = [...rows.values()].reduce((n, v) => n + v.length, 0)
-  if (parsed.length !== count) warnings.push(`貼り付けの行数 ${parsed.length} がディスク ${disc} の ${count} 曲と違う`)
+  const { assign, warnings } = matchTracklistRows(rows, parsed, `ディスク ${disc}`)
   const tracks = draft.tracks.map((t) => ({ ...t }))
+  for (const [at, p] of assign) {
+    const t = tracks[at]!
+    t.title = p.title
+    if (p.artist != null) {
+      t.artist = p.artist
+      t.keep_artists = false
+    }
+  }
+  return { draft: { ...draft, tracks }, warnings }
+}
+
+/**
+ * 貼り付けた行を、トラック番号 → 行の添字の表（`rows`）に突き合わせる（Inbox の承認画面と Mac の下書きで共有。
+ * 警告の文はここ 1 か所）。`label` は警告に出す範囲の名前（「ディスク 1」など）。
+ * 返す `assign` は [行の添字, 貼った行]。番号が表に無い行・番号が重複する行は含めない
+ */
+export function matchTracklistRows<P extends { no: number }>(
+  rows: Map<number, number[]>,
+  parsed: P[],
+  label: string,
+): { assign: Array<[number, P]>; warnings: string[] } {
+  const warnings: string[] = []
+  const count = [...rows.values()].reduce((n, v) => n + v.length, 0)
+  if (parsed.length !== count) warnings.push(`貼り付けの行数 ${parsed.length} が${label} の ${count} 曲と違う`)
+  const assign: Array<[number, P]> = []
   const unknown: number[] = []
   const ambiguous: number[] = []
   const covered = new Set<number>()
@@ -559,20 +582,15 @@ export function applyTracklist(
       continue
     }
     covered.add(p.no)
-    const t = tracks[at[0]!]!
-    t.title = p.title
-    if (p.artist != null) {
-      t.artist = p.artist
-      t.keep_artists = false
-    }
+    assign.push([at[0]!, p])
   }
-  if (unknown.length > 0) warnings.push(`ディスク ${disc} に無い番号: ${unknown.join(', ')}`)
+  if (unknown.length > 0) warnings.push(`${label} に無い番号: ${unknown.join(', ')}`)
   if (ambiguous.length > 0) warnings.push(`番号が重複する行には写さない: ${ambiguous.join(', ')}`)
   const missing = [...rows.keys()]
     .filter((n) => !covered.has(n) && !ambiguous.includes(n))
     .sort((a, b) => a - b)
   if (missing.length > 0) warnings.push(`未設定の行: ${missing.join(', ')}`)
-  return { draft: { ...draft, tracks }, warnings }
+  return { assign, warnings }
 }
 
 /** 送信用に整える: 前後の空白を落とし、空の date / category は null */
