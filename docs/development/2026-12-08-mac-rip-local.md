@@ -23,7 +23,7 @@
 4. **取り込み済みの盤を入れ直しても自動では吸い直さない**。帯に「この盤は取り込み済みです（<日時>）」と「もう一度取り込む」を出す。「もう一度取り込む」と「取り込み直す」はいつも**新しい盤**として作り、前の取り込みは残す（送る前に消えないこと、の要件を守る）
 5. **Mac の空き容量が 4 GiB 未満なら取り込みを始めない**（作業用の PCM が最大 4 本 × 約 850 MB できるため）
 6. **取り込みが終わったら（結論が OK でなくても）排出する。失敗（読めない・盤が替わった・取り消し）のときは排出しない**（すぐ「取り込み直す」を押せるように）
-7. **Mac の画面では MusicBrainz の候補のジャケット画像を出さない**（出先の細い回線で 1 枚ごとに Cover Art Archive へ取りに行かないため。品番と曲目で見分ける）
+7. **Mac の画面でも MusicBrainz の候補のジャケット画像を出す**（利用者が決めた。2026-12-08）。サーバの `/api/cd/cover/{release_id}` と同じく、エージェントが Cover Art Archive から取って返す（`spindle_cd::coverart::CoverArtClient::front`。MBID の検査・404 / 503 の写像・`Cache-Control: private, max-age=600` もサーバと同じ）。取るのは画面に出た候補の分だけ（`loading="lazy"`）
 8. **category の選択肢はライブラリの写し（目録）にある category の一覧**（Mac はサーバの統制語彙を持たない。確定はサーバの承認）
 9. **下書きは入力をやめて 1 秒で自動で保存する**（保存ボタンを置かない。待ち時間に直した内容を失わないため）
 
@@ -469,7 +469,7 @@ async fn disc_swapped_mid_rip_marks_failed() {
 
 **Files:**
 - Create: `agent/src/ui/rips_api.rs`、`agent/src/ui/events.rs`
-- Modify: `agent/src/ui/mod.rs`（`UiState` に `store: Arc<StagingStore>`・`rips: Option<Arc<RipManager>>`・`events: EventBus`・`musicbrainz: Option<Arc<MusicBrainzClient>>`・`tools: ToolReport`・`settings: Arc<RipSettingsStore>`。ルートを足す。`run_ui` で `StagingStore::recover` → マネージャの `spawn`）、`agent/src/main.rs`（`Command::Ui`: macOS は `MacDrive` / `ParanoiaReader` / `HttpLookup`（Task 3 の既定の URL・`agent_user_agent`）/ `MusicBrainzClient::new(DEFAULT_MUSICBRAINZ_URL, &agent_user_agent(..), Duration::from_secs(1))`（規約の 1 req/s）/ `FileOffsetStore` / `DriveOffsetTable`（`<state_dir>/cd/DriveOffsets.bin`。D-122）で `RipManager` を作る。macOS 以外は `rips: None`）
+- Modify: `agent/src/ui/mod.rs`（`UiState` に `store: Arc<StagingStore>`・`rips: Option<Arc<RipManager>>`・`events: EventBus`・`musicbrainz: Option<Arc<MusicBrainzClient>>`・`coverart: Option<Arc<CoverArtClient>>`（Cover Art Archive の既定の URL・`agent_user_agent`）・`tools: ToolReport`・`settings: Arc<RipSettingsStore>`。ルートを足す。`run_ui` で `StagingStore::recover` → マネージャの `spawn`）、`agent/src/main.rs`（`Command::Ui`: macOS は `MacDrive` / `ParanoiaReader` / `HttpLookup`（Task 3 の既定の URL・`agent_user_agent`）/ `MusicBrainzClient::new(DEFAULT_MUSICBRAINZ_URL, &agent_user_agent(..), Duration::from_secs(1))`（規約の 1 req/s）/ `FileOffsetStore` / `DriveOffsetTable`（`<state_dir>/cd/DriveOffsets.bin`。D-122）で `RipManager` を作る。macOS 以外は `rips: None`）
 - Test: `agent/tests/ui_rips.rs`（`agent/tests/ui.rs` の `env()` / `cookie()` / `post()` の補助を同じ形で使う）
 
 **Interfaces:**
@@ -487,6 +487,8 @@ GET  /api/local/discs/{id}        DiscDetail = { summary, tracks: TocTrackInfo[]
                                     repaired_words, lookup_failures, drive } | null, progress: RipProgress | null }
 PUT  /api/local/discs/{id}/draft  { metadata: DiscMetadata, base?: DiscMetadata, typed: TypedIds } → 200 DraftFile（rev+1）。
                                   metadata.validate(&toc) が通らなければ 400 bad_request（文はその誤り）
+GET  /api/local/cd/cover/{release_id} → 200 画像（サーバの cd::cover と同じ写像: MBID でなければ 400 bad_request、
+                                  無ければ 404 not_found、クライアントが無ければ 503 coverart_unavailable）
 POST /api/local/cd/lookup         body は LookupBody → 200 LookupResponse。502 lookup_failed（error_chain の文）、
                                   503 musicbrainz_unavailable（サーバの /api/cd/lookup と同じ写像。lookupapi を共有）
 POST /api/local/discs/{id}/rerip  → 202 { id }。409 busy / no_disc / different_disc / blocked
@@ -496,7 +498,7 @@ POST /api/local/drive/eject       → 200。409 busy（吸い出し中）
 
   - `DiscId` の欄はパスから `DiscId::parse` し、読めなければ 404
 
-- [ ] **Step 1: 失敗するテストを書く** — `discs_api_requires_session`（Cookie 無しの GET /api/local/discs・/events は 401）、`draft_put_requires_csrf`（`Origin` 違いは 403）、`draft_put_validates_against_toc`（トラック数が違う metadata は 400）、`draft_put_bumps_rev_and_keeps_disc_json`（disc.json の updated_at は変わらない）、`lookup_failure_maps_to_502_lookup_failed`（MB の URL を閉じたポートにする）、`events_stream_emits_disc_updates`（`EventBus::send(Disc)` → SSE の本文に `event: disc`）、`status_reports_missing_tools_with_hints`（cd_tools.flac.hint == "brew install flac"）、`status_without_rip_manager_reports_unavailable`
+- [ ] **Step 1: 失敗するテストを書く** — `discs_api_requires_session`（Cookie 無しの GET /api/local/discs・/events は 401）、`draft_put_requires_csrf`（`Origin` 違いは 403）、`draft_put_validates_against_toc`（トラック数が違う metadata は 400）、`draft_put_bumps_rev_and_keeps_disc_json`（disc.json の updated_at は変わらない）、`lookup_failure_maps_to_502_lookup_failed`（MB の URL を閉じたポートにする）、`events_stream_emits_disc_updates`（`EventBus::send(Disc)` → SSE の本文に `event: disc`）、`status_reports_missing_tools_with_hints`（cd_tools.flac.hint == "brew install flac"）、`status_without_rip_manager_reports_unavailable`、`cover_rejects_non_mbid_with_400`（`/api/local/cd/cover/not-an-mbid` は 400 bad_request）
 - [ ] **Step 2: 落ちることを確かめる** — `cargo test -p spindle-agent --features fake --test ui_rips`
 - [ ] **Step 3: 実装する**
 - [ ] **Step 4: 通す** — 同じコマンドと既存の `--test ui`（変わらず PASS）
@@ -562,7 +564,7 @@ async fn recheck_after_lookup_failure_becomes_ok() {
 ### Task 11: 画面の純粋なロジック（Web）
 
 **Files:**
-- Modify: `web/src/hooks/useCdLookup.ts`（`useCdLookup(endpoint = '/api/cd/lookup')`。PC 版の呼び出しは引数なしのまま）、`web/src/components/CdCandidates.tsx`（`showCovers?: boolean`、既定 true。PC 版は変わらない）
+- Modify: `web/src/hooks/useCdLookup.ts`（`useCdLookup(endpoint = '/api/cd/lookup')`。PC 版の呼び出しは引数なしのまま）、`web/src/components/CdCandidates.tsx`（`coverBase?: string`、既定 `/api/cd/cover`。画像の URL は `${coverBase}/${releaseId}`。PC 版は変わらない）
 - Modify: `web/src/local/api.ts`（Task 9 の型と呼び出し: `getDiscs`・`getDisc`・`putDraft`・`rerip`・`cancelRip`・`eject`・`recheck`、`LocalStatus` に drive / cd_tools / rip_settings / cd_unavailable）
 - Create: `web/src/local/lib/discs.ts`・`discs.test.ts`、`web/src/local/lib/draft.ts`・`draft.test.ts`
 
@@ -589,7 +591,7 @@ async fn recheck_after_lookup_failure_becomes_ok() {
 **画面の振る舞い**（設計「画面」に揃え、決めていなかった場面は計画で決める）:
 
 - 左「取り込んだ盤」: 先頭に取り込み中（● と `ripProgressText`）、次に「未送信」、次に「うまく取り込めなかった盤」（Failed / Interrupted / Cancelled。理由と「取り込み直す」）。盤ごとに `verdictMark` と容量（`bytes`）。読めない盤のディレクトリは末尾に名前と理由だけ出す
-- 真ん中: 選んだ盤。上に照合の結論（`verdictHeadline`、`EDGE_NOTE` を小さく、`lookupFailureNote` があれば「照合し直す」）、トラックごとの照合（番号・長さ・CTDB / AccurateRip の一致と信頼度・ok）、その下に候補（`CdCandidates` を `showCovers={false}` で。`useCdLookup('/api/local/cd/lookup')`。盤から読んだ ISRC / MCN と、品番・JAN の欄（サーバの CD 画面と同じ D-94 の扱い））、下書きのフォーム。ほかの盤を開いている間も、取り込み中の盤の進み具合を上に小さく出す
+- 真ん中: 選んだ盤。上に照合の結論（`verdictHeadline`、`EDGE_NOTE` を小さく、`lookupFailureNote` があれば「照合し直す」）、トラックごとの照合（番号・長さ・CTDB / AccurateRip の一致と信頼度・ok）、その下に候補（`CdCandidates` を `coverBase="/api/local/cd/cover"` で。`useCdLookup('/api/local/cd/lookup')`。盤から読んだ ISRC / MCN と、品番・JAN の欄（サーバの CD 画面と同じ D-94 の扱い））、下書きのフォーム。ほかの盤を開いている間も、取り込み中の盤の進み具合を上に小さく出す
 - 盤を初めて開いたとき、下書きが空なら一度だけ自動で照会する（サーバの CD 画面と同じ）。候補を選ぶと `base` と `metadata` を候補で置き換える（直した欄があれば「直した内容を候補で置き換えますか」と確かめる）
 - `DraftForm`: アルバムの欄（アルバムアーティスト・アルバム・日付・レーベル・品番・JAN・ディスク番号 / 枚数・category（`categoriesFromCatalog`））と曲の表（番号・長さ・タイトル・アーティスト。空はアルバムアーティスト）。行の選択・ダブルクリック / Enter / F2 で編集・Esc で取り消しは `InboxAlbumProps` と同じ操作（`editSession` を使う）。`changedFields` の欄は色を変える。「トラックリストを貼り付け」（`parseTracklist` → `applyTracklistToDisc`、警告を出す）。各欄の 🔍 で右のライブラリをその値で検索した状態で開き、`copyTarget` を渡す（「表記を写す」は album 系の欄ならアルバムの値、曲の欄なら選んだ曲の値を写す）。入力をやめて 1 秒で `putDraft`（「保存しました」を小さく出す。失敗は欄の上に赤で）
 - SSE（`useLocalEvents`）で drive / disc / progress を受けて一覧と詳細を更新する。切れたら 3 秒後に繋ぎ直す。401 は既存の `onUnauthorized`
