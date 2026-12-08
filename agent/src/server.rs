@@ -6,11 +6,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use agent_proto::{
-    AbandonRequest, AdoptRequest, AdoptResponse, ConfirmRequest, ErrorBody, ManifestResponse,
-    PairRequest, PairResponse, Plan, ProgressRequest, ReportRequest,
+    AbandonRequest, AdoptRequest, AdoptResponse, CatalogResponse, ConfirmRequest, ErrorBody,
+    ManifestResponse, PairRequest, PairResponse, Plan, ProgressRequest, ReportRequest,
 };
 use reqwest::blocking::{Client, RequestBuilder, Response};
-use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, IF_MATCH, RANGE};
+use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
 use reqwest::StatusCode;
 
 use crate::access::{
@@ -39,6 +39,15 @@ pub enum Fetch {
     Changed,
     /// 404（もう desired に無い）
     Gone,
+}
+
+/// 目録の取得の結果
+#[derive(Debug, Clone, PartialEq)]
+pub enum CatalogFetch {
+    /// 304（手元の etag のまま）
+    NotModified,
+    /// 200。`etag` は引用符を外した値
+    Fresh { etag: String, body: CatalogResponse },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +91,10 @@ pub trait Server {
     /// 実行中の計画の進捗を送る。404（計画が無い・古いサーバ）と 409 は `Stop`。
     /// 通信エラーと 5xx は `Err`（呼び出し側は捨てて続ける）
     fn progress(&self, plan_id: i64, r: &ProgressRequest) -> Result<ProgressSent>;
+    /// ライブラリの目録。`etag`（引用符なし）が手元と同じなら `NotModified`
+    fn catalog(&self, etag: Option<&str>) -> Result<CatalogFetch>;
+    /// 縮小画像（webp）を `out` へ書く。サーバに無ければ（404）`false`
+    fn artwork(&self, hash: &str, out: &mut dyn Write) -> Result<bool>;
 }
 
 /// `Content-Range: bytes <start>-<end>/<total>` の開始が `offset` なら総サイズを返す
@@ -474,6 +487,60 @@ impl Server for HttpServer {
             .json(r),
         )?;
         progress_sent(res.status()).ok_or_else(|| unexpected(res))
+    }
+
+    fn catalog(&self, etag: Option<&str>) -> Result<CatalogFetch> {
+        let mut b = self.auth(self.client.get(self.url("api/agent/catalog")?))?;
+        if let Some(e) = etag {
+            b = b.header(IF_NONE_MATCH, format!("\"{e}\""));
+        }
+        let res = self.send(b)?;
+        match res.status() {
+            StatusCode::NOT_MODIFIED => Ok(CatalogFetch::NotModified),
+            StatusCode::OK => {
+                let etag = res
+                    .headers()
+                    .get(ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| {
+                        v.trim()
+                            .trim_start_matches("W/")
+                            .trim_matches('"')
+                            .to_owned()
+                    })
+                    .unwrap_or_default();
+                Ok(CatalogFetch::Fresh {
+                    etag,
+                    body: json(res)?,
+                })
+            }
+            _ => Err(unexpected(res)),
+        }
+    }
+
+    fn artwork(&self, hash: &str, out: &mut dyn Write) -> Result<bool> {
+        let mut res = self.send(
+            self.auth(
+                self.client
+                    .get(self.url(&format!("api/agent/artwork/{hash}"))?),
+            )?
+            .timeout(PROGRESS_TIMEOUT * 6),
+        )?;
+        match res.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND => return Ok(false),
+            _ => return Err(unexpected(res)),
+        }
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = res
+                .read(&mut buf)
+                .map_err(|e| Error::Server(format!("受信が切れた: {e}")))?;
+            if n == 0 {
+                return Ok(true);
+            }
+            out.write_all(&buf[..n])?;
+        }
     }
 }
 

@@ -6,6 +6,7 @@
 pub mod access;
 pub mod adopt;
 pub mod batch;
+pub mod catalog;
 pub mod ctx;
 pub mod exec;
 pub mod failpoint;
