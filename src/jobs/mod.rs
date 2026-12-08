@@ -21,7 +21,6 @@ mod worker;
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -42,7 +41,7 @@ pub fn device_mutex(device_id: i64) -> String {
 }
 
 /// ハンドラが返す future
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub use spindle_cd::BoxFuture;
 
 /// ハンドラの正常終了
 #[derive(Debug, Clone, PartialEq, Eq)]

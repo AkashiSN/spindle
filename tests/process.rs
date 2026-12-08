@@ -229,3 +229,21 @@ async fn dropped_stdout_receiver_stops_the_command() {
         "{err:?}"
     );
 }
+
+#[tokio::test]
+async fn cancelled_process_maps_to_job_cancelled() {
+    use spindle::jobs::JobError;
+    let token = CancellationToken::new();
+    let t = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        t.cancel();
+    });
+    let err = ExternalCommand::new("sleep")
+        .arg("5")
+        .run(&token)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, spindle_cd::process::ProcessError::Cancelled));
+    assert!(matches!(JobError::from(err), JobError::Cancelled));
+}

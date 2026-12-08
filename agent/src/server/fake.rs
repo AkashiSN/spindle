@@ -11,7 +11,7 @@ use agent_proto::*;
 use sha2::{Digest, Sha256};
 
 use crate::progress::ProgressSent;
-use crate::server::{Confirmed, Fetch, Reported, Server, NOT_ADOPTABLE_PAIR_STOP};
+use crate::server::{CatalogFetch, Confirmed, Fetch, Reported, Server, NOT_ADOPTABLE_PAIR_STOP};
 use crate::{Error, Result};
 
 #[derive(Default)]
@@ -55,6 +55,13 @@ struct World {
     progress_fail: u32,
     /// トークンを持たない（CLI の pair が作るサーバ）。`use_token` まで、トークンの要る呼び出しを断る
     anonymous: bool,
+    catalog: Option<CatalogResponse>,
+    /// 画像の sha256 → 本体
+    artwork: BTreeMap<String, Vec<u8>>,
+    /// catalog をこの回数だけ通信エラーにする
+    catalog_fail: u32,
+    /// artwork をこの回数だけ通信エラーにする
+    artwork_fail: u32,
 }
 
 #[derive(Clone, Default)]
@@ -184,6 +191,28 @@ impl FakeServer {
     /// adopt に届いた要求（成功・失敗とも記録する）
     pub fn adopt_calls(&self) -> Vec<AdoptRequest> {
         self.0.borrow().adopt_calls.clone()
+    }
+
+    /// 目録を置く（etag は内容から作る）
+    pub fn set_catalog(&self, c: CatalogResponse) {
+        self.0.borrow_mut().catalog = Some(c);
+    }
+
+    pub fn set_artwork(&self, hash: &str, bytes: &[u8]) {
+        self.0
+            .borrow_mut()
+            .artwork
+            .insert(hash.to_owned(), bytes.to_vec());
+    }
+
+    /// artwork をこの回数だけ通信エラーにする
+    pub fn fail_artwork(&self, times: u32) {
+        self.0.borrow_mut().artwork_fail = times;
+    }
+
+    /// catalog をこの回数だけ通信エラーにする
+    pub fn fail_catalog(&self, times: u32) {
+        self.0.borrow_mut().catalog_fail = times;
     }
 
     /// progress に届いた要求（断った・失敗させたものも含む）
@@ -565,5 +594,40 @@ impl Server for FakeServer {
         }
         w.progress_accepted += 1;
         Ok(ProgressSent::Ok)
+    }
+
+    fn catalog(&self, etag: Option<&str>) -> Result<CatalogFetch> {
+        let mut w = self.0.borrow_mut();
+        if w.catalog_fail > 0 {
+            w.catalog_fail -= 1;
+            return Err(Error::Server("目録の取得に失敗（偽）".to_owned()));
+        }
+        let Some(c) = w.catalog.clone() else {
+            return Err(Error::Server("目録が無い（偽）".to_owned()));
+        };
+        let body = serde_json::to_vec(&c.albums).map_err(|e| Error::Server(e.to_string()))?;
+        let new = sha256_hex(&body);
+        if etag == Some(new.as_str()) {
+            return Ok(CatalogFetch::NotModified);
+        }
+        Ok(CatalogFetch::Fresh {
+            etag: Some(new),
+            body: c,
+        })
+    }
+
+    fn artwork(&self, hash: &str, out: &mut dyn Write) -> Result<bool> {
+        let mut w = self.0.borrow_mut();
+        if w.artwork_fail > 0 {
+            w.artwork_fail -= 1;
+            return Err(Error::Server("画像の取得に失敗（偽）".to_owned()));
+        }
+        match w.artwork.get(hash) {
+            Some(b) => {
+                out.write_all(b)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 }

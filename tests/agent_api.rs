@@ -1675,3 +1675,138 @@ async fn device_delete_clears_progress() {
     assert_eq!(ev["device_id"], id);
     assert!(ev["progress"].is_null());
 }
+
+// ---------------------------------------------------------------- 目録（catalog）
+
+async fn seed_catalog(app: &App) {
+    app.db
+        .write(|c| {
+            c.execute_batch(
+                "INSERT INTO categories(id,name,sort_key) VALUES (1,'J-Pop','a');
+                 INSERT INTO albums(id,rel_dir,rel_dir_key,category_id,albumartist,album)
+                   VALUES (1,'A','a',1,'X','One'),(2,'B','b',1,'Y','Gone');
+                 UPDATE albums SET missing_since = 5 WHERE id = 2;
+                 INSERT INTO tracks(id,album_id,rel_path,rel_path_key,size,mtime_ns,ctime_ns,codec,lossless,seen_at,title,track_no)
+                   VALUES (1,1,'p1','p1',1,0,0,'flac',1,0,'t1',2),(2,1,'p2','p2',1,0,0,'flac',1,0,'t2',1),
+                          (3,2,'p3','p3',1,0,0,'flac',1,0,'t3',1);
+                 INSERT INTO track_tags VALUES (1,'CATALOGNUMBER',0,'VICL-2'),(2,'CATALOGNUMBER',0,'VICL-1'),
+                   (1,'BARCODE',0,'4988'),(2,'BARCODE',0,'4988');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn catalog_lists_active_albums_with_catalog_numbers() {
+    let app = App::new().await;
+    let id = app.create_iphone("iPhone").await;
+    let token = app.pair(id).await;
+    seed_catalog(&app).await;
+    let (st, v) = app
+        .agent_call(Some(&token), Method::GET, "/api/agent/catalog", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let c: agent_proto::CatalogResponse = serde_json::from_value(v).unwrap();
+    assert_eq!(c.albums.len(), 1);
+    let a = &c.albums[0];
+    assert_eq!(a.catalog_numbers, vec!["VICL-1", "VICL-2"]);
+    assert_eq!(a.barcodes, vec!["4988"]);
+    assert_eq!(a.category, "J-Pop");
+    assert_eq!(
+        a.tracks
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["t2", "t1"]
+    );
+}
+
+#[tokio::test]
+async fn catalog_is_304_when_etag_matches() {
+    let app = App::new().await;
+    let id = app.create_iphone("iPhone").await;
+    let token = app.pair(id).await;
+    seed_catalog(&app).await;
+    let (st, h, body) = app
+        .agent_raw(Some(&token), Method::GET, "/api/agent/catalog", &[])
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!body.is_empty());
+    let etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_owned();
+    let inm = [(header::IF_NONE_MATCH, etag.clone())];
+    let (st, _, body) = app
+        .agent_raw(Some(&token), Method::GET, "/api/agent/catalog", &inm)
+        .await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty());
+    app.db
+        .write(|c| {
+            c.execute(
+                "INSERT INTO tracks(id,album_id,rel_path,rel_path_key,size,mtime_ns,ctime_ns,codec,lossless,seen_at,title,track_no)
+                 VALUES (9,1,'p9','p9',1,0,0,'flac',1,0,'t9',3)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (st, h, _) = app
+        .agent_raw(Some(&token), Method::GET, "/api/agent/catalog", &inm)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_ne!(h.get(header::ETAG).unwrap().to_str().unwrap(), etag);
+}
+
+#[tokio::test]
+async fn catalog_requires_bearer() {
+    let app = App::new().await;
+    let (st, _) = app
+        .agent_call(None, Method::GET, "/api/agent/catalog", None)
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn agent_artwork_serves_only_thumbnails() {
+    let app = App::new().await;
+    let id = app.create_iphone("iPhone").await;
+    let token = app.pair(id).await;
+    let with = "ab".repeat(32);
+    let without = "cd".repeat(32);
+    app.put_thumb(&with, b"WEBP");
+    let (st, h, body) = app
+        .agent_raw(
+            Some(&token),
+            Method::GET,
+            &format!("/api/agent/artwork/{with}"),
+            &[],
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h.get(header::CONTENT_TYPE).unwrap(), "image/webp");
+    assert_eq!(body, b"WEBP");
+    let (st, _, _) = app
+        .agent_raw(
+            Some(&token),
+            Method::GET,
+            &format!("/api/agent/artwork/{without}"),
+            &[],
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _, _) = app
+        .agent_raw(Some(&token), Method::GET, "/api/agent/artwork/zz", &[])
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _, _) = app
+        .agent_raw(
+            None,
+            Method::GET,
+            &format!("/api/agent/artwork/{with}"),
+            &[],
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}

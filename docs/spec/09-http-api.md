@@ -180,6 +180,15 @@ POST   /api/agent/adopt                           { tracks: [{ track_id, path, r
                                                   400 bad_request（件数の上限・パスの形・未知の source・id とパスの鍵の重複・空のプレイリスト名・
                                                   sha256 が小文字 16 進 64 桁でない（空は `stale` のときだけ許す）・size が i64 を超える）、
                                                   409 library_busy（スキャン中）| open_plan | not_adoptable（既に報告を受けた端末）
+GET    /api/agent/catalog                         If-None-Match 可 → 200 { generated_at, albums: [CatalogAlbum] } | 304。Mac のローカル画面の
+                                                  「ライブラリ」（サーバの目録の写し）。active なアルバムと active なトラックだけ。並びはカテゴリの
+                                                  sort_key → アルバムアーティスト → アルバム、曲はディスク番号 → トラック番号。ETag は albums の
+                                                  JSON の sha256（generated_at を含めない）。差分は返さず、変われば全体を返す（D-121）
+GET    /api/agent/artwork/:hash                   → 200 image/webp（256px のサムネイル。原画像は返さない。immutable で長くキャッシュ可）。
+                                                  400 bad_request（64 桁の 16 進でない）、404 not_found（サムネイルが無い）、503 artwork_unavailable
+// CatalogAlbum = { id, category, albumartist, album, date, catalog_numbers: [品番], barcodes: [JAN], artwork: sha256 | null,
+//                  tracks: [{ disc_no, track_no, title, artist, duration_ms }] }
+//                （品番と JAN はトラックのタグを重複なしの昇順に集めた一覧。D-121）
 // Report = { generation, plan_id, state: { tracks: [{ track_id, dest_path, token, size, sha256 }],
 //            playlists: [{ playlist_id, name, token }] }, errors: [{ kind: track | playlist, ref_id, reason }] }
 // Plan   = { plan_id, generation, plan_token, items: [{ op_id, op, track_id, from, to, token, size, sha256 }],

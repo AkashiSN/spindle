@@ -38,8 +38,7 @@ use crate::domain::derived::Variant;
 use crate::domain::relpath::RelPath;
 use crate::domain::tags::Codec;
 use crate::fsroot::{self, FsError, RootDir};
-use crate::jobs::process::ChildGroup;
-use crate::jobs::JobError;
+use crate::jobs::process::{ChildGroup, ProcessError};
 use tokio_util::sync::CancellationToken;
 
 use super::error::{error_response, error_response_with_message, ApiError};
@@ -465,7 +464,7 @@ struct FfmpegBody {
     /// 倒してグループごと片付けさせる（future の中に child を抱えると drop で reap されない）
     waiting: Option<(
         CancellationToken,
-        tokio::task::JoinHandle<Result<ExitStatus, JobError>>,
+        tokio::task::JoinHandle<Result<ExitStatus, ProcessError>>,
     )>,
     track_id: i64,
 }

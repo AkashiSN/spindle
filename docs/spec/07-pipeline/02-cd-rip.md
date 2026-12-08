@@ -1,7 +1,7 @@
 # 7.2 CD 取り込み
 
 ```
-[ディスク検出]  CDROM_DRIVE_STATUS ioctl を 2 秒間隔ポーリング（`cd/device.rs`）
+[ディスク検出]  CDROM_DRIVE_STATUS ioctl を 2 秒間隔ポーリング（`spindle-cd/src/device.rs`）
    ↓            （udev がコンテナに届かないため）。デバイスを開けなければ no_drive として起動は続ける
 [TOC 取得]      CDROMREADTOCHDR / CDROMREADTOCENTRY ioctl（LBA 形式。中身は READ TOC コマンドで、
    ↓            /dev/sg* も外部プロセスも要らない）。DiscOk になってから読めるまで毎周回試し、
@@ -104,7 +104,7 @@ album 全体の一括リネームに追随する: rename
 不一致時の既定動作: 自動再リップ（最大2回）→ CTDB 修復データ適用 →
 それでも不一致なら `mismatch` フラグ付きで取り込み、UI で要確認表示。
 
-CTDB の修復（`src/cd/repair.rs`、[D-66](../../decisions/D-066.md)）: ディスクの 16 bit 語を 11760 語ずつの行に並べ、列ごとに
+CTDB の修復（`spindle-cd/src/repair.rs`、[D-66](../../decisions/D-066.md)）: ディスクの 16 bit 語を 11760 語ずつの行に並べ、列ごとに
 GF(2^16) の Reed-Solomon 符号語とみなす（データ行は先頭 1 行と末尾 1 行 + 端数を除く。CTDB の
 ディスク CRC の範囲と同じ）。1 回目の走査でシンドローム表（`SyndromeSampler` → `SyndromeTable`。
 80 分で 3〜5 秒）を作り、エントリの `syndrome`（列 0）でオフセットを探す（`find_offset`、±2939）。
@@ -118,7 +118,7 @@ P2-5 で行う
 **ドライブは物理的に1台なので rip キューの並列度は 1 に固定する。**
 
 **進捗**（P4-20 で形を決め、P2-5 で確定）: rip ジョブは SSE の `job` イベントの `detail` に `RipProgress`
-（`src/cd/rip.rs`。DB には書かない）を流す。
+（`spindle-cd/src/rip.rs`。DB には書かない）を流す。
 
 ```
 { "phase": "read|verify|repair|encode|place", "attempt": 1, "disc_no": 1, "track_no": 3 | null,

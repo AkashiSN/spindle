@@ -1,0 +1,398 @@
+/* Mac のローカル画面（spindle-agent ui）の CSS。PC の index.css・スマホの mobile.css は読み込まない。
+   サーバの画面と一目で見分けがつくように、上の帯は琥珀色（--band）にする。サーバの青（#2563eb）は使わない。
+   配色は OS の設定（prefers-color-scheme）に従う。直書きの色は :root と下の @media にだけ置く */
+
+:root {
+  --band: #b45309;
+  --band-fg: #fff;
+  --band-pill: rgba(255, 255, 255, 0.22);
+  --bg: #fff;
+  --bg-alt: #fafafa;
+  --fg: #1d2129;
+  --muted: #6b7280;
+  --border: #d0d4da;
+  --row-border: #eef0f3;
+  --list-bg: #fdf8f0;
+  --list-border: #f1dfc4;
+  --list-head: #78350f;
+  --rail-bg: #f6f7f9;
+  --hover: #fef3c7;
+  --selected: #fde68a;
+  --art-bg: #e5e7eb;
+  --error: #b91c1c;
+  --error-bg: #fef2f2;
+  --button-bg: #fff;
+  --button-hover: #f3f4f6;
+  --backdrop: rgba(0, 0, 0, 0.3);
+  --shadow: rgba(0, 0, 0, 0.2);
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* 帯は暗い配色でも同じ琥珀色（白い文字との対比を保つ） */
+    --bg: #16181d;
+    --bg-alt: #1d2027;
+    --fg: #e5e7eb;
+    --muted: #9ca3af;
+    --border: #374151;
+    --row-border: #262a33;
+    --list-bg: #1f1a12;
+    --list-border: #3b2f1c;
+    --list-head: #fbbf24;
+    --rail-bg: #1d2027;
+    --hover: #2d2414;
+    --selected: #4a3512;
+    --art-bg: #374151;
+    --error: #f87171;
+    --error-bg: #2a1515;
+    --button-bg: #23262e;
+    --button-hover: #2c3039;
+    --backdrop: rgba(0, 0, 0, 0.55);
+    --shadow: rgba(0, 0, 0, 0.6);
+    color-scheme: dark;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: system-ui, -apple-system, 'Hiragino Sans', sans-serif;
+  font-size: 13px;
+  color: var(--fg);
+  background: var(--bg);
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: var(--button-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  background: var(--button-hover);
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+/* 上の帯 */
+.band {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+  background: var(--band);
+  color: var(--band-fg);
+  font-weight: 600;
+}
+
+.band .pill {
+  background: var(--band-pill);
+  border-radius: 10px;
+  padding: 2px 9px;
+  font-weight: 500;
+  font-size: 12px;
+}
+
+.band .spacer {
+  flex: 1;
+}
+
+.session-lost {
+  flex: none;
+  padding: 8px 12px;
+  background: var(--error-bg);
+  color: var(--error);
+}
+
+/* 3 列の画面構成 */
+.cols {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.discs {
+  flex: none;
+  width: 240px;
+  overflow: auto;
+  border-right: 1px solid var(--list-border);
+  background: var(--list-bg);
+  padding: 8px 0;
+}
+
+.discs .hdr {
+  padding: 0 10px 6px;
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--list-head);
+}
+
+.empty {
+  padding: 6px 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.center {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  padding: 12px;
+}
+
+/* 畳んだライブラリ（右端の細い帯） */
+.rail {
+  flex: none;
+  width: 34px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 0 0;
+  border: 0;
+  border-left: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--rail-bg);
+  font-size: 12px;
+}
+
+.rail .v {
+  writing-mode: vertical-rl;
+  letter-spacing: 2px;
+}
+
+/* 右の列: ライブラリ */
+.library {
+  flex: none;
+  width: 360px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-left: 1px solid var(--border);
+  background: var(--bg-alt);
+}
+
+/* 畳んでいる間も state（検索語・進行中の更新）を保つため、外さずに隠す */
+.library[hidden] {
+  display: none;
+}
+
+.library .head {
+  flex: none;
+  padding: 10px 12px 6px;
+}
+
+.library .title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.library .title .sub {
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 12px;
+}
+
+.library .title .close {
+  margin-left: auto;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  padding: 0 4px;
+}
+
+.library .search {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 5px 8px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
+
+.library .actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.library .message {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.library .message.error {
+  color: var(--error);
+}
+
+.library .list {
+  flex: 1;
+  overflow: auto;
+  padding: 0 12px 12px;
+}
+
+.album {
+  border-bottom: 1px solid var(--row-border);
+}
+
+.album .row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  padding: 5px 2px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  text-align: left;
+  /* 長い一覧でも画面外の行は描かない */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 40px;
+}
+
+.album .row:hover {
+  background: var(--hover);
+}
+
+.album.open .row {
+  background: var(--selected);
+}
+
+.art {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 3px;
+  background: var(--art-bg);
+  object-fit: cover;
+}
+
+.album .text {
+  min-width: 0;
+  font-size: 12px;
+}
+
+.album .name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.album .meta {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+/* アルバムの詳細（曲目） */
+.detail {
+  padding: 6px 2px 10px 42px;
+  font-size: 12px;
+}
+
+.detail .codes {
+  color: var(--muted);
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+
+.detail table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.detail td {
+  padding: 2px 4px;
+  vertical-align: top;
+}
+
+.detail td.no,
+.detail td.dur {
+  color: var(--muted);
+  white-space: nowrap;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.detail .artist {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+/* ダイアログ（Cloudflare のログイン） */
+.backdrop {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--backdrop);
+}
+
+.dialog {
+  width: 380px;
+  max-width: calc(100% - 32px);
+  padding: 16px;
+  border-radius: 6px;
+  background: var(--bg);
+  box-shadow: 0 8px 24px var(--shadow);
+}
+
+.dialog h2 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+
+.dialog p {
+  margin: 0 0 12px;
+  color: var(--muted);
+}
+
+.dialog .buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.dialog .primary {
+  background: var(--band);
+  border-color: var(--band);
+  color: var(--band-fg);
+}
+
+.dialog .primary:hover:not(:disabled) {
+  background: var(--band);
+  filter: brightness(1.1);
+}

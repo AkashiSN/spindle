@@ -14,7 +14,7 @@
 //! （[`super::may_follow`]）。本文は [`MAX_BYTES`] まで逐次読みし、超えたら打ち切る。
 //! 「画像が無い」（`Ok(None)`）と「上流がおかしい」（`Err`）は混ぜない。
 
-use crate::config::AddressFamily;
+use crate::net::AddressFamily;
 
 use super::LookupError;
 

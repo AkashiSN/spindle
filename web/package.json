@@ -5,8 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build && vite build --config vite.mobile.config.ts",
+    "build": "tsc -b && vite build && vite build --config vite.mobile.config.ts && vite build --config vite.local.config.ts",
     "dev:mobile": "vite --config vite.mobile.config.ts",
+    "dev:local": "vite --config vite.local.config.ts",
     "lint": "oxlint",
     "preview": "vite preview"
   },

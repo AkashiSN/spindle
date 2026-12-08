@@ -116,3 +116,37 @@ fn every_embedded_file_is_copied_into_the_docker_build_stage() {
         "deploy/Dockerfile の build stage に COPY されていない埋め込み元: {missing:?}（COPY: {copied:?}）"
     );
 }
+
+/// ルートの `Cargo.toml` の `[workspace] members`（`.` 以外）
+fn workspace_members() -> Vec<String> {
+    let text = std::fs::read_to_string(repo().join("Cargo.toml")).unwrap();
+    let ws = text
+        .split("[workspace]")
+        .nth(1)
+        .expect("[workspace] が無い");
+    let line = ws
+        .lines()
+        .find(|l| l.trim_start().starts_with("members"))
+        .expect("members が無い");
+    let inner = &line[line.find('[').unwrap() + 1..line.rfind(']').unwrap()];
+    inner
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| !s.is_empty() && s != ".")
+        .collect()
+}
+
+#[test]
+fn every_workspace_member_is_copied_into_the_docker_build_stage() {
+    let members = workspace_members();
+    assert!(!members.is_empty(), "members が読めない");
+    let copied = copied_paths();
+    let missing: Vec<&String> = members
+        .iter()
+        .filter(|m| !copied.iter().any(|c| c == Path::new(m.as_str())))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "deploy/Dockerfile の build stage に COPY されていないワークスペースのメンバー: {missing:?}（COPY: {copied:?}）"
+    );
+}

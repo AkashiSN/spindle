@@ -6,13 +6,17 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use agent_proto::{
-    AbandonRequest, AdoptRequest, AdoptResponse, ConfirmRequest, ErrorBody, ManifestResponse,
-    PairRequest, PairResponse, Plan, ProgressRequest, ReportRequest,
+    AbandonRequest, AdoptRequest, AdoptResponse, CatalogResponse, ConfirmRequest, ErrorBody,
+    ManifestResponse, PairRequest, PairResponse, Plan, ProgressRequest, ReportRequest,
 };
-use reqwest::blocking::{Client, Response};
-use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, IF_MATCH, RANGE};
+use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
 use reqwest::StatusCode;
 
+use crate::access::{
+    app_origin, is_access_challenge, login_stop, may_send_access_token, AccessTokens, Cloudflared,
+    ACCESS_TOKEN_HEADER,
+};
 use crate::progress::ProgressSent;
 use crate::{Error, Result};
 
@@ -23,6 +27,8 @@ pub mod fake;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// 進捗の送信の上限（遅いときは捨てて次の機会に送る）
 const PROGRESS_TIMEOUT: Duration = Duration::from_secs(5);
+/// サムネイル 1 枚の取得の上限
+const ARTWORK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// pair の 409 `not_adoptable`（行の差し替えを断られた）
 pub const NOT_ADOPTABLE_PAIR_STOP: &str = "この端末の行には引き継げません（行が既に使われているか、前の登録が別の行に残っています）。この Mac の登録が spindle の端末タブに残っている（DB を失っていない）なら、--adopt を付けずに spindle-agent pair してください。そうでなければ、端末タブで新しい iPhone 端末を作り、そのコードで pair --adopt し直してください";
@@ -35,6 +41,18 @@ pub enum Fetch {
     Changed,
     /// 404（もう desired に無い）
     Gone,
+}
+
+/// 目録の取得の結果
+#[derive(Debug, Clone, PartialEq)]
+pub enum CatalogFetch {
+    /// 304（手元の etag のまま）
+    NotModified,
+    /// 200。`etag` は引用符を外した値（ヘッダが無ければ None）
+    Fresh {
+        etag: Option<String>,
+        body: CatalogResponse,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -78,6 +96,10 @@ pub trait Server {
     /// 実行中の計画の進捗を送る。404（計画が無い・古いサーバ）と 409 は `Stop`。
     /// 通信エラーと 5xx は `Err`（呼び出し側は捨てて続ける）
     fn progress(&self, plan_id: i64, r: &ProgressRequest) -> Result<ProgressSent>;
+    /// ライブラリの目録。`etag`（引用符なし）が手元と同じなら `NotModified`
+    fn catalog(&self, etag: Option<&str>) -> Result<CatalogFetch>;
+    /// サムネイル（webp）を `out` へ書く。サーバに無ければ（404）`false`
+    fn artwork(&self, hash: &str, out: &mut dyn Write) -> Result<bool>;
 }
 
 /// `Content-Range: bytes <start>-<end>/<total>` の開始が `offset` なら総サイズを返す
@@ -110,6 +132,12 @@ pub struct HttpServer {
     /// pair はトークン無しで作り、`use_token` で後から入れる
     token: Mutex<Option<String>>,
     client: Client,
+    /// Cloudflare Access のトークンの取得元（既定は cloudflared）
+    access: Box<dyn AccessTokens>,
+    /// 取得済みの Access トークン。Access の認証要求を受けたときだけ取りに行く
+    access_token: Mutex<Option<String>>,
+    /// テストの mock は http なので、https 限定の規則を外す
+    access_over_http: bool,
 }
 
 impl HttpServer {
@@ -144,7 +172,23 @@ impl HttpServer {
             base: normalize_base(base),
             token: Mutex::new(token),
             client,
+            access: Box::new(Cloudflared::from_env()),
+            access_token: Mutex::new(None),
+            access_over_http: false,
         })
+    }
+
+    /// Access のトークンの取得元を差し替える
+    pub fn with_access(mut self, a: Box<dyn AccessTokens>) -> Self {
+        self.access = a;
+        self
+    }
+
+    /// テスト用: http の相手にも Access のトークンを送る
+    #[cfg(any(test, feature = "fake"))]
+    pub fn allow_access_over_http_for_tests(mut self) -> Self {
+        self.access_over_http = true;
+        self
     }
 
     fn url(&self, path: &str) -> Result<reqwest::Url> {
@@ -168,10 +212,72 @@ impl HttpServer {
         Ok(b.header(AUTHORIZATION, format!("Bearer {t}")))
     }
 
-    fn send(&self, b: reqwest::blocking::RequestBuilder) -> Result<Response> {
+    fn cached_access_token(&self) -> Result<Option<String>> {
+        Ok(self
+            .access_token
+            .lock()
+            .map_err(|_| Error::Server("Access トークンを読めない".to_owned()))?
+            .clone())
+    }
+
+    /// 送信の共通部。Access の認証要求（Cloudflare が spindle の前で返す）だけを、
+    /// トークンを付けて 1 回だけ再送する。spindle に届く前の応答なので POST でも安全。
+    /// トークンはエラーに出さない
+    fn exchange(&self, b: RequestBuilder) -> Result<Response> {
+        let may = self.access_over_http || may_send_access_token(&self.base);
+        let app = app_origin(&self.base);
+        let retry = b.try_clone();
+        let mut attached = false;
+        let mut b = b;
+        if may {
+            if let Some(t) = self.cached_access_token()? {
+                b = b.header(ACCESS_TOKEN_HEADER, t);
+                attached = true;
+            }
+        }
         let res = b
             .send()
             .map_err(|e| Error::Server(e.without_url().to_string()))?;
+        if !is_access_challenge(res.status(), res.headers()) {
+            return Ok(res);
+        }
+        if !may {
+            return Err(login_stop(&app));
+        }
+        // 付けたトークンが弾かれた（期限切れ）: 捨てて 1 回だけ取り直す。同じ値なら進めない
+        let old = if attached {
+            self.access_token
+                .lock()
+                .map_err(|_| Error::Server("Access トークンを書けない".to_owned()))?
+                .take()
+        } else {
+            None
+        };
+        let Some(t) = self.access.token(&app)? else {
+            return Err(login_stop(&app));
+        };
+        if old.as_deref() == Some(t.as_str()) {
+            return Err(login_stop(&app));
+        }
+        *self
+            .access_token
+            .lock()
+            .map_err(|_| Error::Server("Access トークンを書けない".to_owned()))? = Some(t.clone());
+        let Some(retry) = retry else {
+            return Err(login_stop(&app));
+        };
+        let res = retry
+            .header(ACCESS_TOKEN_HEADER, t)
+            .send()
+            .map_err(|e| Error::Server(e.without_url().to_string()))?;
+        if is_access_challenge(res.status(), res.headers()) {
+            return Err(login_stop(&app));
+        }
+        Ok(res)
+    }
+
+    fn send(&self, b: RequestBuilder) -> Result<Response> {
+        let res = self.exchange(b)?;
         if res.status() == StatusCode::UNAUTHORIZED {
             return Err(Error::Stop(
                 "spindle に認証されませんでした。端末タブでペアリングコードを発行し、spindle-agent pair し直してください".to_owned(),
@@ -207,15 +313,12 @@ fn json<T: serde::de::DeserializeOwned>(res: Response) -> Result<T> {
 
 impl Server for HttpServer {
     fn pair(&self, code: &str, adopt_uuid: Option<&str>) -> Result<PairResponse> {
-        let res = self
-            .client
-            .post(self.url("api/agent/pair")?)
-            .json(&PairRequest {
+        let res = self.exchange(self.client.post(self.url("api/agent/pair")?).json(
+            &PairRequest {
                 code: code.to_owned(),
                 adopt_uuid: adopt_uuid.map(str::to_owned),
-            })
-            .send()
-            .map_err(|e| Error::Server(e.without_url().to_string()))?;
+            },
+        ))?;
         match res.status() {
             StatusCode::OK => json(res),
             StatusCode::UNAUTHORIZED => Err(Error::Stop(
@@ -389,6 +492,60 @@ impl Server for HttpServer {
             .json(r),
         )?;
         progress_sent(res.status()).ok_or_else(|| unexpected(res))
+    }
+
+    fn catalog(&self, etag: Option<&str>) -> Result<CatalogFetch> {
+        let mut b = self.auth(self.client.get(self.url("api/agent/catalog")?))?;
+        if let Some(e) = etag {
+            b = b.header(IF_NONE_MATCH, format!("\"{e}\""));
+        }
+        let res = self.send(b)?;
+        match res.status() {
+            StatusCode::NOT_MODIFIED => Ok(CatalogFetch::NotModified),
+            StatusCode::OK => {
+                let etag = res
+                    .headers()
+                    .get(ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| {
+                        v.trim()
+                            .trim_start_matches("W/")
+                            .trim_matches('"')
+                            .to_owned()
+                    })
+                    .filter(|e| !e.is_empty());
+                Ok(CatalogFetch::Fresh {
+                    etag,
+                    body: json(res)?,
+                })
+            }
+            _ => Err(unexpected(res)),
+        }
+    }
+
+    fn artwork(&self, hash: &str, out: &mut dyn Write) -> Result<bool> {
+        let mut res = self.send(
+            self.auth(
+                self.client
+                    .get(self.url(&format!("api/agent/artwork/{hash}"))?),
+            )?
+            .timeout(ARTWORK_TIMEOUT),
+        )?;
+        match res.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND => return Ok(false),
+            _ => return Err(unexpected(res)),
+        }
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = res
+                .read(&mut buf)
+                .map_err(|e| Error::Server(format!("受信が切れた: {e}")))?;
+            if n == 0 {
+                return Ok(true);
+            }
+            out.write_all(&buf[..n])?;
+        }
     }
 }
 

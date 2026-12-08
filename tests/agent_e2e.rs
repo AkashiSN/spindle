@@ -287,6 +287,15 @@ impl Server for CountingServer {
     ) -> spindle_agent::Result<spindle_agent::progress::ProgressSent> {
         self.inner.progress(plan_id, r)
     }
+    fn catalog(
+        &self,
+        etag: Option<&str>,
+    ) -> spindle_agent::Result<spindle_agent::server::CatalogFetch> {
+        self.inner.catalog(etag)
+    }
+    fn artwork(&self, hash: &str, out: &mut dyn std::io::Write) -> spindle_agent::Result<bool> {
+        self.inner.artwork(hash, out)
+    }
 }
 
 /// 確認に y と答え、見せられた曲の操作の種類を覚える UI

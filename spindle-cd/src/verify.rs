@@ -51,8 +51,8 @@ pub fn track_state(
     ctdb: Option<&MethodResult>,
     ar: Option<&MethodResult>,
     index: usize,
-) -> Option<crate::db::verify::TrackState> {
-    use crate::db::verify::TrackState;
+) -> Option<crate::record::TrackState> {
+    use crate::record::TrackState;
     if ctdb
         .and_then(|m| m.tracks.get(index))
         .is_some_and(|v| v.matched)

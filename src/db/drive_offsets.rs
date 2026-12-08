@@ -5,21 +5,8 @@ use rusqlite::{params, Connection, OptionalExtension as _};
 
 use super::Result;
 
-/// 覚えたオフセットの出所（照合の手法）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OffsetMethod {
-    Ctdb,
-    AccurateRip,
-}
-
-impl OffsetMethod {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            OffsetMethod::Ctdb => "ctdb",
-            OffsetMethod::AccurateRip => "accuraterip",
-        }
-    }
-}
+/// 覚えたオフセットの出所（照合の手法）。型は吸い出しの中核と共有する（`spindle-cd`）
+pub use spindle_cd::rip::OffsetMethod;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LearnedOffset {

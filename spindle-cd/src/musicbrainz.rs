@@ -29,7 +29,7 @@ use serde::Deserialize;
 
 use super::toc::Toc;
 use super::LookupError;
-use crate::config::AddressFamily;
+use crate::net::AddressFamily;
 
 /// 照会で要求する付帯情報。トラック（recordings）、アーティスト表記、レーベル / カタログ番号、
 /// リリースグループ、ISRC

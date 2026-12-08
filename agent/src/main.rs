@@ -32,7 +32,9 @@ const USAGE: &str = "使い方:
   spindle-agent sync
   spindle-agent status
   spindle-agent resolve <op_id> (--delete-track <persistent_id> | --no-copy-created)
-  spindle-agent abandon";
+  spindle-agent abandon
+  spindle-agent ui [--port <N>] [--no-open]
+  spindle-agent drive [--eject]";
 
 enum Command {
     Pair {
@@ -48,6 +50,13 @@ enum Command {
         choice: Resolution,
     },
     Abandon,
+    Ui {
+        port: Option<u16>,
+        open: bool,
+    },
+    Drive {
+        eject: bool,
+    },
 }
 
 fn parse(args: &[String]) -> Option<Command> {
@@ -77,6 +86,9 @@ fn parse(args: &[String]) -> Option<Command> {
         ["sync"] => Some(Command::Sync),
         ["status"] => Some(Command::Status),
         ["abandon"] => Some(Command::Abandon),
+        ["ui", tail @ ..] => parse_ui(tail),
+        ["drive"] => Some(Command::Drive { eject: false }),
+        ["drive", "--eject"] => Some(Command::Drive { eject: true }),
         ["resolve", op_id, "--delete-track", pid] => Some(Command::Resolve {
             op_id: (*op_id).to_owned(),
             choice: Resolution::DeleteTrack((*pid).to_owned()),
@@ -87,6 +99,23 @@ fn parse(args: &[String]) -> Option<Command> {
         }),
         _ => None,
     }
+}
+
+/// `ui [--port <N>] [--no-open]`（順不同・重複は誤り。ポートは 1〜65535）
+fn parse_ui(tail: &[&str]) -> Option<Command> {
+    let mut port = None;
+    let mut open = true;
+    let mut it = tail.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "--port" if port.is_none() => {
+                port = Some(it.next()?.parse::<u16>().ok().filter(|p| *p != 0)?);
+            }
+            "--no-open" if open => open = false,
+            _ => return None,
+        }
+    }
+    Some(Command::Ui { port, open })
 }
 
 /// TTY でないときに 1 行出す間隔（時間）
@@ -277,6 +306,57 @@ fn paired_server(paths: &Paths) -> Result<HttpServer> {
     HttpServer::new(&info.url, info.insecure_http, token)
 }
 
+/// `drive [--eject]`: Mac の光学ドライブの状態を出す（確認用）か、排出する
+#[cfg(target_os = "macos")]
+fn drive_cmd(paths: &Paths, eject: bool) -> Result<()> {
+    use spindle_cd::device::Drive;
+    use spindle_cd::macdrive::MacDrive;
+
+    let drive = MacDrive::new();
+    if eject {
+        drive.eject().map_err(|e| Error::Stop(e.to_string()))?;
+        println!("排出しました");
+        return Ok(());
+    }
+    let offset = match drive.model().map_err(|e| Error::Stop(e.to_string()))? {
+        Some(model) => drive_offset(paths, &model),
+        None => None,
+    };
+    let text =
+        spindle_agent::drive::report(&drive, offset).map_err(|e| Error::Stop(e.to_string()))?;
+    print!("{text}");
+    Ok(())
+}
+
+/// AccurateRip の表から型番のオフセットを引く。ネットワークなどで取れなければ None（止めない）
+#[cfg(target_os = "macos")]
+fn drive_offset(paths: &Paths, model: &str) -> Option<i32> {
+    use spindle_cd::driveoffsets::{DriveOffsetTable, TABLE_NAME};
+
+    let dir = paths.state_dir.join("cd");
+    std::fs::create_dir_all(&dir).ok()?;
+    let ua = format!(
+        "spindle-agent/{} ( https://github.com/AkashiSN/spindle )",
+        env!("CARGO_PKG_VERSION")
+    );
+    let table = DriveOffsetTable::new(
+        "http://www.accuraterip.com/accuraterip/",
+        &ua,
+        dir.join(TABLE_NAME),
+    )
+    .ok()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(table.lookup(model)).map(|e| e.offset)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn drive_cmd(_paths: &Paths, _eject: bool) -> Result<()> {
+    Err(Error::Stop("drive は Mac だけで使えます".to_owned()))
+}
+
 fn run(cmd: Command) -> Result<()> {
     let paths = Paths::from_env()?;
     let music = open_music();
@@ -333,6 +413,16 @@ fn run(cmd: Command) -> Result<()> {
             let server = paired_server(&paths)?;
             sync::abandon(&music, &server, &paths, &fp, &mut ui)
         }
+        Command::Drive { eject } => drive_cmd(&paths, eject),
+        Command::Ui { port, open } => {
+            let p = paths.clone();
+            spindle_agent::ui::run_ui(
+                &paths,
+                port,
+                open,
+                Box::new(move || Ok(Box::new(paired_server(&p)?) as Box<dyn Server>)),
+            )
+        }
     }
 }
 
@@ -363,5 +453,45 @@ mod tests {
         assert!(!plain_due(last, t0 + Duration::from_secs(9), 12));
         assert!(plain_due(last, t0 + Duration::from_secs(10), 3));
         assert!(plain_due(last, t0 + Duration::from_secs(1), 13));
+    }
+
+    fn ui(args: &[&str]) -> Option<(Option<u16>, bool)> {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        match parse(&args)? {
+            Command::Ui { port, open } => Some((port, open)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn parses_ui_options() {
+        assert_eq!(ui(&["ui"]), Some((None, true)));
+        assert_eq!(ui(&["ui", "--no-open"]), Some((None, false)));
+        assert_eq!(ui(&["ui", "--port", "8123"]), Some((Some(8123), true)));
+        assert_eq!(
+            ui(&["ui", "--no-open", "--port", "8123"]),
+            Some((Some(8123), false))
+        );
+        assert_eq!(ui(&["ui", "--port"]), None);
+        assert_eq!(ui(&["ui", "--port", "0"]), None);
+        assert_eq!(ui(&["ui", "--port", "70000"]), None);
+        assert_eq!(ui(&["ui", "--port", "1", "--port", "2"]), None);
+        assert_eq!(ui(&["ui", "--no-open", "--no-open"]), None);
+        assert_eq!(ui(&["ui", "x"]), None);
+    }
+
+    fn drive(args: &[&str]) -> Option<bool> {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        match parse(&args)? {
+            Command::Drive { eject } => Some(eject),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn parses_drive_options() {
+        assert_eq!(drive(&["drive"]), Some(false));
+        assert_eq!(drive(&["drive", "--eject"]), Some(true));
+        assert_eq!(drive(&["drive", "--bogus"]), None);
     }
 }
