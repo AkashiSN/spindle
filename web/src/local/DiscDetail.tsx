@@ -326,13 +326,21 @@ export function DiscPane({
   useEffect(() => {
     if (!resetPending.current && !(readOnly && edit !== saved)) return
     resetPending.current = false
+    // 捨てた変更の、並んだまま送っていない保存も送らない（世代を進める）
+    saveQueues.bumpEpoch(id)
     baseRev.current = detail.draft.rev
     setKnownRev(detail.draft.rev)
     setForm(discDraftFromMetadata(detail.draft.metadata, detail.tracks))
     setBase(detail.draft.base)
     setTypedState(detail.draft.typed)
     setSaved(edit)
-  }, [detail, readOnly, edit, saved])
+  }, [id, detail, readOnly, edit, saved])
+
+  // 読み取りだけになったら、並んだまま送っていない保存を送らない（世代を進める）。サーバで差し戻されて
+  // 読み取りだけが外れた後に、その保存が古い base_rev で通ってしまわないように
+  useEffect(() => {
+    if (readOnly) saveQueues.bumpEpoch(id)
+  }, [id, readOnly])
 
   // 別の盤へ移る・画面を閉じるときに、保存していない変更を送っておく（盤ごとの順番待ちに載せるので、
   // 開き直した画面の保存と順序が入れ替わらない。弾かれたら控えを残し、次に開いたときに出す）

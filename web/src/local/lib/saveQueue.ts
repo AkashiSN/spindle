@@ -3,6 +3,10 @@
 // base_rev は送信中の保存がすべて通った後の rev（base r の PUT は通れば r+1 を作る）にし、まだ送っていない保存は
 // 捨てる（閉じるときの保存がいちばん新しい内容を持つ）。送信中の保存が失敗すれば閉じるときの保存は 409 で
 // 弾かれうるが、それは受け入れる（ページが消えた後なので知らせる場所が無い。次に開けば保存前の下書きに戻る）
+//
+// 世代（epoch）: 画面が保存していない変更を捨てたとき（読み取りだけになった・保存が断られてフォームを戻した）は
+// 世代を進める。保存は並べたときの世代を持ち、送る番が来たときに世代が変わっていれば送らずに捨てる
+// （捨てた変更の保存が、後で読み取りだけが外れた後に古い base_rev で通ってしまわないように）
 
 export type SlotState = 'queued' | 'sent'
 
@@ -44,8 +48,25 @@ interface Queue {
   tail: Promise<void>
 }
 
+/** 並べたときの世代 `queued` の保存を、今の世代 `current` で送ってよいか */
+export function epochCurrent(queued: number, current: number): boolean {
+  return queued === current
+}
+
 export class SaveQueues {
   private queues = new Map<string, Queue>()
+  /** 盤ごとの世代（列が空になっても残す） */
+  private epochs = new Map<string, number>()
+
+  /** 盤 `id` の今の世代 */
+  epoch(id: string): number {
+    return this.epochs.get(id) ?? 0
+  }
+
+  /** 盤 `id` の保存していない変更を捨てた。まだ送っていない保存は送らない */
+  bumpEpoch(id: string): void {
+    this.epochs.set(id, this.epoch(id) + 1)
+  }
 
   private get(id: string): Queue {
     let q = this.queues.get(id)
@@ -64,16 +85,17 @@ export class SaveQueues {
   }
 
   /**
-   * 盤 `id` の保存の後ろに並べる。job は前の保存が終わってから呼ばれる。閉じるときの保存に置き換えられたら
-   * job の代わりに `onDropped` を呼ぶ（呼び出し側の「保存中」の数え方を戻すため）
+   * 盤 `id` の保存の後ろに並べる。job は前の保存が終わってから呼ばれる。閉じるときの保存に置き換えられたら・
+   * 並べた後に世代が進んだら、job の代わりに `onDropped` を呼ぶ（呼び出し側の「保存中」の数え方を戻すため）
    */
   enqueue(id: string, job: () => Promise<void>, onDropped?: () => void): void {
     const q = this.get(id)
     const slot: Slot = { state: 'queued', dropped: false }
+    const epoch = this.epoch(id)
     q.slots.push(slot)
     q.tail = q.tail.then(async () => {
       try {
-        if (slot.dropped) {
+        if (slot.dropped || !epochCurrent(epoch, this.epoch(id))) {
           onDropped?.()
           return
         }

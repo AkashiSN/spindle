@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { newerRev, planLeave, SaveQueues } from './saveQueue'
+import { epochCurrent, newerRev, planLeave, SaveQueues } from './saveQueue'
 
 function deferred<T>() {
   let resolve!: (v: T) => void
@@ -154,5 +154,52 @@ describe('newerRev', () => {
     await settle()
     expect(rev).toBe(N + 2)
     expect(bases).toEqual({ A: N, B: N + 1, C: N + 2 })
+  })
+
+  it('並べた後に世代が進んだ保存は、送る番が来ても送らない（読み取りだけで捨てた変更が差し戻しの後に通らない）', async () => {
+    const q = new SaveQueues()
+    const a = deferred<void>()
+    const sent: string[] = []
+    let dropped = 0
+    // 保存 A はエージェントで通ったが応答が遅れている
+    q.enqueue('d', async () => {
+      sent.push('A')
+      await a.promise
+    })
+    await settle()
+    // 利用者が B を確定し、1 秒後に並ぶ
+    q.enqueue(
+      'd',
+      async () => {
+        sent.push('B')
+      },
+      () => {
+        dropped += 1
+      },
+    )
+    // 承認済みを取り直した: 読み取りだけになり、保存していない変更を捨てて世代を進める
+    q.bumpEpoch('d')
+    // サーバで差し戻され、承認待ちに戻った後で A の応答が返る
+    a.resolve()
+    await settle()
+    await settle()
+    expect(sent).toEqual(['A'])
+    expect(dropped).toBe(1)
+    expect(q.slots('d')).toEqual([])
+    // 世代が進んだ後に並べた保存は送る
+    q.enqueue('d', async () => {
+      sent.push('C')
+    })
+    await settle()
+    expect(sent).toEqual(['A', 'C'])
+  })
+
+  it('世代は盤ごと', () => {
+    const q = new SaveQueues()
+    q.bumpEpoch('d')
+    expect(q.epoch('d')).toBe(1)
+    expect(q.epoch('e')).toBe(0)
+    expect(epochCurrent(0, 1)).toBe(false)
+    expect(epochCurrent(1, 1)).toBe(true)
   })
 })
