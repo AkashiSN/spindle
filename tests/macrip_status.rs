@@ -899,7 +899,15 @@ impl App {
             .unwrap();
         let state = AppState::new(config, db.clone(), mode)
             .with_inbox(env.inbox.clone())
-            .with_macrip(env.locks.clone(), UploadConfig::default());
+            .with_macrip(
+                env.locks.clone(),
+                UploadConfig::default(),
+                spindle::import::macrip::MacRipVerifier::new(
+                    env.inbox.clone(),
+                    env.locks.clone(),
+                    Arc::new(spindle::import::macrip::verify_file),
+                ),
+            );
         let state = match hook {
             Some(h) => state.with_macrip_before_lock(h),
             None => state,

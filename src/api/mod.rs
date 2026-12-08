@@ -2,6 +2,7 @@
 //! `/api/agent/*` は `agent::guard`（Bearer）で守る
 
 pub mod agent;
+pub mod agent_rips;
 pub mod albums;
 pub mod archive;
 pub mod artwork;

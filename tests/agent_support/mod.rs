@@ -43,6 +43,9 @@ pub struct App {
     pub cookie: String,
     /// `with_roots` のときだけ持つ Library / Derived の root
     pub roots: Option<Roots>,
+    /// `with_macrip` のときだけ持つ Inbox の場所と照合係
+    pub inbox: Option<PathBuf>,
+    pub verifier: Option<spindle::import::macrip::MacRipVerifier>,
     _dir: tempfile::TempDir,
 }
 
@@ -114,12 +117,17 @@ impl App {
 
     /// `[auth]` を `auth_override` で上書きして組み立てる。パスワードがあればログインして Cookie を持つ
     async fn build(password: Option<&str>, auth_override: &str, with_roots: bool) -> Self {
-        Self::build_with(password, auth_override, with_roots, "").await
+        Self::build_with(password, auth_override, with_roots, "", None).await
     }
 
     /// 設定の上書き（`[encode]` `[rip]` など、節ごとに 1 段だけ重ねる）
     pub async fn with_config(patch: &str) -> Self {
-        Self::build_with(Some("correct horse"), "", false, patch).await
+        Self::build_with(Some("correct horse"), "", false, patch, None).await
+    }
+
+    /// Inbox（tempdir の下）と Mac の取り込みの受け口を有効にした App。照合係の照合は `verify`
+    pub async fn with_macrip(verify: spindle::import::macrip::VerifyFn) -> Self {
+        Self::build_with(Some("correct horse"), "", false, "", Some(verify)).await
     }
 
     async fn build_with(
@@ -127,6 +135,7 @@ impl App {
         auth_override: &str,
         with_roots: bool,
         config_patch: &str,
+        macrip: Option<spindle::import::macrip::VerifyFn>,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Db::open(&dir.path().join("spindle.db")).unwrap());
@@ -170,6 +179,23 @@ impl App {
         state = state.with_artwork(Arc::new(spindle::media::artwork::ArtworkStore::new(
             dir.path().join("thumbs"),
         )));
+        let (inbox, verifier) = match macrip {
+            Some(verify) => {
+                let path = dir.path().join("inbox");
+                std::fs::create_dir_all(&path).unwrap();
+                let root = Arc::new(RootDir::open(&path).unwrap());
+                let locks = spindle::import::macrip::MacRipLocks::default();
+                let v = spindle::import::macrip::MacRipVerifier::new(
+                    root.clone(),
+                    locks.clone(),
+                    verify,
+                );
+                let cfg = state.config.upload.clone();
+                state = state.with_inbox(root).with_macrip(locks, cfg, v.clone());
+                (Some(path), Some(v))
+            }
+            None => (None, None),
+        };
         let jobs = state.jobs.clone();
         let sync_progress = state.sync_progress.clone();
         let router = api::router(state);
@@ -181,6 +207,8 @@ impl App {
                 sync_progress,
                 cookie: String::new(),
                 roots,
+                inbox,
+                verifier,
                 _dir: dir,
             };
         };
@@ -208,6 +236,8 @@ impl App {
             sync_progress,
             cookie,
             roots,
+            inbox,
+            verifier,
             _dir: dir,
         }
     }

@@ -8,7 +8,7 @@ use crate::domain::selection::SelectionStore;
 use crate::edit::Editor;
 use crate::fsroot::RootDir;
 use crate::gc::GcRoots;
-use crate::import::macrip::MacRipLocks;
+use crate::import::macrip::{MacRipLocks, MacRipVerifier};
 use crate::import::upload::{StagedReadCache, UploadLocks};
 use crate::jobs::handlers::download::DownloadStore;
 use crate::jobs::Jobs;
@@ -90,6 +90,8 @@ pub struct MacRipState {
     /// main が作った 1 つの鍵の表の clone（GC と同じ表を指す。別に作らない）
     pub locks: MacRipLocks,
     pub cfg: UploadConfig,
+    /// 照合係（main が作った 1 つ。起動時の一巡もこれで回す）
+    pub verifier: MacRipVerifier,
     /// 試験用: Inbox の却下・再開・破棄の要求が、鍵の前の読み（件と mac）を終えて rip_id の鍵を取りに行く直前に
     /// 呼ぶ。本番は None
     #[doc(hidden)]
@@ -141,11 +143,18 @@ impl AppState {
         }
     }
 
-    /// Mac の取り込みの受け口を有効にする。`locks` は GC と共有する 1 つの表の clone を渡す
-    pub fn with_macrip(mut self, locks: MacRipLocks, cfg: UploadConfig) -> Self {
+    /// Mac の取り込みの受け口を有効にする。`locks` は GC と共有する 1 つの表の clone、`verifier` は同じ表で
+    /// 作った照合係を渡す
+    pub fn with_macrip(
+        mut self,
+        locks: MacRipLocks,
+        cfg: UploadConfig,
+        verifier: MacRipVerifier,
+    ) -> Self {
         self.macrip = Some(Arc::new(MacRipState {
             locks,
             cfg,
+            verifier,
             before_lock: None,
         }));
         self
@@ -158,6 +167,7 @@ impl AppState {
             self.macrip = Some(Arc::new(MacRipState {
                 locks: m.locks.clone(),
                 cfg: m.cfg.clone(),
+                verifier: m.verifier.clone(),
                 before_lock: Some(hook),
             }));
         }

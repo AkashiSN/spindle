@@ -15,6 +15,7 @@ use spindle::edit::{Editor, NormalizeEnv};
 use spindle::fsroot::{RootDir, Roots};
 use spindle::gc::GcRoots;
 use spindle::import::inbox::PlaceItemEnv;
+use spindle::import::macrip::{verify_file, MacRipLocks, MacRipVerifier};
 use spindle::import::scanner::Scanner;
 use spindle::import::upload::{self as upload, UploadLocks};
 use spindle::import::ytmusic::downloader::DownloaderEnv;
@@ -106,6 +107,9 @@ async fn main() -> anyhow::Result<()> {
     // アップロードごとの鍵（マニフェストの直列化）。プロセスで 1 つだけ作り、upload ジョブ・API・GC が
     // clone を共有する（別に作ると直列化が効かない）
     let upload_locks = UploadLocks::default();
+    // Mac の取り込みの rip_id ごとの鍵（受信記録の直列化）。同じく 1 つだけ作り、受け口の API・照合係・GC が
+    // clone を共有する
+    let macrip_locks = MacRipLocks::default();
 
     let db_path = config.paths.data.join(DB_FILE_NAME);
     let db = {
@@ -597,10 +601,19 @@ async fn main() -> anyhow::Result<()> {
     // inbox ジョブに Cover Art Archive を渡すので、取りきれなかった表の画像の候補でも投入する（D-91）
     inbox_watch.enable_covers();
     let upload_cfg = state.config.upload.clone();
+    // Mac の取り込みの照合係（揃ったファイルの全デコードを要求の外で 1 つずつ）。受け口と同じ鍵の表を使う
+    let macrip_verifier = MacRipVerifier::new(
+        Arc::clone(&inbox_root),
+        macrip_locks.clone(),
+        Arc::new(verify_file),
+    );
     state = state
         .with_inbox(Arc::clone(&inbox_root))
         .with_inbox_watch(Arc::clone(&inbox_watch))
-        .with_uploads(upload_locks.clone(), upload_cfg);
+        .with_uploads(upload_locks.clone(), upload_cfg.clone())
+        .with_macrip(macrip_locks.clone(), upload_cfg, macrip_verifier.clone());
+    // 前のプロセスで照合の途中・待ちだったファイルを進める（受信記録を一巡して積み直す）
+    macrip_verifier.sweep().await;
     registry.register(
         JobType::Inbox,
         Arc::new(InboxHandler::new(PlaceItemEnv {
