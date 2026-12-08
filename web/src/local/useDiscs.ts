@@ -13,6 +13,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { RipProgress } from '../lib/cdRip'
 import { Latest } from '../lib/latest'
+import { Coalescer } from './lib/coalescer'
 import { Clock, Freshness } from './lib/freshness'
 import {
   getDisc,
@@ -45,7 +46,11 @@ export interface DiscsState {
   detail: DiscDetail | null
   detailError: string | null
   reloadList: () => void
-  reloadDetail: () => void
+  /**
+   * 開いている盤を取り直す。取得中なら新しい取得は始めず、今の取得の後に 1 本だけ続ける（遅い応答を捨てない）。
+   * 頼んだ取得（続きを含む）が終わると解決し、成功なら true
+   */
+  reloadDetail: () => Promise<boolean>
 }
 
 function message(e: unknown): string {
@@ -62,14 +67,20 @@ export function useDiscs(enabled: boolean): DiscsState {
   const [detailError, setDetailError] = useState<string | null>(null)
   const selectedRef = useRef<string | null>(null)
   const listGen = useRef(new Latest())
-  const detailGen = useRef(new Latest())
   /** 一度でも自動で盤を選んだか（最初の一覧で選ぶ） */
   const autoSelected = useRef(false)
   const listRef = useRef<DiscList | null>(null)
   /** 通し番号と、盤ごとの一覧の行・進捗、ドライブの「見えている状態の時点」 */
-  const [{ clock, rows, progressAt, driveAt }] = useState(() => {
+  const [{ clock, rows, progressAt, driveAt, fetches }] = useState(() => {
     const c = new Clock()
-    return { clock: c, rows: new Freshness(c), progressAt: new Freshness(c), driveAt: new Freshness(c) }
+    return {
+      clock: c,
+      rows: new Freshness(c),
+      progressAt: new Freshness(c),
+      driveAt: new Freshness(c),
+      /** 盤ごとの取得を 1 本にまとめる（応答は盤ごとに始めた順に届く） */
+      fetches: new Coalescer<boolean>(),
+    }
   })
 
   const next = useCallback(() => clock.next(), [clock])
@@ -79,14 +90,16 @@ export function useDiscs(enabled: boolean): DiscsState {
     setListState(l)
   }, [])
 
-  /** 盤を取り直し、一覧の 1 件と進捗と（開いていれば）詳細を差し替える */
+  /**
+   * 盤を取り直し、一覧の 1 件と進捗と（開いていれば）詳細を差し替える。取得は盤ごとに 1 本で、取得中に頼まれたら
+   * 今の取得の後に 1 本だけ続ける（新しい取得の開始で先の応答を無効にしない）。成功なら true で解決する
+   */
   const fetchDisc = useCallback(
-    (discId: string) => {
-      const start = next()
-      const open = selectedRef.current === discId
-      const gen = open ? detailGen.current.next() : null
-      getDisc(discId)
-        .then((d) => {
+    (discId: string): Promise<boolean> =>
+      fetches.run(discId, async () => {
+        const start = next()
+        try {
+          const d = await getDisc(discId)
           // 取得を始めた後に出来事か新しい応答が当たっていれば、一覧の行・進捗はそちらを残す（別々に判定）
           if (rows.accept(discId, start))
             setList((l) =>
@@ -100,17 +113,18 @@ export function useDiscs(enabled: boolean): DiscsState {
               delete rest[discId]
               return rest
             })
-          if (gen != null && detailGen.current.isCurrent(gen) && selectedRef.current === discId) {
+          // 盤ごとに直列なので、いま開いている盤なら最新の応答として当ててよい
+          if (selectedRef.current === discId) {
             setDetail(d)
             setDetailError(null)
           }
-        })
-        .catch((e: unknown) => {
-          if (gen != null && detailGen.current.isCurrent(gen) && selectedRef.current === discId)
-            setDetailError(message(e))
-        })
-    },
-    [next, setList, rows, progressAt],
+          return true
+        } catch (e) {
+          if (selectedRef.current === discId) setDetailError(message(e))
+          return false
+        }
+      }),
+    [fetches, next, setList, rows, progressAt],
   )
 
   const select = useCallback(
@@ -118,11 +132,10 @@ export function useDiscs(enabled: boolean): DiscsState {
       if (selectedRef.current === id) return
       selectedRef.current = id
       autoSelected.current = true
-      detailGen.current.invalidate()
       setSelectedId(id)
       setDetail(null)
       setDetailError(null)
-      if (id != null) fetchDisc(id)
+      if (id != null) void fetchDisc(id)
     },
     [fetchDisc],
   )
@@ -164,9 +177,11 @@ export function useDiscs(enabled: boolean): DiscsState {
       })
   }, [next, setList, select, rows])
 
-  const reloadDetail = useCallback(() => {
-    if (selectedRef.current != null) fetchDisc(selectedRef.current)
-  }, [fetchDisc])
+  const reloadDetail = useCallback(
+    (): Promise<boolean> =>
+      selectedRef.current != null ? fetchDisc(selectedRef.current) : Promise.resolve(false),
+    [fetchDisc],
+  )
 
   const applyDrive = useCallback(
     (d: DriveView | null, start: number) => {
@@ -216,11 +231,11 @@ export function useDiscs(enabled: boolean): DiscsState {
           return rest
         })
       else openRipping(d.id)
-      if (selectedRef.current === d.id) fetchDisc(d.id)
+      if (selectedRef.current === d.id) void fetchDisc(d.id)
     },
     onDraftSaved: (id) => {
       rows.bump(id)
-      fetchDisc(id)
+      void fetchDisc(id)
     },
     onProgress: (disc, p) => {
       progressAt.bump(disc)
@@ -228,7 +243,7 @@ export function useDiscs(enabled: boolean): DiscsState {
     },
     onResync: () => {
       reloadList()
-      reloadDetail()
+      void reloadDetail()
       reloadDrive()
     },
   })

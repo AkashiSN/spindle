@@ -133,7 +133,8 @@ export interface DiscPaneProps {
   copyRef: MutableRefObject<((t: CopyTarget, value: string) => void) | null>
   onSelect: (id: string) => void
   onRerip: (id: string) => Promise<void>
-  onReload: () => void
+  /** 開いている盤を取り直す（取得中ならまとめる）。取得が終わると解決し、成功なら true */
+  onReload: () => Promise<boolean>
 }
 
 export function DiscPane({
@@ -216,35 +217,29 @@ export function DiscPane({
   }, [id])
 
   // 控えがあり、まだその控えより新しい下書きを読めていなければ取り直す（開く前に積まれた控えも、この画面・
-  // 閉じた画面の保存が弾かれた分も）。取得を頼んでから詳細が変わらないまま 3 秒経ったら（失敗など）取り直す。
-  // 2 回目以降は 1 秒おく。読めたら「当て直す / 捨てる」が出る
-  const pendingFetch = useRef<{ detail: Detail; at: number } | null>(null)
-  const [fetchTick, setFetchTick] = useState(0)
+  // 閉じた画面の保存が弾かれた分も）。取得中は待ち（取得側が 1 本にまとめるので、遅い応答も捨てられない）、
+  // 終わってまだ古ければ少しおいて取り直す（成功なら 0.5 秒、失敗なら 2 秒）。読めたら「当て直す / 捨てる」が出る
+  /** 取り直しが進行中か（取得中・終わった後の間隔の間）。ref にして、終わったら refetchTick で判断をやり直す */
+  const refetching = useRef(false)
+  const [refetchTick, setRefetchTick] = useState(0)
   useEffect(() => {
-    const p = pendingFetch.current
-    const fetching = p != null && p.detail === detail && Date.now() - p.at < 3000
     const decision = conflictRefetch(
       kept.map((k) => k.value.rev),
       detail.draft.rev,
-      fetching,
+      refetching.current,
     )
-    if (decision === 'none') {
-      pendingFetch.current = null
-      return
-    }
-    const t =
-      decision === 'fetch'
-        ? setTimeout(
-            () => {
-              pendingFetch.current = { detail, at: Date.now() }
-              onReloadRef.current()
-              setFetchTick((n) => n + 1)
-            },
-            p == null ? 0 : 1000,
-          )
-        : setTimeout(() => setFetchTick((n) => n + 1), 3000)
-    return () => clearTimeout(t)
-  }, [detail, kept, fetchTick])
+    if (decision !== 'fetch') return
+    refetching.current = true
+    void Promise.resolve(onReloadRef.current()).then((ok) => {
+      setTimeout(
+        () => {
+          refetching.current = false
+          setRefetchTick((n) => n + 1)
+        },
+        ok === false ? 2000 : 500,
+      )
+    })
+  }, [detail, kept, refetchTick])
 
   const flush = useCallback(() => {
     const snap = latest.current
@@ -435,7 +430,7 @@ export function DiscPane({
       setNotice({ kind: 'error', text: discError(e) })
     } finally {
       setBusy(null)
-      onReload()
+      void onReload()
     }
   }
   const doRecheck = () => void run('recheck', async () => recheckMessage(await recheck(id)))
