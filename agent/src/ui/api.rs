@@ -50,6 +50,14 @@ enum Outcome<T> {
     NotPaired,
 }
 
+fn busy() -> Response {
+    error(
+        StatusCode::CONFLICT,
+        "busy",
+        Some("別の操作が進行中です".to_owned()),
+    )
+}
+
 fn not_paired() -> Response {
     error(
         StatusCode::CONFLICT,
@@ -151,15 +159,13 @@ fn now() -> i64 {
 
 /// `POST /api/local/catalog/refresh`: 目録と画像を取り直す。同時に 1 本
 pub async fn refresh(State(s): State<Arc<UiState>>) -> Response {
-    let Ok(_guard) = s.refresh_lock.try_lock() else {
-        return error(
-            StatusCode::CONFLICT,
-            "busy",
-            Some("別の更新が進行中です".to_owned()),
-        );
+    let Ok(guard) = s.refresh_lock.clone().try_lock_owned() else {
+        return busy();
     };
     let s2 = s.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<Outcome<Json<RefreshBody>>> {
+        // 要求が取り消されて handler が落ちても、この仕事が終わるまで guard を持つ
+        let _guard = guard;
         if StateFile::new(&s2.paths.state_dir).load()?.server.is_none() {
             return Ok(Outcome::NotPaired);
         }
@@ -174,7 +180,11 @@ pub async fn refresh(State(s): State<Arc<UiState>>) -> Response {
 
 /// `POST /api/local/access/login`: `cloudflared access login <app>`（ブラウザが開く）。成功したら 200
 pub async fn access_login(State(s): State<Arc<UiState>>) -> Response {
+    let Ok(guard) = s.login_lock.clone().try_lock_owned() else {
+        return busy();
+    };
     let res = tokio::task::spawn_blocking(move || -> Result<Outcome<Json<serde_json::Value>>> {
+        let _guard = guard;
         let Some(info) = StateFile::new(&s.paths.state_dir).load()?.server else {
             return Ok(Outcome::NotPaired);
         };

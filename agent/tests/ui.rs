@@ -45,7 +45,8 @@ fn env_with(server_factory: Factory, cloudflared: std::path::PathBuf) -> Env {
         session: "ab".repeat(32),
         catalog: CatalogStore::new(&state_dir),
         paths: Paths { state_dir, root },
-        refresh_lock: tokio::sync::Mutex::new(()),
+        refresh_lock: Arc::default(),
+        login_lock: Arc::default(),
         server_factory,
         cloudflared,
     });
@@ -622,4 +623,96 @@ async fn access_login_runs_cloudflared_and_checks_exit_code() {
     let v = json(res).await;
     assert_eq!(v["error"], "server");
     assert!(v["message"].as_str().unwrap().contains("boom"), "{v}");
+}
+
+/// 要求の future を落としても、blocking の仕事が終わるまで次の要求は busy
+async fn post_status(st: &Arc<UiState>, uri: &str) -> StatusCode {
+    router(st.clone())
+        .oneshot(post_to(uri))
+        .await
+        .unwrap()
+        .status()
+}
+
+async fn eventually_ok(st: &Arc<UiState>, uri: &str) {
+    for _ in 0..100 {
+        if post_status(st, uri).await == StatusCode::OK {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{uri} が通らない");
+}
+
+#[cfg(feature = "fake")]
+#[tokio::test]
+async fn refresh_stays_exclusive_after_request_cancel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::sync::Mutex;
+    let (tx, rx) = mpsc::channel::<()>();
+    let rx = Mutex::new(rx);
+    let entered = Arc::new(AtomicBool::new(false));
+    let entered2 = entered.clone();
+    let inner = fake_factory(vec![album(1, None)], vec![]);
+    let e = env_with(
+        Box::new(move || {
+            entered2.store(true, Ordering::SeqCst);
+            // 最初の 1 回だけ待つ。放す側が drop されたら素通り
+            let _ = rx.lock().map(|r| r.recv());
+            inner()
+        }),
+        "cloudflared".into(),
+    );
+    pair(&e);
+    let st = e.state.clone();
+    let first = tokio::spawn({
+        let st = st.clone();
+        async move { post_status(&st, "/api/local/catalog/refresh").await }
+    });
+    while !entered.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    first.abort();
+    let _ = first.await;
+    assert_eq!(
+        post_status(&st, "/api/local/catalog/refresh").await,
+        StatusCode::CONFLICT
+    );
+    tx.send(()).unwrap();
+    drop(tx);
+    eventually_ok(&st, "/api/local/catalog/refresh").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn access_login_is_exclusive_even_after_request_cancel() {
+    let tools = tempfile::tempdir().unwrap();
+    let flag = tools.path().join("go");
+    let prog = script(
+        tools.path(),
+        &format!(
+            "touch {s}; while [ ! -f {f} ]; do sleep 0.05; done",
+            s = tools.path().join("started").display(),
+            f = flag.display()
+        ),
+    );
+    let e = env_with(no_server(), prog);
+    pair(&e);
+    let st = e.state.clone();
+    let first = tokio::spawn({
+        let st = st.clone();
+        async move { post_status(&st, "/api/local/access/login").await }
+    });
+    while !tools.path().join("started").exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    first.abort();
+    let _ = first.await;
+    assert_eq!(
+        post_status(&st, "/api/local/access/login").await,
+        StatusCode::CONFLICT
+    );
+    std::fs::write(&flag, b"").unwrap();
+    eventually_ok(&st, "/api/local/access/login").await;
 }

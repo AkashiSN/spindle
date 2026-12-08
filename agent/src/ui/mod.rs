@@ -40,8 +40,10 @@ pub struct UiState {
     pub session: String,
     pub paths: Paths,
     pub catalog: CatalogStore,
-    /// 目録の更新を同時に 1 本にする
-    pub refresh_lock: tokio::sync::Mutex<()>,
+    /// 目録の更新を同時に 1 本にする。取った guard は blocking の仕事の中へ持ち込む（要求が取り消されても、仕事が終わるまで離さない）
+    pub refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    /// `cloudflared access login` を同時に 1 本にする（同上）
+    pub login_lock: Arc<tokio::sync::Mutex<()>>,
     pub server_factory: ServerFactory,
     /// `cloudflared access login` に使う実行ファイル
     pub cloudflared: PathBuf,
@@ -219,7 +221,8 @@ pub fn run_ui(
             session,
             catalog: CatalogStore::new(&paths.state_dir),
             paths,
-            refresh_lock: tokio::sync::Mutex::new(()),
+            refresh_lock: Arc::default(),
+            login_lock: Arc::default(),
             server_factory,
             cloudflared: crate::access::program_from_env(),
         });
