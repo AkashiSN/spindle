@@ -4,6 +4,8 @@ import {
   heldFrom,
   heldOnRefresh,
   heldReload,
+  heldStateFrom,
+  syncHeld,
   macRipLabel,
   canRejudge,
   pluginVersionLabel,
@@ -1254,5 +1256,59 @@ describe('held draft（承認の版）', () => {
 
   it('Mac でない件は版を送らない', () => {
     expect(approveQuery(heldFrom(item()))).toBe('')
+  })
+})
+
+describe('syncHeld（描画中の同期の収束）', () => {
+  const mk = (n: number, title = 'x') =>
+    item({
+      mac_rip: { host: 'mbp', drive: null, draft_rev: n },
+      draft: { ...proposal, tracks: proposal.tracks.map((t, i) => (i === 0 ? { ...t, title } : t)) },
+    })
+
+  it('初期状態と同じ item では無変更（Mac でない件も）', () => {
+    for (const it of [mk(1), item()]) {
+      const s = heldStateFrom(it, 'k')
+      expect(syncHeld(s, it, 'k')).toBe(s)
+    }
+  })
+
+  it('中身が同じ新しい item オブジェクトでは無変更', () => {
+    const s = heldStateFrom(mk(1), 'k')
+    expect(syncHeld(s, mk(1), 'k')).toBe(s)
+  })
+
+  it('2 回目は同じオブジェクトを返す', () => {
+    const s = heldStateFrom(mk(1), 'k')
+    const a = syncHeld(s, mk(2, 'y'), 'k')
+    expect(a).not.toBe(s)
+    expect(syncHeld(a, mk(2, 'y'), 'k')).toBe(a)
+    const edited = { ...s, held: { ...s.held, draft: { ...s.held.draft, album: 'z' } } }
+    const b = syncHeld(edited, mk(2, 'y'), 'k')
+    expect(syncHeld(b, mk(2, 'y'), 'k')).toBe(b)
+  })
+
+  it('held_rev_follows_identical_resend_when_not_editing', () => {
+    const s = syncHeld(heldStateFrom(mk(1), 'k'), mk(2), 'k')
+    expect(s.held.baseRev).toBe(2)
+    expect(approveQuery(s.held)).toBe('?draft_rev=2')
+  })
+
+  it('編集中は版も base も進めない', () => {
+    const s = heldStateFrom(mk(1), 'k')
+    const edited = { ...s, held: { ...s.held, draft: { ...s.held.draft, album: 'z' } } }
+    const n = syncHeld(edited, mk(2, 'y'), 'k')
+    expect(n.held.baseRev).toBe(1)
+    expect(n.held.base).toBe(s.held.base)
+    expect(n.held.draft.album).toBe('z')
+  })
+
+  it('件のファイルが変わると読み込み直す', () => {
+    const s = heldStateFrom(mk(1), 'k')
+    const edited = { ...s, held: { ...s.held, draft: { ...s.held.draft, album: 'z' } } }
+    const n = syncHeld(edited, mk(3), 'k2')
+    expect(n.held.baseRev).toBe(3)
+    expect(n.held.draft.album).not.toBe('z')
+    expect(n.fileKey).toBe('k2')
   })
 })

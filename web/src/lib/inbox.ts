@@ -433,6 +433,32 @@ export function heldReload(item: InboxItem): HeldDraft {
   return heldFrom(item)
 }
 
+/** 画面の状態: held と、最後に取り込んだ item の中身の署名（下書きの内容と版）、件のファイルの鍵 */
+export type HeldState = { held: HeldDraft; seen: string; fileKey: string }
+
+function seenOf(item: InboxItem): string {
+  return JSON.stringify([draftFrom(item), item.mac_rip?.draft_rev ?? null])
+}
+
+export function heldStateFrom(item: InboxItem, fileKey: string): HeldState {
+  return { held: heldFrom(item), seen: seenOf(item), fileKey }
+}
+
+/**
+ * 描画中に呼ぶ同期。何も変わらなければ同じオブジェクトを返す（2 回目は必ず無変更 = 再描画が収束する）。
+ * 件のファイルが変わった → 読み込み直し。item の下書き・版が変わった → 利用者が直していなければ新しい下書きと版に進み、
+ * 直していれば held（base・baseRev）をそのまま保つ
+ */
+export function syncHeld(state: HeldState, item: InboxItem, fileKey: string): HeldState {
+  if (fileKey !== state.fileKey) return { held: heldReload(item), seen: seenOf(item), fileKey }
+  const seen = seenOf(item)
+  if (seen === state.seen) return state
+  const { held } = state
+  const editing = JSON.stringify(held.draft) !== JSON.stringify(held.base)
+  if (editing) return { ...state, seen }
+  return { held: heldFrom(item), seen, fileKey }
+}
+
 export function approveQuery(held: HeldDraft): string {
   return held.baseRev == null ? '' : `?draft_rev=${held.baseRev}`
 }

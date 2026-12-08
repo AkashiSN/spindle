@@ -50,11 +50,10 @@ import {
   rejudgeWatchSettle,
   REJUDGE_SETTLE_TIMEOUT_MS,
   approveQuery,
-  heldFrom,
-  heldOnRefresh,
-  heldReload,
+  heldStateFrom,
+  syncHeld,
+  type HeldState,
   macRipLabel,
-  type HeldDraft,
   sameTitleCount,
   stageText,
   stateLabel,
@@ -259,18 +258,14 @@ function ItemForm({
   // React の作法。App.tsx の settleFilterTotal と同じ）
   // 提案だけが変わった（走査の後に CD の表の画像が取れた等。D-91）ときは、人がまだ触っていなければ取り込む
   const fresh = useMemo(() => draftFrom(item), [item])
-  const [held, setHeld] = useState<HeldDraft>(() => heldFrom(item))
+  const currentKey = filesKey(item)
+  const [heldState, setHeldState] = useState<HeldState>(() => heldStateFrom(item, currentKey))
+  const nextSync = syncHeld(heldState, item, currentKey)
+  if (nextSync !== heldState) setHeldState(nextSync)
+  const held = nextSync.held
   const draft = held.draft
   const setDraft = (u: InboxDraft | ((d: InboxDraft) => InboxDraft)) =>
-    setHeld((h) => ({ ...h, draft: typeof u === 'function' ? u(h.draft) : u }))
-  const [fileKey, setFileKey] = useState(() => filesKey(item))
-  const currentKey = filesKey(item)
-  if (currentKey !== fileKey) {
-    setFileKey(currentKey)
-    setHeld(heldReload(item))
-  } else if (held.base !== fresh) {
-    setHeld(heldOnRefresh(held, item))
-  }
+    setHeldState((s) => ({ ...s, held: { ...s.held, draft: typeof u === 'function' ? u(s.held.draft) : u } }))
   const [submitError, setSubmitError] = useState<string | null>(null)
 
   const names = useMemo(() => item.tracks.map((f) => f.rel_path), [item.tracks])
@@ -503,7 +498,7 @@ function ItemForm({
                   type="button"
                   onClick={() => {
                     setSubmitError(null)
-                    setHeld(heldReload(item))
+                    setHeldState(heldStateFrom(item, currentKey))
                   }}
                 >
                   読み込み直す
