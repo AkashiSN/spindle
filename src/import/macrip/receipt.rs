@@ -240,10 +240,12 @@ pub fn read_receipt(inbox: &RootDir, rip_id: &str) -> Result<Option<Receipt>, Ma
 enum WriteStep {
     /// 受信記録のディレクトリがある（作った直後を含む）
     DirReady,
+    /// Inbox の root と受信記録のディレクトリを fsync した（`rip.json` が無かったときだけ。rename の前）
+    ParentSynced,
     /// tmp に書いて fsync した（rename の前）
     TmpWritten,
-    /// Inbox の root を fsync した（受信記録のファイルが無かったときだけ）
-    ParentSynced,
+    /// rename と受信記録のディレクトリの fsync が済んだ（`rip.json` が見える）
+    Renamed,
 }
 
 type Hook<'a> = &'a dyn Fn(WriteStep) -> Result<(), MacRipError>;
@@ -253,9 +255,12 @@ fn no_hook(_: WriteStep) -> Result<(), MacRipError> {
 }
 
 /// tmp + fsync + rename で書く（呼び出し側が鍵を持つ）。ディレクトリが無ければ作る。
-/// `fresh`（書く前に `rip.json` が無かった）なら、rename の後で Inbox の root も fsync して
-/// 受信記録のディレクトリのエントリを永続化する。ディレクトリの有無ではなくファイルの有無で決めるので、
-/// mkdir の後で書き込みに失敗した後のやり直し（ディレクトリは既にある）でも root を fsync する。
+/// `fresh`（書く前に `rip.json` が無かった）なら、**`rip.json` を rename で見せる前に** Inbox の root と
+/// 受信記録のディレクトリを fsync し、受信記録のディレクトリのエントリを永続化しておく。こうすると
+/// rename の後の fsync で失敗して `rip.json` が見えたままエラーになっても、親の永続化は済んでいて、
+/// やり直しの状態（`fresh` が偽になる）に頼らない。ディレクトリだけ残って `rip.json` が無いときも
+/// `fresh` なので、やり直しでも root を同期してから見せる。rename の後の受信記録のディレクトリの fsync は
+/// 毎回 [`RootDir::replace_file`] が行う。
 /// 失敗したら tmp を消す（消せなければ残す。`.spindle-tmp-*` は GC が片付ける）
 fn write_receipt(
     inbox: &RootDir,
@@ -266,6 +271,11 @@ fn write_receipt(
     let dir = receipt_dir(&r.rip_id)?;
     inbox.create_dir_all(&dir)?;
     hook(WriteStep::DirReady)?;
+    if fresh {
+        inbox.fsync_dir(None)?;
+        inbox.fsync_dir(Some(&dir))?;
+        hook(WriteStep::ParentSynced)?;
+    }
     let bytes = serde_json::to_vec_pretty(r)?;
     let (tmp, mut file) = inbox.create_tmp(Some(&dir))?;
     let written = (|| -> Result<(), MacRipError> {
@@ -273,6 +283,7 @@ fn write_receipt(
         file.sync_all()?;
         hook(WriteStep::TmpWritten)?;
         inbox.replace_file(&tmp, &receipt_path(&r.rip_id)?)?;
+        hook(WriteStep::Renamed)?;
         Ok(())
     })();
     drop(file);
@@ -285,10 +296,6 @@ fn write_receipt(
             ),
         }
         return Err(e);
-    }
-    if fresh {
-        inbox.fsync_dir(None)?;
-        hook(WriteStep::ParentSynced)?;
     }
     Ok(())
 }
@@ -464,8 +471,9 @@ mod tests {
             *steps.borrow(),
             vec![
                 WriteStep::DirReady,
+                WriteStep::ParentSynced,
                 WriteStep::TmpWritten,
-                WriteStep::ParentSynced
+                WriteStep::Renamed
             ]
         );
         assert_eq!(read_receipt(&inbox, RIP).unwrap().unwrap().seq, 1);
@@ -479,7 +487,86 @@ mod tests {
         .unwrap();
         assert_eq!(
             *steps.borrow(),
-            vec![WriteStep::DirReady, WriteStep::TmpWritten]
+            vec![
+                WriteStep::DirReady,
+                WriteStep::TmpWritten,
+                WriteStep::Renamed
+            ]
         );
+    }
+
+    /// rename の後の fsync で失敗（`rip.json` は見えたままエラー）→ やり直し。親（Inbox の root）の同期は
+    /// 最初の試行で rename より前に済んでいて、やり直しの状態（`fresh` が偽）に頼らない
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failure_after_rename_does_not_lose_parent_sync() {
+        use std::cell::RefCell;
+
+        const RIP: &str = "0123456789abcdef0123456789abcdef";
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = RootDir::open(dir.path()).unwrap();
+        let locks = MacRipLocks::default();
+        let new = || Receipt {
+            version: RECEIPT_VERSION,
+            rip_id: RIP.into(),
+            device_uuid: "device-a".into(),
+            content_sha256: "0".repeat(64),
+            created_at: 1,
+            updated_at: 1,
+            generations: Vec::new(),
+            gone_at: None,
+            seq: 0,
+        };
+
+        // 1 回目: rename の後で失敗する（replace_file の中の fsync・続く同期の失敗の模擬）
+        let steps = RefCell::new(Vec::new());
+        let fail_after_rename = |s: WriteStep| {
+            steps.borrow_mut().push(s);
+            match s {
+                WriteStep::Renamed => Err(MacRipError::Io(std::io::Error::other("fsync 失敗"))),
+                _ => Ok(()),
+            }
+        };
+        let r = with_receipt_impl(&inbox, &locks, RIP, false, &fail_after_rename, |r| {
+            *r = Some(new());
+            Ok(())
+        });
+        assert!(matches!(r, Err(MacRipError::Io(_))));
+        // root の同期は rip.json を見せる（Renamed）より前
+        assert_eq!(
+            *steps.borrow(),
+            vec![
+                WriteStep::DirReady,
+                WriteStep::ParentSynced,
+                WriteStep::TmpWritten,
+                WriteStep::Renamed
+            ]
+        );
+        // rip.json は見えている（tmp は rename 済みなので残らない）
+        let seen = read_receipt(&inbox, RIP).unwrap().unwrap();
+        assert_eq!(seen.seq, 1);
+        let rdir = dir.path().join(receipt_dir(RIP).unwrap().as_str());
+        assert_eq!(std::fs::read_dir(&rdir).unwrap().count(), 1);
+
+        // やり直し（内容を変える）: 書けて、受信記録のディレクトリの同期（replace_file）を通る
+        steps.borrow_mut().clear();
+        let record = |s: WriteStep| {
+            steps.borrow_mut().push(s);
+            Ok(())
+        };
+        with_receipt_impl(&inbox, &locks, RIP, false, &record, |r| {
+            r.as_mut().unwrap().updated_at = 2;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            *steps.borrow(),
+            vec![
+                WriteStep::DirReady,
+                WriteStep::TmpWritten,
+                WriteStep::Renamed
+            ]
+        );
+        assert_eq!(read_receipt(&inbox, RIP).unwrap().unwrap().seq, 2);
     }
 }
