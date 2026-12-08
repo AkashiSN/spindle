@@ -15,7 +15,9 @@ use spindle_agent::rips::manager::{FreeBytes, ManagerConfig, RipManager};
 use spindle_agent::rips::pipeline::PipelineParts;
 use spindle_agent::rips::settings::RipSettingsStore;
 use spindle_agent::rips::store::{DiscId, NewDisc, RipState, StagingStore, TrackFile};
-use spindle_agent::send::state::{apply_status, current_send, SendPhase, SendState};
+use spindle_agent::send::state::{
+    apply_status, current_send, FailureKind, SendFailure, SendPhase, SendState,
+};
 use spindle_agent::send::status::{
     apply_refresh, refresh_status, send_draft, DraftSent, RefreshOutcome,
 };
@@ -731,6 +733,7 @@ async fn candidate_change_refused_after_send() {
         e.store().load_draft(&id).unwrap().metadata.album,
         "文字の修正"
     );
+    assert_eq!(e.summary(&id).await["send"]["published"], true);
     // 送っていない盤は候補を選び直せる
     let fresh = done_disc(e.store(), SMALL);
     let res = e
@@ -740,20 +743,45 @@ async fn candidate_change_refused_after_send() {
         )
         .await;
     assert_eq!(res.status(), StatusCode::OK);
+    // 積んだが begin の前に失敗した盤（世代も状態も無い）・受信中で止まった盤も、まだ公開していないので選び直せる
+    for receiving in [false, true] {
+        let id = done_disc(e.store(), SMALL);
+        put_send(e.store(), &id, |st| {
+            st.phase = SendPhase::Failed;
+            st.failure = Some(SendFailure {
+                kind: FailureKind::Network,
+                message: "回線".into(),
+            });
+        });
+        if receiving {
+            put_server_state(e.store(), &id, ServerRipState::Receiving);
+        }
+        assert_eq!(e.summary(&id).await["send"]["published"], false);
+        let res = e
+            .put_draft(
+                &id,
+                serde_json::json!({ "metadata": other, "base": other, "typed": typed() }),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "receiving={receiving}");
+        assert_eq!(e.store().load_draft(&id).unwrap().base.album, "別の候補");
+    }
 }
 
 #[tokio::test]
 async fn recheck_refused_after_send_unless_discarded() {
     let e = env();
     let recheck = |id: &DiscId| post(&e, &format!("/api/local/discs/{id}/recheck"));
-    // 送信途中（サーバの状態をまだ知らない）
+    // 公開の要求を送ろうとした（応答を失って公開済みかもしれない）
     let id = done_disc(e.store(), SMALL);
-    put_send(e.store(), &id, |_| {});
+    put_server_state(e.store(), &id, ServerRipState::Receiving);
+    put_send(e.store(), &id, |st| {
+        st.publish_draft_sha256 = Some("x".into())
+    });
     let res = call(&e, recheck(&id)).await;
     assert_eq!(res.status(), StatusCode::CONFLICT);
     assert_eq!(json(res).await["error"], "sent");
     for state in [
-        ServerRipState::Receiving,
         ServerRipState::PendingApproval,
         ServerRipState::Approved,
         ServerRipState::Placed,
@@ -765,13 +793,25 @@ async fn recheck_refused_after_send_unless_discarded() {
         assert_eq!(res.status(), StatusCode::CONFLICT, "{state:?}");
         assert_eq!(json(res).await["error"], "sent", "{state:?}");
     }
-    // 破棄・記録なし・送っていない盤は断らない（この画面は取り込みの機能が無いので 503）
-    for state in [
-        Some(ServerRipState::Discarded),
-        Some(ServerRipState::Unknown),
-        None,
+    // 破棄・記録なし・送っていない盤、公開の前（積んだだけ・begin の前に失敗した・受信中で止まった）は
+    // 断らない（この画面は取り込みの機能が無いので 503）
+    let failed_before_begin = done_disc(e.store(), SMALL);
+    put_send(e.store(), &failed_before_begin, |st| {
+        st.phase = SendPhase::Failed;
+        st.failure = Some(SendFailure {
+            kind: FailureKind::Network,
+            message: "回線".into(),
+        });
+    });
+    assert_eq!(e.send_of(&failed_before_begin).generation, None);
+    for (id, state) in [
+        (None, Some(ServerRipState::Discarded)),
+        (None, Some(ServerRipState::Unknown)),
+        (None, Some(ServerRipState::Receiving)),
+        (None, None),
+        (Some(failed_before_begin), None),
     ] {
-        let id = done_disc(e.store(), SMALL);
+        let id = id.unwrap_or_else(|| done_disc(e.store(), SMALL));
         if let Some(state) = state {
             put_server_state(e.store(), &id, state);
         }

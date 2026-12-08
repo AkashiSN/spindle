@@ -284,13 +284,14 @@ fn recheck_gate(store: &StagingStore, id: &DiscId) -> Result<(), ManagerError> {
     Ok(())
 }
 
-/// 送ったものと中身が食い違わないよう、照合し直しを断る盤（送信の状態があり、サーバで破棄されたか
-/// 記録が無いと確かめていない）
+/// 送ったものと中身が食い違わないよう、照合し直しを断る盤（一度でも公開され、サーバで破棄されたか
+/// 記録が無いと確かめていない）。公開の前（積んだだけ・begin の前や受信中で止まった）は断らない
 fn recheck_refused(r: &DiscRecord) -> bool {
     current_send(r).is_some_and(|s| {
-        !s.last_status
-            .as_ref()
-            .is_some_and(|l| matches!(l.state, ServerRipState::Discarded | ServerRipState::Unknown))
+        s.published_once()
+            && !s.last_status.as_ref().is_some_and(|l| {
+                matches!(l.state, ServerRipState::Discarded | ServerRipState::Unknown)
+            })
     })
 }
 
@@ -328,7 +329,8 @@ pub async fn put_draft(
                 Some(SERVER_OWNED_MESSAGE.to_owned()),
             );
         }
-        let sent = current_send(&record).is_some();
+        // 候補を選び直せないのは一度でも公開された盤だけ（公開の前はサーバに何も届いていない）
+        let sent = current_send(&record).is_some_and(|st| st.published_once());
         match save_draft(&s.store, &s.events, &id, body, sent, &|| {}) {
             Ok(SaveOutcome::Saved(d)) => Json(*d).into_response(),
             Ok(SaveOutcome::Conflict) => error(
@@ -350,7 +352,7 @@ pub async fn put_draft(
 /// 下書きを rev+1 で保存し、状態を持たない `DraftSaved` を流す。`base_rev` の照合は下書きのロックの内側で行う
 /// （食い違えば書かずに `Conflict`）。一覧の 1 件（`Disc`）は流さない
 /// （保存側で作ると吸い出しの Done 通知と順序が逆転しうる。受け手が取り直す）。
-/// `sent`（送信の状態がある盤）なら、今の `base` と違う `base` は書かずに `BaseChanged`（同じ `base` は通す）。
+/// `sent`（一度でも公開された盤）なら、今の `base` と違う `base` は書かずに `BaseChanged`（同じ `base` は通す）。
 /// `after_save` は保存と通知の間の試験用の差し込み口（本番は何もしない）
 fn save_draft(
     store: &StagingStore,

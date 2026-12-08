@@ -1121,3 +1121,22 @@ async fn record_gone_while_verifying_fails() {
     assert_eq!(st.failure.unwrap().kind, FailureKind::Server);
     assert_eq!(t.server.rip_publish_count(), 0);
 }
+
+#[tokio::test]
+async fn begin_refused_as_already_placed_fails_with_conflict_message() {
+    let t = env(vec![]);
+    let id = done_disc(&t.store, SMALL);
+    // 受信記録は無いが、サーバの Library に同じ音声が揃っている（受信記録の GC の後など）
+    t.server.set_library_has(&t.rip_id(&id));
+    t.start();
+    t.queue.enqueue(std::slice::from_ref(&id), false).unwrap();
+    t.idle().await;
+    let st = t.send_of(&id);
+    assert_eq!(st.phase, SendPhase::Failed);
+    let f = st.failure.unwrap();
+    assert_eq!(f.kind, FailureKind::Conflict);
+    assert_eq!(f.message, "前に送った件はもう Library に配置済み");
+    assert_eq!(st.generation, None);
+    assert!(t.server.rip_chunk_log().is_empty());
+    assert_eq!(t.server.rip_publish_count(), 0);
+}

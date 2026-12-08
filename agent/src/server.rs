@@ -33,6 +33,9 @@ pub mod fake;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// チャンク 1 要求の上限（弱い回線で 8 MiB を送る時間を見込む）
 pub const CHUNK_TIMEOUT: Duration = Duration::from_secs(600);
+/// 公開 1 要求の上限。サーバは rip の鍵の中で全部の FLAC を複写してタグを書いてから答える（数百 MB）ので、
+/// API 呼び出しの既定の 60 秒では応答の前に切れうる（切れても再送は冪等だが、毎回やり直しになる）
+pub const PUBLISH_TIMEOUT: Duration = Duration::from_secs(600);
 /// 状態の一括の問い合わせの 1 要求あたりの件数（サーバの上限）
 pub const STATUS_BATCH: usize = 200;
 /// 進捗の送信の上限（遅いときは捨てて次の機会に送る）
@@ -634,6 +637,7 @@ impl Server for HttpServer {
     fn rip_publish(&self, rip_id: &str, r: &PublishRequest) -> Result<RipStatus> {
         let res = self.send(
             self.auth(self.client.post(self.rip_url(rip_id, &["publish"])?))?
+                .timeout(PUBLISH_TIMEOUT)
                 .json(r),
         )?;
         rip_json(res)

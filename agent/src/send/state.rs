@@ -101,6 +101,25 @@ impl SendState {
         }
     }
 
+    /// 一度でも公開された（かもしれない）: 最後に確かめた状態が受信中より先（承認待ち・承認済み・配置済み・
+    /// 破棄・確かめられない）か、サーバが持っていると答えた下書きがあるか、公開の要求を送ろうとした
+    /// （`publish_draft_sha256`。応答を失って公開済みかもしれない）。積んだだけ・begin の前や受信中で止まった盤は
+    /// サーバに何も公開されていないので偽（候補の選び直し・照合し直しを断る理由が無い。D-124）
+    pub fn published_once(&self) -> bool {
+        self.confirmed_draft.is_some()
+            || self.publish_draft_sha256.is_some()
+            || self.last_status.as_ref().is_some_and(|s| {
+                matches!(
+                    s.state,
+                    ServerRipState::PendingApproval
+                        | ServerRipState::Approved
+                        | ServerRipState::Placed
+                        | ServerRipState::Discarded
+                        | ServerRipState::Unconfirmed
+                )
+            })
+    }
+
     /// 最後に確かめた状態が承認済み・配置済み（送り直すと同じ盤がもう一度 Inbox に入る）
     pub fn placed_or_approved(&self) -> bool {
         self.last_status

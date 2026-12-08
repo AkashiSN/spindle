@@ -109,6 +109,8 @@ struct RipWorld {
     pause_draft: Option<FakePause>,
     /// 次のこの回数の `rip_draft` を、受け取らずに今の版の 409 draft_conflict で断る
     draft_conflicts: u32,
+    /// Library に音声が揃っている盤の rip_id（受信記録が無い begin を 409 already_placed で断る。本物の D-124）
+    library_has: Vec<String>,
 }
 
 /// 応答を遅らせる関門（試験用）。サーバ側の処理は済ませ、世界の鍵を離してから止まる
@@ -788,6 +790,11 @@ impl FakeServer {
         self.w().rips.refuse_offset = times;
     }
 
+    /// この rip_id の盤の音声が Library に揃っているものとする（受信記録が無い begin を 409 already_placed で断る）
+    pub fn set_library_has(&self, rip_id: &str) {
+        self.w().rips.library_has.push(rip_id.to_owned());
+    }
+
     /// 受信記録を消す（サーバの整理（GC）の模擬。以後の問い合わせは Unknown）
     pub fn forget_rip(&self, rip_id: &str) {
         self.w().rips.rips.remove(rip_id);
@@ -1123,6 +1130,16 @@ impl Server for FakeServer {
         w.rips.begin_calls += 1;
         let id = r.manifest.rip_id.clone();
         let rips = &mut w.rips;
+        let fresh = rips.rips.get(&id).is_none_or(|rip| rip.manifest.is_none());
+        if fresh && rips.library_has.contains(&id) {
+            return Err(Error::Rip {
+                status: 409,
+                code: "already_placed".to_owned(),
+                message: Some("前に送った件はもう Library に配置済み".to_owned()),
+                received: None,
+                rev: None,
+            });
+        }
         match rips.rips.get_mut(&id) {
             // 殻（受信記録の中身が無い）は新しく作る
             Some(rip) if rip.manifest.is_none() => {

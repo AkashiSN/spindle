@@ -713,6 +713,28 @@ fn rip_chunk_sends_offset_and_long_timeout() {
 }
 
 #[test]
+fn rip_publish_posts_with_long_timeout() {
+    use support::send::RIP;
+    let body: &'static str = Box::leak(status_json(RIP).into_boxed_str());
+    let (url, h) = mock_once("200 OK", body);
+    let s = HttpServer::new(&url, true, Some("tok".into())).unwrap();
+    let r = s
+        .rip_publish(RIP, &support::send::publish_request(3))
+        .unwrap();
+    assert_eq!(r.seq, 7);
+    let req = h.join().unwrap();
+    assert!(
+        req.starts_with(&format!("POST /api/agent/rips/{RIP}/publish HTTP/1.1")),
+        "{req}"
+    );
+    // サーバが鍵の中で全部の FLAC を複写・タグ付けする間を待てる上限（既定の 60 秒より長い）
+    assert_eq!(
+        spindle_agent::server::PUBLISH_TIMEOUT,
+        std::time::Duration::from_secs(600)
+    );
+}
+
+#[test]
 fn offset_conflict_maps_to_rip_error_with_received() {
     let (url, _h) = mock_once(
         "409 Conflict",

@@ -69,6 +69,9 @@ pub struct SendSummary {
     pub can_resend: bool,
     /// 最後に確かめた状態が承認済み・配置済みの後でサーバの受信記録が整理された
     pub record_gone: bool,
+    /// 一度でも公開された（[`crate::send::state::SendState::published_once`]）。真なら候補を選び直せず、
+    /// 破棄・記録無しと確かめるまで照合し直せない
+    pub published: bool,
 }
 
 fn send_summary_of(r: &DiscRecord, d: &DraftFile) -> Option<SendSummary> {
@@ -88,6 +91,7 @@ fn send_summary_of(r: &DiscRecord, d: &DraftFile) -> Option<SendSummary> {
             .is_some_and(|d| d.server_edited),
         can_resend: !record_gone && last.is_some_and(|s| s.can_resend),
         record_gone,
+        published: st.published_once(),
     })
 }
 
