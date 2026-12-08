@@ -4,7 +4,7 @@
 //! 同じ操作と重ならない）。disc.json の `send` への反映は必ず `StagingStore::update` の中で、
 //! Task 11 の [`apply_status`] / [`apply_draft`] だけを通す（遅れて届いた古い答えでは戻さない）
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use spindle_cd::sendproto::{draft_sha256, DraftUpdate, RipStatus};
@@ -40,7 +40,12 @@ pub enum DraftSent {
     NotPending,
     /// まだ送っていない（サーバに公開した件が無い）
     NotSent,
+    /// その盤を今送っている（送り終えてから送り直す。送信の間ずっと待たせない）
+    Busy,
 }
+
+/// 送り直しを 1 回やり直してもサーバの版と食い違ったときの code（画面の下書きの保存の `draft_conflict` と別）
+pub const SERVER_DRAFT_CONFLICT: &str = "server_draft_conflict";
 
 /// 送ったことのある盤（begin の答えか、サーバの状態を 1 度でも反映した盤）
 fn ever_sent(st: &SendState) -> bool {
@@ -182,7 +187,9 @@ pub fn send_draft(
     id: &DiscId,
 ) -> Result<DraftSent> {
     let lock = locks.get(id);
-    let _g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(_g) = lock_unless_sending(store, id, &lock) else {
+        return Ok(DraftSent::Busy);
+    };
     let r = store.load(id)?;
     let Some(st) = current_send(&r) else {
         return Ok(DraftSent::NotSent);
@@ -246,6 +253,24 @@ pub fn send_draft(
             }) if code == "draft_conflict" && !retried => {
                 retried = true;
                 base_rev = rev;
+            }
+            Err(Error::Rip {
+                status: 409,
+                ref code,
+                message,
+                received,
+                rev,
+            }) if code == "draft_conflict" => {
+                return Err(Error::Rip {
+                    status: 409,
+                    code: SERVER_DRAFT_CONFLICT.to_owned(),
+                    message: Some(message.unwrap_or_else(|| {
+                        "サーバの下書きの版と食い違いました。状態を更新してからもう一度送ってください"
+                            .to_owned()
+                    })),
+                    received,
+                    rev,
+                });
             }
             Err(e) => return Err(e),
         }

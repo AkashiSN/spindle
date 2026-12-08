@@ -66,6 +66,7 @@ fn manager_error(e: &ManagerError) -> Response {
         ManagerError::Drive(_) => (StatusCode::INTERNAL_SERVER_ERROR, "drive"),
         ManagerError::Recheck(_) => (StatusCode::INTERNAL_SERVER_ERROR, "recheck_failed"),
         ManagerError::LookupFailed => (StatusCode::BAD_GATEWAY, "lookup_failed"),
+        ManagerError::Refused { code, .. } => (StatusCode::CONFLICT, *code),
     };
     error(status, code, Some(e.to_string()))
 }
@@ -261,6 +262,26 @@ fn server_owned(r: &DiscRecord) -> bool {
     current_send(r)
         .and_then(|s| s.last_status.as_ref())
         .is_some_and(|s| matches!(s.state, ServerRipState::Approved | ServerRipState::Placed))
+}
+
+fn sent_refusal() -> ManagerError {
+    ManagerError::Refused {
+        code: "sent",
+        message: SENT_RECHECK_MESSAGE.to_owned(),
+    }
+}
+
+/// 照合し直してよいか（disc.json の送信の状態で見る）。盤が無ければ通す（後で not_found）。
+/// disc.json を読めなければ断る（送った盤を確かめずに通さない）
+fn recheck_gate(store: &StagingStore, id: &DiscId) -> Result<(), ManagerError> {
+    if !store.disc_dir(id).is_dir() {
+        return Ok(());
+    }
+    let r = store.load(id).map_err(ManagerError::Store)?;
+    if recheck_refused(&r) {
+        return Err(sent_refusal());
+    }
+    Ok(())
 }
 
 /// 送ったものと中身が食い違わないよう、照合し直しを断る盤（送信の状態があり、サーバで破棄されたか
@@ -477,25 +498,36 @@ pub async fn recheck(State(s): State<Arc<UiState>>, Path(raw): Path<String>) -> 
             None => cd_unavailable(&s),
         };
     };
-    let refused = {
-        let (s, id) = (Arc::clone(&s), id.clone());
-        tokio::task::spawn_blocking(move || {
-            s.store.disc_dir(&id).is_dir() && s.store.load(&id).is_ok_and(|r| recheck_refused(&r))
-        })
-        .await
-        .unwrap_or(false)
+    // 先に 1 回見る（取り込みの機能が無くても送った盤は sent で断る。確かめられなければ断る）
+    let pre = {
+        let (store, id) = (Arc::clone(&s.store), id.clone());
+        tokio::task::spawn_blocking(move || recheck_gate(&store, &id))
+            .await
+            .unwrap_or_else(|e| {
+                Err(ManagerError::Store(
+                    std::io::Error::other(e.to_string()).into(),
+                ))
+            })
     };
-    if refused {
-        return error(
-            StatusCode::CONFLICT,
-            "sent",
-            Some(SENT_RECHECK_MESSAGE.to_owned()),
-        );
+    if let Err(e) = pre {
+        return manager_error(&e);
     }
     let Some(m) = rips(&s) else {
         return cd_unavailable(&s);
     };
-    match m.recheck(&id).await {
+    // 本当の判定は枠を取った後（送信と互いに締め出す。`RipManager::recheck_admitted`）
+    let (store, locks, gate_id) = (Arc::clone(&s.store), s.send.locks(), id.clone());
+    let admit = move || {
+        let lock = locks.get(&gate_id);
+        let _g = match lock.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            // 送信（または下書きの送り直し・状態の問い合わせ）がその盤の鍵を持っている
+            Err(std::sync::TryLockError::WouldBlock) => return Err(sent_refusal()),
+        };
+        recheck_gate(&store, &gate_id)
+    };
+    match m.recheck_admitted(&id, admit).await {
         Ok(out) => Json(out).into_response(),
         Err(e) => manager_error(&e),
     }

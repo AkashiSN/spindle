@@ -175,6 +175,10 @@ pub async fn draft_send(State(s): State<Arc<UiState>>, Path(raw): Path<String>) 
                 "サーバで承認待ちではないため、下書きを送れません",
             ),
             Ok(DraftSent::NotSent) => conflict("not_sent", "まだサーバへ送っていない盤です"),
+            Ok(DraftSent::Busy) => conflict(
+                "busy",
+                "この盤を送信中です。送り終えてから下書きを送ってください",
+            ),
             Err(e) => map_error(&e),
         }
     })

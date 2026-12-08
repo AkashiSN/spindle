@@ -107,6 +107,8 @@ struct RipWorld {
     pause_status: Option<FakePause>,
     /// 次の `rip_draft` の応答を、処理を終えてから止める（`FakePause::release` まで）
     pause_draft: Option<FakePause>,
+    /// 次のこの回数の `rip_draft` を、受け取らずに今の版の 409 draft_conflict で断る
+    draft_conflicts: u32,
 }
 
 /// 応答を遅らせる関門（試験用）。サーバ側の処理は済ませ、世界の鍵を離してから止まる
@@ -131,7 +133,8 @@ impl FakePause {
         cv.notify_all();
     }
 
-    fn arrive_and_wait(&self) {
+    /// 止まる側: 届いたことを知らせ、`release` まで待つ（試験の差し込み口からも使える）
+    pub fn arrive_and_wait(&self) {
         let (m, cv) = &*self.0;
         let mut g = m.lock().unwrap_or_else(PoisonError::into_inner);
         g.0 = true;
@@ -804,6 +807,11 @@ impl FakeServer {
         p
     }
 
+    /// 次の `times` 回の `rip_draft` を、受け取らずに今の版の 409 draft_conflict で断る
+    pub fn refuse_draft(&self, times: u32) {
+        self.w().rips.draft_conflicts = times;
+    }
+
     /// サーバが持っている Mac の下書きの版とハッシュ
     pub fn rip_draft_state(&self, rip_id: &str) -> Option<(u64, String)> {
         self.w().rips.rips.get(rip_id)?.draft.clone()
@@ -1308,6 +1316,10 @@ impl Server for FakeServer {
 
 impl FakeServer {
     fn draft_locked(w: &mut World, rip_id: &str, u: &DraftUpdate) -> Result<DraftUpdated> {
+        let forced = w.rips.draft_conflicts > 0;
+        if forced {
+            w.rips.draft_conflicts -= 1;
+        }
         let Some(rip) = w
             .rips
             .rips
@@ -1323,10 +1335,10 @@ impl FakeServer {
             return Err(rip_err(409, "not_pending"));
         }
         let (rev, sha) = rip.draft.clone().unwrap_or_default();
-        if sha == u.draft_sha256 {
+        if sha == u.draft_sha256 && !forced {
             return Ok(DraftUpdated { rev });
         }
-        if rev != u.base_rev {
+        if rev != u.base_rev || forced {
             return Err(Error::Rip {
                 status: 409,
                 code: "draft_conflict".to_owned(),

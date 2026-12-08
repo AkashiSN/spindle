@@ -3,6 +3,7 @@
 //! 偽の受け手（`FakeServer`）へ、ステージングの Done の盤を送ってから確かめる
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,13 +11,15 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, Response, StatusCode};
 use spindle_agent::catalog::CatalogStore;
 use spindle_agent::rips::events::EventBus;
+use spindle_agent::rips::manager::{FreeBytes, ManagerConfig, RipManager};
+use spindle_agent::rips::pipeline::PipelineParts;
 use spindle_agent::rips::settings::RipSettingsStore;
 use spindle_agent::rips::store::{DiscId, NewDisc, RipState, StagingStore, TrackFile};
-use spindle_agent::send::state::{apply_status, current_send, SendState};
+use spindle_agent::send::state::{apply_status, current_send, SendPhase, SendState};
 use spindle_agent::send::status::{
     apply_refresh, refresh_status, send_draft, DraftSent, RefreshOutcome,
 };
-use spindle_agent::server::fake::FakeServer;
+use spindle_agent::server::fake::{FakePause, FakeServer};
 use spindle_agent::server::Server;
 use spindle_agent::sync::Paths;
 use spindle_agent::tools::{Tool, ToolInfo, ToolReport};
@@ -57,6 +60,12 @@ fn info(tool: Tool) -> ToolInfo {
 }
 
 fn env() -> Env {
+    env_with(|_, _, _| None)
+}
+
+fn env_with(
+    make_rips: impl FnOnce(&Paths, Arc<StagingStore>, EventBus) -> Option<Arc<RipManager>>,
+) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = dir.path().join("state");
     let root = dir.path().join("root");
@@ -68,11 +77,16 @@ fn env() -> Env {
     };
     let store = Arc::new(StagingStore::new(&state_dir));
     let events = EventBus::new();
+    let paths = Paths {
+        state_dir: state_dir.clone(),
+        root,
+    };
+    let rips = make_rips(&paths, Arc::clone(&store), events.clone());
     let send = new_send_queue(
         &store,
         Arc::new(factory(server.clone())),
         &events,
-        None,
+        rips.as_ref(),
         Vec::new(),
     );
     let shutdown = CancellationToken::new();
@@ -81,16 +95,13 @@ fn env() -> Env {
         port: PORT,
         session: "ef".repeat(32),
         catalog: CatalogStore::new(&state_dir),
-        paths: Paths {
-            state_dir: state_dir.clone(),
-            root,
-        },
+        paths,
         refresh_lock: Arc::default(),
         login_lock: Arc::default(),
         server_factory: factory(server.clone()),
         cloudflared: "cloudflared".into(),
         store,
-        rips: None,
+        rips,
         events,
         musicbrainz: None,
         coverart: None,
@@ -900,4 +911,145 @@ async fn stale_refresh_after_new_generation_begin_does_not_restore_draft() {
     let st = e.send_of(&id);
     assert_eq!(st.confirmed_draft, None);
     assert_eq!(st.last_status.unwrap().state, ServerRipState::Receiving);
+}
+
+/// 取り込みの見張りつきの画面。空き容量の問い合わせ（照合し直しの、送信の判定の後の段）の 1 回目を `gate` で止める
+fn env_with_manager(gate: FakePause) -> Env {
+    use spindle_cd::device::DriveState;
+    use spindle_cd::fake::{FakeLookup, FakeReader, MemStore, ScriptedDrive};
+    env_with(move |paths, store, events| {
+        let armed = Arc::new(AtomicBool::new(true));
+        let free_bytes: FreeBytes = Arc::new(move |_p: &std::path::Path| {
+            if armed.swap(false, Ordering::SeqCst) {
+                gate.arrive_and_wait();
+            }
+            Ok(100 << 30)
+        });
+        let reader: Arc<dyn spindle_cd::rip::DiscReader> =
+            Arc::new(FakeReader::new(vec![fake::bytes(&fake::truth())]));
+        Some(RipManager::new(ManagerConfig {
+            drive: Arc::new(ScriptedDrive::new(
+                DriveState::DiscOk,
+                vec![fake::toc().unwrap()],
+            )),
+            device_path: Arc::new(|| Ok(PathBuf::from("/dev/fake"))),
+            reader: Arc::new(move |_d: &std::path::Path| Arc::clone(&reader)),
+            lookup: Arc::new(FakeLookup::verifying(&fake::truth()).unwrap()),
+            table: None,
+            offsets: Arc::new(MemStore::default()),
+            pipeline: PipelineParts {
+                store,
+                flac: PathBuf::from("flac"),
+                settings: Arc::new(RipSettingsStore::new(&paths.state_dir)),
+                host: "test-mac".into(),
+                events,
+            },
+            tools: ToolReport {
+                cd_paranoia: info(Tool::CdParanoia),
+                flac: info(Tool::Flac),
+                cloudflared: info(Tool::Cloudflared),
+            },
+            free_bytes,
+            // tick を回さないので取り込みは始まらない
+        }))
+    })
+}
+
+// 送信が盤の鍵を持っている様子を、試験の側で鍵を握って作る（API は blocking のスレッドで try_lock する）
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recheck_and_send_start_exclude_each_other() {
+    // 照合し直しが先: 枠を取り、送信の判定を通った後で止まっている間に送り始める → 送信が断られる
+    let gate = FakePause::default();
+    let e = env_with_manager(gate.clone());
+    let m = Arc::clone(e.state.rips.as_ref().unwrap());
+    let id = done_disc(e.store(), SMALL);
+    let req = post(&e, &format!("/api/local/discs/{id}/recheck"));
+    let router = router(e.state.clone());
+    let recheck = tokio::spawn(async move { router.oneshot(req).await.unwrap() });
+    let g = gate.clone();
+    assert!(
+        tokio::task::spawn_blocking(move || g.wait_reached(Duration::from_secs(10)))
+            .await
+            .unwrap()
+    );
+    assert_eq!(m.busy_disc(), Some(id.clone()));
+    let res = call(
+        &e,
+        send_json(
+            &e,
+            Method::POST,
+            "/api/local/send",
+            &serde_json::json!({ "ids": [id] }),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(json(res).await["error"], "busy");
+    // 待ち行列へ直接積んでも同じく断る（送り始めの直前の見直しは Task 11 の busy_disc_is_refused）
+    let other = e.state.send.enqueue(std::slice::from_ref(&id), false);
+    assert!(other.is_err());
+    gate.release();
+    let res = recheck.await.unwrap();
+    // 照合し直しは送信の判定で断られずに進んだ（中身は偽の FLAC なので結果は問わない）
+    assert_ne!(res.status(), StatusCode::CONFLICT);
+    m.wait_idle().await;
+    e.idle().await;
+    assert_eq!(e.server.rip_begin_calls(), 0);
+    assert!(e.store().load(&id).unwrap().send.is_none());
+
+    // 送信が先: 送信がその盤の鍵を持っている間の照合し直しは、枠を取った後の判定で 409 sent。枠は離す
+    let id = done_disc(e.store(), SMALL);
+    let locks = e.state.send.locks();
+    let lock = locks.get(&id);
+    let held = lock.lock().unwrap();
+    let res = call(&e, post(&e, &format!("/api/local/discs/{id}/recheck"))).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(json(res).await["error"], "sent");
+    assert_eq!(m.busy_disc(), None);
+    drop(held);
+}
+
+#[tokio::test]
+async fn recheck_refused_when_disc_json_unreadable() {
+    let e = env();
+    let id = done_disc(e.store(), SMALL);
+    std::fs::write(e.store().disc_dir(&id).join("disc.json"), b"{").unwrap();
+    let res = call(&e, post(&e, &format!("/api/local/discs/{id}/recheck"))).await;
+    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(json(res).await["error"], "internal");
+}
+
+// 送信が盤の鍵を持っている様子を、試験の側で鍵を握って作る（API は blocking のスレッドで try_lock する）
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn draft_send_while_sending_is_busy_without_waiting() {
+    let e = env();
+    let id = e.sent_disc().await;
+    put_send(e.store(), &id, |st| st.phase = SendPhase::Sending);
+    let locks = e.state.send.locks();
+    let lock = locks.get(&id);
+    let held = lock.lock().unwrap();
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        call(&e, post(&e, &format!("/api/local/discs/{id}/draft/send"))),
+    )
+    .await
+    .expect("送信の終わりを待った");
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(json(res).await["error"], "busy");
+    drop(held);
+}
+
+#[tokio::test]
+async fn draft_send_second_conflict_is_server_draft_conflict() {
+    let e = env();
+    let id = e.sent_disc().await;
+    e.edit(&id, "直した");
+    e.server.refuse_draft(2);
+    let res = call(&e, post(&e, &format!("/api/local/discs/{id}/draft/send"))).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    let v = json(res).await;
+    assert_eq!(v["error"], "server_draft_conflict", "{v}");
+    assert_eq!(e.send_of(&id).confirmed_draft.unwrap().rev, 1);
 }

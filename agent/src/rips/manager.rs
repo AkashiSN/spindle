@@ -89,6 +89,9 @@ pub enum ManagerError {
     Recheck(PipelineError),
     #[error("照会に失敗したため照合し直せませんでした。回線を確かめてもう一度押してください")]
     LookupFailed,
+    /// 照合し直しの前の確かめ（[`RipManager::recheck_admitted`] の `admit`）が断った。`code` は画面へ返す code
+    #[error("{message}")]
+    Refused { code: &'static str, message: String },
 }
 
 impl From<crate::Error> for ManagerError {
@@ -266,7 +269,33 @@ impl RipManager {
     /// 取られていれば `Busy`。照合し直しはタスクで走らせるので、呼び出し側（HTTP の要求）が途中で
     /// 切れても止まらない（`wait_idle` が待つ）
     pub async fn recheck(&self, id: &DiscId) -> Result<RecheckOutcome, ManagerError> {
+        self.recheck_admitted(id, || Ok(())).await
+    }
+
+    /// [`recheck`](Self::recheck) と同じだが、枠（`busy_disc` がこの盤を返す状態）を取った**後**、ほかの
+    /// 確かめより前に `admit` を blocking のスレッドで呼ぶ。`admit` が Err なら枠を離してそれを返す。
+    /// 送信（計画 5）はその盤の鍵を取ってから `busy_disc` を見るので、`admit` がその盤の鍵を `try_lock` して
+    /// 送信の状態を見れば、照合し直しと送り始めのどちらが先でも、もう一方は必ず断られる
+    pub async fn recheck_admitted(
+        &self,
+        id: &DiscId,
+        admit: impl FnOnce() -> Result<(), ManagerError> + Send + 'static,
+    ) -> Result<RecheckOutcome, ManagerError> {
         let me = self.me.upgrade().ok_or(ManagerError::Busy)?;
+        {
+            // tick・rerip と同じ鍵の中で枠を取る（取った後に吸い出しが始まらない）
+            let _op = self.op.lock().await;
+            let mut inner = lock(&self.inner);
+            if inner.ripping.is_some() || inner.rechecking.is_some() {
+                return Err(ManagerError::Busy);
+            }
+            inner.rechecking = Some(id.clone());
+        }
+        // ここから先の早い戻り（断り・誤り）は slot が落ちて枠を離す
+        let slot = RecheckSlot(Arc::clone(&me));
+        tokio::task::spawn_blocking(admit)
+            .await
+            .map_err(|e| ManagerError::Store(joined(e).into()))??;
         let store = Arc::clone(&self.cfg.pipeline.store);
         let exists = {
             let (store, id) = (Arc::clone(&store), id.clone());
@@ -286,16 +315,6 @@ impl RipManager {
             return Err(ManagerError::Blocked(space_message(free)));
         }
         let env = self.cfg.pipeline.env()?;
-        {
-            // tick・rerip と同じ鍵の中で枠を取る（取った後に吸い出しが始まらない）
-            let _op = self.op.lock().await;
-            let mut inner = lock(&self.inner);
-            if inner.ripping.is_some() || inner.rechecking.is_some() {
-                return Err(ManagerError::Busy);
-            }
-            inner.rechecking = Some(id.clone());
-        }
-        let slot = RecheckSlot(Arc::clone(&me));
         let (tx, rx) = tokio::sync::oneshot::channel();
         let lookup = Arc::clone(&self.cfg.lookup);
         let task_id = id.clone();
