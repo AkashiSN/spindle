@@ -68,7 +68,16 @@ pub fn summary_of(r: &DiscRecord, d: &DraftFile) -> DiscSummary {
 pub enum LocalEvent {
     Drive(DriveView),
     Disc(DiscSummary),
-    Progress { disc: DiscId, progress: RipProgress },
+    /// 下書きを保存した（状態を持たない。受け手は一覧の 1 件・詳細を取り直す。Disc を流すと
+    /// 吸い出しの Done 通知との順序が逆転しうるので、下書きの保存は Disc を流さない）
+    DraftSaved {
+        id: DiscId,
+        rev: u64,
+    },
+    Progress {
+        disc: DiscId,
+        progress: RipProgress,
+    },
 }
 
 #[derive(Clone)]

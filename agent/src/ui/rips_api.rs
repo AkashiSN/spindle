@@ -25,7 +25,7 @@ use spindle_cd::verdict::VerdictSummary;
 use spindle_cd::LookupError;
 
 use super::{error, UiState};
-use crate::rips::events::{summary_of, DiscSummary, LocalEvent};
+use crate::rips::events::{summary_of, DiscSummary, EventBus, LocalEvent};
 use crate::rips::manager::{ManagerError, RipManager};
 use crate::rips::store::{DiscId, DiscRecord, DraftFile, Listed, RipState, StagingStore, TypedIds};
 
@@ -253,28 +253,24 @@ pub async fn put_draft(
         if let Err(e) = body.metadata.validate(&toc) {
             return bad_request(e.to_string());
         }
-        match save_draft(&s.store, &id, body, &|| {}) {
-            Ok((d, summary)) => {
-                if let Some(summary) = summary {
-                    s.events.send(LocalEvent::Disc(summary));
-                }
-                Json(d).into_response()
-            }
+        match save_draft(&s.store, &s.events, &id, body, &|| {}) {
+            Ok(d) => Json(d).into_response(),
             Err(e) => internal(e.to_string()),
         }
     })
     .await
 }
 
-/// 下書きを rev+1 で保存し、流す一覧の 1 件を返す。一覧の 1 件は保存の**後に** disc.json を読み直して作る
-/// （保存の前に読んだ記録だと、その間に吸い出しが Done にした盤を古い Reading で上書きして見せてしまう）。
-/// 読み直せなければ一覧の 1 件は流さない。`after_save` は保存と読み直しの間の試験用の差し込み口（本番は何もしない）
+/// 下書きを rev+1 で保存し、状態を持たない `DraftSaved` を流す。一覧の 1 件（`Disc`）は流さない
+/// （保存側で作ると吸い出しの Done 通知と順序が逆転しうる。受け手が取り直す）。
+/// `after_save` は保存と通知の間の試験用の差し込み口（本番は何もしない）
 fn save_draft(
     store: &StagingStore,
+    events: &EventBus,
     id: &DiscId,
     body: DraftBody,
     after_save: &dyn Fn(),
-) -> crate::Result<(DraftFile, Option<DiscSummary>)> {
+) -> crate::Result<DraftFile> {
     let d = store.update_draft(id, |d| {
         d.metadata = body.metadata;
         if let Some(base) = body.base {
@@ -286,14 +282,11 @@ fn save_draft(
         Ok(())
     })?;
     after_save();
-    let summary = match store.load(id) {
-        Ok(r) => Some(summary_of(&r, &d)),
-        Err(e) => {
-            eprintln!("警告: 盤 {id} を読み直せないので一覧の更新を流しません（{e}）");
-            None
-        }
-    };
-    Ok((d, summary))
+    events.send(LocalEvent::DraftSaved {
+        id: id.clone(),
+        rev: d.rev,
+    });
+    Ok(d)
 }
 
 // ------------------------------------------------------------ 照会・ジャケット
@@ -418,7 +411,7 @@ mod tests {
     use crate::rips::store::NewDisc;
 
     #[test]
-    fn draft_save_summary_reflects_disc_committed_meanwhile() {
+    fn draft_save_emits_only_draft_saved_and_done_stays_last() {
         let dir = tempfile::tempdir().unwrap();
         let store = StagingStore::new(dir.path());
         let toc = Toc::parse("1 3 30150 150 10150 20150").unwrap();
@@ -444,19 +437,32 @@ mod tests {
             base: None,
             typed: TypedIds::default(),
         };
-        // 保存と一覧の 1 件の間に吸い出しが Done を確定した
-        let (d, summary) = save_draft(&store, &r.id, body, &|| {
-            store
+        let events = EventBus::new();
+        let mut rx = events.subscribe();
+        // 保存と通知の間に吸い出しが Done を確定して通知した
+        let d = save_draft(&store, &events, &r.id, body, &|| {
+            let rec = store
                 .update(&r.id, |r| {
                     r.state = RipState::Done;
                     Ok(())
                 })
                 .unwrap();
+            let dr = store.load_draft(&r.id).unwrap();
+            events.send(LocalEvent::Disc(summary_of(&rec, &dr)));
         })
         .unwrap();
-        let summary = summary.unwrap();
-        assert_eq!(summary.state, RipState::Done);
-        assert_eq!(summary.album, "新しい名前");
+        let mut disc_states = Vec::new();
+        let mut saved = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                LocalEvent::Disc(s) => disc_states.push(s.state),
+                LocalEvent::DraftSaved { id, rev } => saved.push((id, rev)),
+                _ => {}
+            }
+        }
+        // 保存は Disc を流さない。Disc の最後は pipeline の Done のまま
+        assert_eq!(disc_states, vec![RipState::Done]);
+        assert_eq!(saved, vec![(r.id.clone(), 1)]);
         assert_eq!(d.rev, 1);
     }
 }

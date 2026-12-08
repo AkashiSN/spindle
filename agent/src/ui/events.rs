@@ -1,5 +1,5 @@
 //! `GET /api/local/events`（SSE）と、盤ごとの最後の進捗の控え（`GET /api/local/discs/{id}` の `progress`）。
-//! event 名は `LocalEvent` の type（drive / disc / progress）、data はその JSON。15 秒ごとに keep-alive。
+//! event 名は `LocalEvent` の type（drive / disc / draft_saved / progress）、data はその JSON。15 秒ごとに keep-alive。
 //! 受け手が遅れて落とした出来事は飛ばす（画面は一覧・詳細を取り直せば追いつく）
 
 use std::collections::HashMap;
@@ -82,6 +82,7 @@ fn event_of(e: &LocalEvent) -> Option<Event> {
     let name = match e {
         LocalEvent::Drive(_) => "drive",
         LocalEvent::Disc(_) => "disc",
+        LocalEvent::DraftSaved { .. } => "draft_saved",
         LocalEvent::Progress { .. } => "progress",
     };
     match Event::default().event(name).json_data(e) {
