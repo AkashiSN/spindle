@@ -181,3 +181,18 @@ async fn rip_core_stops_when_store_fails() {
     assert_eq!(err.to_string(), "保存先が壊れている");
     assert!(pcm_files(&f).is_empty(), "{:?}", pcm_files(&f));
 }
+
+/// 読めるが書けない保存先（学習の書き込みの失敗）でも吸い出しは止まる
+#[tokio::test]
+async fn rip_core_stops_when_store_learn_fails() {
+    let t = truth();
+    let store = MemStore {
+        fail_learn: true,
+        ..MemStore::default()
+    };
+    let f = fixture(vec![bytes(&delayed(&t, 6))], store);
+    let err = run(&f).await.0.err().unwrap();
+    assert!(matches!(err, RipCoreError::Offsets(_)), "{err:?}");
+    assert!(f.store.learns.lock().unwrap().is_empty());
+    assert!(pcm_files(&f).is_empty(), "{:?}", pcm_files(&f));
+}

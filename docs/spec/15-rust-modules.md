@@ -143,6 +143,7 @@ spindle-cd/              ワークスペースのクレート。CD 取り込み�
 ├── src/record.rs        照合の記録の型（読み書きは本体の `db::verify`）
 ├── src/process.rs  temp.rs
 │                        外部プロセスの実行（ExternalCommand。プロセスグループ・タイムアウト・終了コード）と一時ファイルのガード
-└── src/net.rs  offset.rs  time.rs  companion.rs
-                         設定値の型（AddressFamily・DriveOffset）、UNIX epoch 秒、同梱カバー画像の名前
+├── src/net.rs  offset.rs  time.rs  companion.rs
+│                        設定値の型（AddressFamily・DriveOffset）、UNIX epoch 秒、同梱カバー画像の名前
+└── tests/               rip_core.rs（吸い出しの中核を偽の Drive と OffsetStore で通す）、support/（その偽物）
 ```

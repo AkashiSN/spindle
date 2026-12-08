@@ -193,12 +193,13 @@ impl RipLookup for FakeLookup {
     }
 }
 
-/// メモリの OffsetStore。`fail` なら読み書きとも失敗する
+/// メモリの OffsetStore。`fail` なら読み書きとも失敗し、`fail_learn` なら書き込み（learn）だけ失敗する
 #[derive(Default)]
 pub struct MemStore {
     pub learned: Mutex<Option<i32>>,
     pub learns: Mutex<Vec<(String, i32, OffsetMethod, u32)>>,
     pub fail: bool,
+    pub fail_learn: bool,
 }
 
 impl OffsetStore for MemStore {
@@ -221,7 +222,7 @@ impl OffsetStore for MemStore {
         confidence: u32,
     ) -> BoxFuture<'a, Result<(), OffsetStoreError>> {
         Box::pin(async move {
-            if self.fail {
+            if self.fail || self.fail_learn {
                 return Err(OffsetStoreError::new("保存先が壊れている"));
             }
             self.learns

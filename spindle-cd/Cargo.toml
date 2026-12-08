@@ -2,7 +2,7 @@
 name = "spindle-cd"
 version = "0.1.0"
 edition = "2021"
-description = "spindle の CD 取り込みの共通部分（TOC・CRC・照会・修復）"
+description = "spindle の CD 取り込みの共通部分（TOC・CRC・照会・修復・吸い出しの中核）"
 license = "MIT"
 publish = false
 
