@@ -9,7 +9,7 @@
 // 候補を選んだときにだけ下書きの base と metadata を候補で置き換える（直した欄があれば確かめる）。
 // 盤を初めて開いたとき、下書きが空なら一度だけ自動で照会する
 
-import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type MutableRefObject } from 'react'
 import { ApiError } from '../api/client'
 import { CdCandidates } from '../components/CdCandidates'
 import { useCdLookup, type CdLookupState } from '../hooks/useCdLookup'
@@ -39,6 +39,7 @@ import {
   type RecheckOutcome,
 } from './api'
 import { DraftForm } from './DraftForm'
+import { ConflictStore, type Kept } from './lib/conflictStore'
 import {
   EDGE_NOTE,
   RIP_STATE_LABELS,
@@ -85,8 +86,11 @@ function enqueueSave(id: string, job: () => Promise<void>): void {
   })
 }
 
-/** 保存が draft_conflict で弾かれた盤の、この画面の内容（画面を閉じた後に弾かれた分も、次に開いたときに出す） */
-const conflicts = new Map<string, DraftSnapshot>()
+/**
+ * 保存が draft_conflict で弾かれた盤の、その画面の内容（盤ごとに積む。上書きしない）。画面を閉じた後・
+ * 開き直した後に弾かれた分も、いまその盤を開いている画面へ知らせる（購読）
+ */
+const conflicts = new ConflictStore<DraftSnapshot>()
 
 function isDraftConflict(e: unknown): boolean {
   return e instanceof ApiError && e.code === 'draft_conflict'
@@ -157,8 +161,11 @@ export function DiscPane({
   const [saved, setSaved] = useState(0)
   const [inFlight, setInFlight] = useState(0)
   const [save, setSave] = useState<SaveState>({ kind: 'idle' })
-  /** 保存が draft_conflict で弾かれたときの、この画面の内容（当て直すか捨てるかを利用者が選ぶ） */
-  const [conflict, setConflict] = useState<DraftSnapshot | null>(() => conflicts.get(detail.summary.id) ?? null)
+  /** 保存が draft_conflict で弾かれた内容（この盤の分。当て直すか捨てるかを利用者が選ぶ） */
+  const kept = useSyncExternalStore(
+    useCallback((fn: () => void) => conflicts.subscribe(detail.summary.id, fn), [detail.summary.id]),
+    () => conflicts.get(detail.summary.id),
+  )
   const [busy, setBusy] = useState<'recheck' | 'cancel' | 'rerip' | null>(null)
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; text: string } | null>(null)
   const cd = useCdLookup('/api/local/cd/lookup')
@@ -201,13 +208,20 @@ export function DiscPane({
   const onConflict = useCallback(() => {
     const cur = latest.current
     const mine: DraftSnapshot = { form: cur.form, base: cur.base, typed: cur.typed, rev: baseRev.current }
-    conflicts.set(id, mine)
-    setConflict(mine)
     // 保存していない変更は控えに移したので、読み込み直した下書きを取り込めるようにする
+    // （この画面がもう閉じていれば何もしない。控えは開いている画面が受け取る）
     setSaved(cur.edit)
     setSave({ kind: 'idle' })
-    onReloadRef.current()
+    conflicts.add(id, mine)
   }, [id])
+
+  // 控えが増えたら（この画面の保存でも、閉じた画面の保存でも）下書きを読み込み直す
+  const keptCount = kept.length
+  const seenKept = useRef(keptCount)
+  useEffect(() => {
+    if (keptCount > seenKept.current) onReloadRef.current()
+    seenKept.current = keptCount
+  }, [keptCount])
 
   const flush = useCallback(() => {
     const snap = latest.current
@@ -269,7 +283,8 @@ export function DiscPane({
             base_rev: baseRev.current,
           })
         } catch (e) {
-          if (isDraftConflict(e)) conflicts.set(id, { form: snap.form, base: snap.base, typed: snap.typed, rev: baseRev.current })
+          if (isDraftConflict(e))
+            conflicts.add(id, { form: snap.form, base: snap.base, typed: snap.typed, rev: baseRev.current })
           // ほかの失敗は画面から外れた後なので出す場所が無い（次に開いたとき保存前の下書きに戻る）
         }
       })
@@ -277,17 +292,14 @@ export function DiscPane({
     [id],
   )
 
-  const reapplyMine = () => {
-    if (conflict == null) return
-    conflicts.delete(id)
-    setConflict(null)
-    setBase(conflict.base)
-    setTypedState(conflict.typed)
-    change(conflict.form)
+  const reapplyMine = (k: Kept<DraftSnapshot>) => {
+    conflicts.remove(id, k.key)
+    setBase(k.value.base)
+    setTypedState(k.value.typed)
+    change(k.value.form)
   }
-  const discardMine = () => {
-    conflicts.delete(id)
-    setConflict(null)
+  const discardMine = (k: Kept<DraftSnapshot>) => {
+    conflicts.remove(id, k.key)
   }
 
   // ---------------------------------------------------------------- 「表記を写す」
@@ -586,15 +598,16 @@ export function DiscPane({
             {save.kind === 'saving' ? '保存しています…' : save.kind === 'saved' && !dirty ? '保存しました' : ''}
           </span>
         </div>
-        {conflict != null && (
+        {kept.map((k) => (
           <ConflictNote
-            mine={metadataFromDiscDraft(conflict.form)}
+            key={k.key}
+            mine={metadataFromDiscDraft(k.value.form)}
             current={metadataFromDiscDraft(form)}
-            reloaded={knownRev > conflict.rev}
-            onReapply={reapplyMine}
-            onDiscard={discardMine}
+            reloaded={knownRev > k.value.rev}
+            onReapply={() => reapplyMine(k)}
+            onDiscard={() => discardMine(k)}
           />
-        )}
+        ))}
         {save.kind === 'error' && (
           <p className="message error" role="alert">
             {save.text}

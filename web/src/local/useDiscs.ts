@@ -7,11 +7,13 @@
 // - resync / 繋がった: 一覧・開いている盤・ドライブ（/api/local/status）を取り直す
 //
 // 古い応答で新しい状態を上書きしない: 出来事と取得の始まりに通し番号（tick）を振り、盤ごと・ドライブごとに
-// 「いま見えている状態がいつの時点のものか」を覚える。取得の応答は、始めた時点がそれより新しいときだけ当てる
+// 「いま見えている状態がいつの時点のものか」を覚える（lib/freshness.ts）。取得の応答は、始めた時点がそれより
+// 新しいときだけ当てる。一覧の行・進捗・ドライブは別々に持つ（progress の出来事は進捗だけを新しくする）
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { RipProgress } from '../lib/cdRip'
 import { Latest } from '../lib/latest'
+import { Clock, Freshness } from './lib/freshness'
 import {
   getDisc,
   getDiscs,
@@ -64,12 +66,13 @@ export function useDiscs(enabled: boolean): DiscsState {
   /** 一度でも自動で盤を選んだか（最初の一覧で選ぶ） */
   const autoSelected = useRef(false)
   const listRef = useRef<DiscList | null>(null)
-  /** 通し番号と、盤ごと・ドライブの「見えている状態の時点」 */
-  const tick = useRef(0)
-  const fresh = useRef(new Map<string, number>())
-  const driveFresh = useRef(0)
+  /** 通し番号と、盤ごとの一覧の行・進捗、ドライブの「見えている状態の時点」 */
+  const [{ clock, rows, progressAt, driveAt }] = useState(() => {
+    const c = new Clock()
+    return { clock: c, rows: new Freshness(c), progressAt: new Freshness(c), driveAt: new Freshness(c) }
+  })
 
-  const next = useCallback(() => ++tick.current, [])
+  const next = useCallback(() => clock.next(), [clock])
   const setList = useCallback((f: (l: DiscList | null) => DiscList | null) => {
     const l = f(listRef.current)
     listRef.current = l
@@ -84,12 +87,12 @@ export function useDiscs(enabled: boolean): DiscsState {
       const gen = open ? detailGen.current.next() : null
       getDisc(discId)
         .then((d) => {
-          // 取得を始めた後に出来事か新しい応答が当たっていれば、一覧の行と進捗はそちらを残す
-          if (start > (fresh.current.get(discId) ?? 0)) {
-            fresh.current.set(discId, start)
+          // 取得を始めた後に出来事か新しい応答が当たっていれば、一覧の行・進捗はそちらを残す（別々に判定）
+          if (rows.accept(discId, start))
             setList((l) =>
               l == null ? l : { ...l, discs: l.discs.map((x) => (x.id === discId ? d.summary : x)) },
             )
+          if (progressAt.accept(discId, start))
             setProgress((p) => {
               if (d.progress != null) return { ...p, [discId]: d.progress }
               if (!(discId in p)) return p
@@ -97,7 +100,6 @@ export function useDiscs(enabled: boolean): DiscsState {
               delete rest[discId]
               return rest
             })
-          }
           if (gen != null && detailGen.current.isCurrent(gen) && selectedRef.current === discId) {
             setDetail(d)
             setDetailError(null)
@@ -108,7 +110,7 @@ export function useDiscs(enabled: boolean): DiscsState {
             setDetailError(message(e))
         })
     },
-    [next, setList],
+    [next, setList, rows, progressAt],
   )
 
   const select = useCallback(
@@ -141,12 +143,12 @@ export function useDiscs(enabled: boolean): DiscsState {
         if (!listGen.current.isCurrent(gen)) return
         const cur = listRef.current
         const curById = new Map((cur?.discs ?? []).map((d) => [d.id, d]))
-        const newer = (id: string) => (fresh.current.get(id) ?? 0) > start
+        const newer = (id: string) => rows.newerThan(id, start)
         // 取得を始めた後に出来事で変わった行は今の行を残す。応答に無い行も、出来事で足したものなら残す
         const discs = got.discs.map((d) => (newer(d.id) && curById.has(d.id) ? curById.get(d.id)! : d))
         const ids = new Set(discs.map((d) => d.id))
         const kept = (cur?.discs ?? []).filter((d) => !ids.has(d.id) && newer(d.id))
-        for (const d of got.discs) if (!newer(d.id)) fresh.current.set(d.id, start)
+        for (const d of got.discs) rows.accept(d.id, start)
         const merged: DiscList = { discs: [...kept, ...discs], broken: got.broken }
         setList(() => merged)
         setListError(null)
@@ -160,7 +162,7 @@ export function useDiscs(enabled: boolean): DiscsState {
       .catch((e: unknown) => {
         if (listGen.current.isCurrent(gen)) setListError(message(e))
       })
-  }, [next, setList, select])
+  }, [next, setList, select, rows])
 
   const reloadDetail = useCallback(() => {
     if (selectedRef.current != null) fetchDisc(selectedRef.current)
@@ -168,11 +170,9 @@ export function useDiscs(enabled: boolean): DiscsState {
 
   const applyDrive = useCallback(
     (d: DriveView | null, start: number) => {
-      if (start <= driveFresh.current) return
-      driveFresh.current = start
-      setDriveState(d)
+      if (driveAt.accept('drive', start)) setDriveState(d)
     },
-    [],
+    [driveAt],
   )
 
   const reloadDrive = useCallback(() => {
@@ -197,7 +197,9 @@ export function useDiscs(enabled: boolean): DiscsState {
       openRipping(d.ripping)
     },
     onDisc: (d) => {
-      fresh.current.set(d.id, next())
+      rows.bump(d.id)
+      // 盤の状態の出来事は進捗も新しくする（終わった盤に古い応答の進捗を戻さない）
+      progressAt.bump(d.id)
       const known = (listRef.current?.discs ?? []).some((x) => x.id === d.id)
       setList((l) => {
         if (l == null) return l
@@ -217,10 +219,13 @@ export function useDiscs(enabled: boolean): DiscsState {
       if (selectedRef.current === d.id) fetchDisc(d.id)
     },
     onDraftSaved: (id) => {
-      fresh.current.set(id, next())
+      rows.bump(id)
       fetchDisc(id)
     },
-    onProgress: (disc, p) => setProgress((cur) => ({ ...cur, [disc]: p })),
+    onProgress: (disc, p) => {
+      progressAt.bump(disc)
+      setProgress((cur) => ({ ...cur, [disc]: p }))
+    },
     onResync: () => {
       reloadList()
       reloadDetail()
