@@ -104,3 +104,31 @@ fn thumb_path_rejects_non_hex() {
     let p = store.thumb_path(&"A".repeat(64)).unwrap();
     assert!(p.ends_with(format!("thumbs/{}.webp", "a".repeat(64))));
 }
+
+#[test]
+fn failed_thumb_is_counted_and_retried_on_not_modified() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CatalogStore::new(dir.path());
+    let s = FakeServer::new("u");
+    s.set_artwork(&h('a'), b"A");
+    s.set_catalog(cat(vec![album(1, Some(h('a')))]));
+    s.fail_artwork(1);
+    let r = refresh(&store, &s, 1).unwrap();
+    assert_eq!((r.thumbs_fetched, r.thumbs_failed), (0, 1));
+    let p = store.thumb_path(&h('a')).unwrap();
+    assert!(!p.exists());
+    let r = refresh(&store, &s, 2).unwrap();
+    assert!(!r.changed);
+    assert_eq!((r.thumbs_fetched, r.thumbs_failed), (1, 0));
+    assert!(p.exists());
+}
+
+#[test]
+fn missing_thumb_on_server_is_not_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CatalogStore::new(dir.path());
+    let s = FakeServer::new("u");
+    s.set_catalog(cat(vec![album(1, Some(h('c')))]));
+    let r = refresh(&store, &s, 1).unwrap();
+    assert_eq!((r.thumbs_fetched, r.thumbs_failed), (0, 0));
+}

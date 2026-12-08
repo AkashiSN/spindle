@@ -592,3 +592,83 @@ fn access_401_is_not_repair() {
     assert!(matches!(s.manifest(), Err(Error::AccessLogin { .. })));
     h.join().unwrap();
 }
+
+const CATALOG_JSON: &str = r#"{"generated_at":5,"albums":[]}"#;
+
+#[test]
+fn catalog_sends_if_none_match_and_maps_304() {
+    use spindle_agent::server::CatalogFetch;
+    let (url, h) = mock_seq(vec![("304 Not Modified", vec![], "")]);
+    let (s, _) = with_fake(&url, Some("tok"), None);
+    assert_eq!(s.catalog(Some("abc")).unwrap(), CatalogFetch::NotModified);
+    let reqs = h.join().unwrap();
+    assert!(has(&reqs[0], "if-none-match: \"abc\""), "{}", reqs[0]);
+    assert!(has(&reqs[0], "authorization: bearer tok"), "{}", reqs[0]);
+}
+
+#[test]
+fn catalog_200_parses_body_and_etag_variants() {
+    use spindle_agent::server::CatalogFetch;
+    for hv in ["\"abc\"", "W/\"abc\""] {
+        let (url, h) = mock_seq(vec![(
+            "200 OK",
+            vec![("etag", hv.to_owned())],
+            CATALOG_JSON,
+        )]);
+        let (s, _) = with_fake(&url, Some("tok"), None);
+        match s.catalog(None).unwrap() {
+            CatalogFetch::Fresh { etag, body } => {
+                assert_eq!(etag.as_deref(), Some("abc"));
+                assert_eq!(body.generated_at, 5);
+            }
+            other => panic!("{other:?}"),
+        }
+        let reqs = h.join().unwrap();
+        assert!(!has(&reqs[0], "if-none-match"), "{}", reqs[0]);
+    }
+}
+
+#[test]
+fn catalog_200_without_etag_is_no_etag() {
+    use spindle_agent::server::CatalogFetch;
+    let (url, h) = mock_seq(vec![("200 OK", vec![], CATALOG_JSON)]);
+    let (s, _) = with_fake(&url, Some("tok"), None);
+    match s.catalog(None).unwrap() {
+        CatalogFetch::Fresh { etag, .. } => assert_eq!(etag, None),
+        other => panic!("{other:?}"),
+    }
+    h.join().unwrap();
+}
+
+#[test]
+fn catalog_500_is_error() {
+    let (url, h) = mock_seq(vec![("500 Internal Server Error", vec![], "")]);
+    let (s, _) = with_fake(&url, Some("tok"), None);
+    assert!(s.catalog(None).is_err());
+    h.join().unwrap();
+}
+
+#[test]
+fn artwork_streams_body_and_maps_404() {
+    let hash = "a".repeat(64);
+    let (url, h) = mock_seq(vec![
+        (
+            "200 OK",
+            vec![("content-type", "image/webp".to_owned())],
+            "WEBPDATA",
+        ),
+        ("404 Not Found", vec![], ""),
+    ]);
+    let (s, _) = with_fake(&url, Some("tok"), None);
+    let mut out = Vec::new();
+    assert!(s.artwork(&hash, &mut out).unwrap());
+    assert_eq!(out, b"WEBPDATA");
+    let mut out2 = Vec::new();
+    assert!(!s.artwork(&hash, &mut out2).unwrap());
+    let reqs = h.join().unwrap();
+    assert!(
+        reqs[0].starts_with(&format!("GET /api/agent/artwork/{hash} ")),
+        "{}",
+        reqs[0]
+    );
+}

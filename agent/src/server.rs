@@ -46,8 +46,11 @@ pub enum Fetch {
 pub enum CatalogFetch {
     /// 304（手元の etag のまま）
     NotModified,
-    /// 200。`etag` は引用符を外した値
-    Fresh { etag: String, body: CatalogResponse },
+    /// 200。`etag` は引用符を外した値（ヘッダが無ければ None）
+    Fresh {
+        etag: Option<String>,
+        body: CatalogResponse,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -508,7 +511,7 @@ impl Server for HttpServer {
                             .trim_matches('"')
                             .to_owned()
                     })
-                    .unwrap_or_default();
+                    .filter(|e| !e.is_empty());
                 Ok(CatalogFetch::Fresh {
                     etag,
                     body: json(res)?,

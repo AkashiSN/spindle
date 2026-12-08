@@ -60,6 +60,8 @@ struct World {
     artwork: BTreeMap<String, Vec<u8>>,
     /// catalog をこの回数だけ通信エラーにする
     catalog_fail: u32,
+    /// artwork をこの回数だけ通信エラーにする
+    artwork_fail: u32,
 }
 
 #[derive(Clone, Default)]
@@ -204,6 +206,10 @@ impl FakeServer {
     }
 
     /// catalog をこの回数だけ通信エラーにする
+    pub fn fail_artwork(&self, times: u32) {
+        self.0.borrow_mut().artwork_fail = times;
+    }
+
     pub fn fail_catalog(&self, times: u32) {
         self.0.borrow_mut().catalog_fail = times;
     }
@@ -603,11 +609,18 @@ impl Server for FakeServer {
         if etag == Some(new.as_str()) {
             return Ok(CatalogFetch::NotModified);
         }
-        Ok(CatalogFetch::Fresh { etag: new, body: c })
+        Ok(CatalogFetch::Fresh {
+            etag: Some(new),
+            body: c,
+        })
     }
 
     fn artwork(&self, hash: &str, out: &mut dyn Write) -> Result<bool> {
-        let w = self.0.borrow();
+        let mut w = self.0.borrow_mut();
+        if w.artwork_fail > 0 {
+            w.artwork_fail -= 1;
+            return Err(Error::Server("画像の取得に失敗（偽）".to_owned()));
+        }
         match w.artwork.get(hash) {
             Some(b) => {
                 out.write_all(b)?;

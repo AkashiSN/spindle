@@ -23,7 +23,9 @@ pub struct CatalogStore {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredCatalog {
     pub fetched_at: i64,
-    pub etag: String,
+    /// サーバが ETag を返さなければ None（次の取得は If-None-Match を付けない）
+    #[serde(default)]
+    pub etag: Option<String>,
     pub catalog: CatalogResponse,
 }
 
@@ -32,6 +34,8 @@ pub struct RefreshSummary {
     pub changed: bool,
     pub albums: usize,
     pub thumbs_fetched: usize,
+    /// 取得に失敗した画像（サーバに無い 404 は含めない）。次の更新で取り直す
+    pub thumbs_failed: usize,
 }
 
 impl CatalogStore {
@@ -98,11 +102,12 @@ fn norm_hash(hash: &str) -> Option<String> {
 }
 
 /// 目録を取り直す。手元の etag と同じなら `fetched_at` だけ更新する。
-/// 目録の取得に失敗したら前の `catalog.json` を残して `Err`。画像の失敗は数えずに続ける
+/// どちらの場合も、目録が参照する画像のうち手元に無いものだけ取る（前の失敗の取り直しも兼ねる）。
+/// 目録の取得に失敗したら前の `catalog.json` を残して `Err`。画像の失敗は数えて続ける
 pub fn refresh(store: &CatalogStore, server: &dyn Server, now: i64) -> Result<RefreshSummary> {
     let prev = store.load()?;
-    let prev_etag = prev.as_ref().map(|p| p.etag.as_str());
-    match server.catalog(prev_etag)? {
+    let prev_etag = prev.as_ref().and_then(|p| p.etag.as_deref());
+    let (changed, stored) = match server.catalog(prev_etag)? {
         CatalogFetch::NotModified => {
             let Some(mut p) = prev else {
                 return Err(Error::Server(
@@ -110,43 +115,50 @@ pub fn refresh(store: &CatalogStore, server: &dyn Server, now: i64) -> Result<Re
                 ));
             };
             p.fetched_at = now;
-            store.save(&p)?;
-            Ok(RefreshSummary {
-                changed: false,
-                albums: p.catalog.albums.len(),
-                thumbs_fetched: 0,
-            })
+            (false, p)
         }
-        CatalogFetch::Fresh { etag, body } => {
-            let albums = body.albums.len();
-            let hashes: Vec<String> = body
-                .albums
-                .iter()
-                .filter_map(|a| a.artwork.clone())
-                .collect();
-            store.save(&StoredCatalog {
+        CatalogFetch::Fresh { etag, body } => (
+            true,
+            StoredCatalog {
                 fetched_at: now,
                 etag,
                 catalog: body,
-            })?;
-            let mut thumbs_fetched = 0;
-            let mut seen = BTreeSet::new();
-            for h in hashes {
-                let Some(path) = store.thumb_path(&h) else {
-                    continue;
-                };
-                if !seen.insert(path.clone()) || path.exists() {
-                    continue;
-                }
-                if matches!(store.fetch_thumb(server, &h), Ok(true)) {
-                    thumbs_fetched += 1;
-                }
+            },
+        ),
+    };
+    store.save(&stored)?;
+    let (thumbs_fetched, thumbs_failed) = fetch_missing_thumbs(store, server, &stored.catalog);
+    Ok(RefreshSummary {
+        changed,
+        albums: stored.catalog.albums.len(),
+        thumbs_fetched,
+        thumbs_failed,
+    })
+}
+
+/// 手元に無い画像だけを取る。(取れた数, 失敗した数)。サーバに無い（404）ものは数えない
+fn fetch_missing_thumbs(
+    store: &CatalogStore,
+    server: &dyn Server,
+    catalog: &CatalogResponse,
+) -> (usize, usize) {
+    let (mut fetched, mut failed) = (0, 0);
+    let mut seen = BTreeSet::new();
+    for h in catalog.albums.iter().filter_map(|a| a.artwork.as_deref()) {
+        let Some(path) = store.thumb_path(h) else {
+            continue;
+        };
+        if !seen.insert(path.clone()) || path.exists() {
+            continue;
+        }
+        match store.fetch_thumb(server, h) {
+            Ok(true) => fetched += 1,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("警告: 画像 {h} を取得できません: {e}");
+                failed += 1;
             }
-            Ok(RefreshSummary {
-                changed: true,
-                albums,
-                thumbs_fetched,
-            })
         }
     }
+    (fetched, failed)
 }
