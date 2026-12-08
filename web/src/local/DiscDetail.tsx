@@ -58,6 +58,7 @@ import {
   metadataFromDiscDraft,
   type CopyTarget,
 } from './lib/draft'
+import { SaveQueues } from './lib/saveQueue'
 
 const OFFSET_SOURCE_LABELS: Record<OffsetSource, string> = {
   manual: '手動で指定',
@@ -74,16 +75,13 @@ type DraftSnapshot = { form: DiscDraft; base: DiscMetadata; typed: TypedIds; rev
 
 /**
  * 下書きの保存の順番待ち（盤ごと・モジュールに 1 つ）。画面を開き直しても前の保存の後に並ぶので、
- * 閉じたときの保存が開き直した後の新しい保存を上書きしない。job は reject しないこと
+ * 閉じたときの保存が開き直した後の新しい保存を上書きしない。タブを閉じるときの保存も同じ列で版と順序を決める
+ * （lib/saveQueue）。job は reject しないこと
  */
-const saveQueues = new Map<string, Promise<void>>()
+const saveQueues = new SaveQueues()
 
-function enqueueSave(id: string, job: () => Promise<void>): void {
-  const next = (saveQueues.get(id) ?? Promise.resolve()).then(job)
-  saveQueues.set(id, next)
-  void next.then(() => {
-    if (saveQueues.get(id) === next) saveQueues.delete(id)
-  })
+function enqueueSave(id: string, job: () => Promise<void>, onDropped?: () => void): void {
+  saveQueues.enqueue(id, job, onDropped)
 }
 
 /**
@@ -245,25 +243,30 @@ export function DiscPane({
     const snap = latest.current
     setInFlight((n) => n + 1)
     setSave({ kind: 'saving' })
-    enqueueSave(id, async () => {
-      try {
-        const d = await putDraft(id, {
-          metadata: metadataFromDiscDraft(snap.form),
-          base: snap.base,
-          typed: snap.typed,
-          base_rev: baseRev.current,
-        })
-        baseRev.current = d.rev
-        setKnownRev(d.rev)
-        setSaved((cur) => Math.max(cur, snap.edit))
-        setSave(latest.current.edit === snap.edit ? { kind: 'saved' } : { kind: 'saving' })
-      } catch (e) {
-        if (isDraftConflict(e)) onConflict()
-        else setSave({ kind: 'error', text: `保存できませんでした: ${discError(e)}（5 秒後にもう一度保存します）` })
-      } finally {
-        setInFlight((n) => n - 1)
-      }
-    })
+    enqueueSave(
+      id,
+      async () => {
+        try {
+          const d = await putDraft(id, {
+            metadata: metadataFromDiscDraft(snap.form),
+            base: snap.base,
+            typed: snap.typed,
+            base_rev: baseRev.current,
+          })
+          baseRev.current = d.rev
+          setKnownRev(d.rev)
+          setSaved((cur) => Math.max(cur, snap.edit))
+          setSave(latest.current.edit === snap.edit ? { kind: 'saved' } : { kind: 'saving' })
+        } catch (e) {
+          if (isDraftConflict(e)) onConflict()
+          else setSave({ kind: 'error', text: `保存できませんでした: ${discError(e)}（5 秒後にもう一度保存します）` })
+        } finally {
+          setInFlight((n) => n - 1)
+        }
+      },
+      // タブを閉じるときの保存に置き換えられた（送らない）
+      () => setInFlight((n) => n - 1),
+    )
   }, [id, onConflict])
 
   const dirty = edit !== saved
@@ -312,6 +315,8 @@ export function DiscPane({
 
   // タブを閉じる・再読み込みする（画面が外れる前にページごと消える）ときも、保存していない変更を送る。
   // 1 秒の待ちを待たずに keepalive で送る（ページが消えても要求は最後まで届く）。届くかは保証されない。
+  // 版と順序は通常の保存と同じ列で決める: 送信中の保存（base N）があれば base N+1 で送り、まだ送っていない
+  // 保存はこれに置き換える（lib/saveQueue）。送信中の保存が失敗すれば 409 で弾かれうるが、受け入れる。
   // pagehide と beforeunload の両方が来ても同じ変更は 1 回だけ送る。ページが戻ってきた（bfcache）ときは
   // 保存の結果を取り込む。弾かれたら捨てる（次に開いたとき保存前の下書きに戻る）
   const leaveSent = useRef(-1)
@@ -321,23 +326,26 @@ export function DiscPane({
       const snap = latest.current
       if (!(p.dirty && p.valid) || leaveSent.current === snap.edit) return
       leaveSent.current = snap.edit
-      putDraft(
-        id,
-        {
-          metadata: metadataFromDiscDraft(snap.form),
-          base: snap.base,
-          typed: snap.typed,
-          base_rev: baseRev.current,
-        },
-        { keepalive: true },
-      ).then(
-        (d) => {
+      saveQueues.sendNow(id, baseRev.current, async (base_rev) => {
+        try {
+          const d = await putDraft(
+            id,
+            {
+              metadata: metadataFromDiscDraft(snap.form),
+              base: snap.base,
+              typed: snap.typed,
+              base_rev,
+            },
+            { keepalive: true },
+          )
           baseRev.current = d.rev
           setKnownRev(d.rev)
           setSaved((cur) => Math.max(cur, snap.edit))
-        },
-        () => {},
-      )
+          if (latest.current.edit === snap.edit) setSave({ kind: 'saved' })
+        } catch {
+          // ページが消えた後なので出す場所が無い
+        }
+      })
     }
     window.addEventListener('pagehide', onLeave)
     window.addEventListener('beforeunload', onLeave)
