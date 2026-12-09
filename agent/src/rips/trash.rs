@@ -366,11 +366,16 @@ impl TrashStore {
             if exists_nofollow(&dst)? {
                 return Ok(Err(TrashError::Conflict));
             }
-            // 戻した取り込みは自動で再び削除待ちに移さない印を付ける（読めなければ付けずに続ける）
+            // 掃除（purge_expired）と同じ鍵を rename まで持ち続ける（掃除が一部を消した盤を戻さない）。
+            // 鍵の順は rips/<id> の 2 つ → この鍵。掃除はこの鍵だけ
             let rec_path = src.join(DISC_FILE);
             let lock = file_lock(&rec_path);
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !is_real_dir(&src) {
+                return Ok(Err(TrashError::NotFound));
+            }
+            // 戻した取り込みは自動で再び削除待ちに移さない印を付ける（読めなければ付けずに続ける）
             {
-                let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let parsed = std::fs::read(&rec_path)
                     .ok()
                     .and_then(|b| serde_json::from_slice::<DiscRecord>(&b).ok())
@@ -400,6 +405,17 @@ impl TrashStore {
     /// 期限は `trash.json` の `trashed_at`、読めなければ名前の時刻。実ディレクトリでない項目
     /// （symlink を含む）と `TrashKey` でない名前は消さない。1 件の失敗は警告して続ける
     pub fn purge_expired(&self, now: i64, retention_days: u32) -> Result<Vec<TrashKey>> {
+        self.purge_expired_hooked(now, retention_days, |_| {})
+    }
+
+    /// [`Self::purge_expired`] に、削除の直前（期限の再確認の後）に呼ぶ `before_remove` を足したもの
+    /// （競合の試験用。本番は `purge_expired` を使う）
+    pub fn purge_expired_hooked(
+        &self,
+        now: i64,
+        retention_days: u32,
+        mut before_remove: impl FnMut(&TrashKey),
+    ) -> Result<Vec<TrashKey>> {
         let rd = match std::fs::read_dir(&self.root) {
             Ok(rd) => rd,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -422,6 +438,12 @@ impl TrashStore {
             if !is_real_dir(&path) {
                 continue;
             }
+            // restore と同じ鍵の中で期限を確かめ直して消す（復元と削除を直列にする）
+            let lock = file_lock(&path.join(DISC_FILE));
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !is_real_dir(&path) {
+                continue;
+            }
             let trashed_at = self
                 .read_note(&key)
                 .map(|n| n.trashed_at)
@@ -429,6 +451,7 @@ impl TrashStore {
             if now < purge_at(trashed_at, retention_days) {
                 continue;
             }
+            before_remove(&key);
             match std::fs::remove_dir_all(&path) {
                 Ok(()) => gone.push(key),
                 Err(e) => eprintln!("警告: 削除待ち {name} を消せません（{e}）"),

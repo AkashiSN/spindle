@@ -318,3 +318,60 @@ fn stale_note_before_rename_does_not_break_store() {
         .unwrap();
     assert_eq!(ok_keys(&r.trash), vec![key]);
 }
+
+fn set_note_time(t: &TrashStore, key: &TrashKey, at: i64) {
+    let p = t.key_dir(key).join("trash.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    v["trashed_at"] = at.into();
+    std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+}
+
+#[test]
+fn purge_prefers_note_time_over_name_epoch() {
+    let now = 100 * DAY;
+    // 名前だけなら期限切れ、note では未期限 → 残る
+    let r = rig();
+    let a = make_disc(&r);
+    let ka = r
+        .trash
+        .move_disc(&r.store, &a.id, TrashReason::Placed, now - 30 * DAY, allow)
+        .unwrap();
+    set_note_time(&r.trash, &ka, now - DAY);
+    assert!(r.trash.purge_expired(now, 7).unwrap().is_empty());
+    assert!(r.trash.key_dir(&ka).exists());
+    // 名前だけなら未期限、note では期限切れ → 消える
+    let b = make_disc(&r);
+    let kb = r
+        .trash
+        .move_disc(&r.store, &b.id, TrashReason::Placed, now - DAY, allow)
+        .unwrap();
+    set_note_time(&r.trash, &kb, now - 30 * DAY);
+    assert_eq!(r.trash.purge_expired(now, 7).unwrap(), vec![kb]);
+    assert!(r.trash.key_dir(&ka).exists());
+}
+
+#[test]
+fn restore_racing_purge_never_yields_partial_disc() {
+    let r = rig();
+    let rec = make_disc(&r);
+    let key = r
+        .trash
+        .move_disc(&r.store, &rec.id, TrashReason::Placed, 1, allow)
+        .unwrap();
+    let result = std::thread::scope(|s| {
+        let mut handle = None;
+        r.trash
+            .purge_expired_hooked(100 * DAY, 7, |k| {
+                // 掃除が削除を決めた直後に復元を割り込ませる
+                let (store, trash, k) = (&r.store, &r.trash, k.clone());
+                handle = Some(s.spawn(move || trash.restore(store, &k)));
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            })
+            .unwrap();
+        handle.unwrap().join().unwrap()
+    });
+    // 掃除が先に決めたので、復元は成功して不完全な盤を返してはならない
+    assert!(matches!(result, Err(TrashError::NotFound)), "{result:?}");
+    assert!(!r.store.disc_dir(&rec.id).exists());
+    assert!(!r.trash.key_dir(&key).exists());
+}
