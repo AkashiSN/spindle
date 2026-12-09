@@ -113,6 +113,13 @@ USB の光学ドライブをつないで `spindle-agent ui` を開き、音楽 C
 brew install libcdio-paranoia flac
 ```
 
+音楽 CD を入れるたびにミュージック.app が開くのを止めたいときは、ドライブをつないだ状態でシステム設定の「CD と DVD」を開き、「音楽 CD を挿入したとき」を「無視」にします。ターミナルなら次で同じ設定になります（反映にログインし直しが要ることがあります）。「無視」にしても、エージェントは自分でドライブを見張っているので取り込みは始まります。
+
+```sh
+defaults write com.apple.digihub com.apple.digihub.cd.music.appeared -dict action -int 1
+# 元に戻す: defaults delete com.apple.digihub com.apple.digihub.cd.music.appeared
+```
+
 - 取り込みはサーバと同じ方法です（`cd-paranoia` で吸い出して AccurateRip・CTDB と照合し、合わなければ吸い直し、CTDB で直せれば直し、`flac --verify` まで通します）。結果は Mac の state の `rips/` に「未送信」の盤として溜まります（送るのは下の「取り込んだ盤をサーバへ送る」）。取り込み中は Mac をスリープさせません
 - 待つ間に、MusicBrainz の候補を選ぶ・品番や JAN を打つ・曲名やアーティストを直す、ができます。直した内容は、欄の入力を確定する（Enter を押す・ほかの欄へ移る）と 1 秒で自動で保存されます（入力中の文字は確定するまで保存されません。タブを閉じるときは、保存していない変更をその場で送ります）
 - 結論は盤ごとに出ます。「✓ 照合 OK — 返却して大丈夫です」が出たら返却して構いません。「一部不一致」は一部の曲が DB と合いません。「DB に無い（照合できない）」は DB に登録が無く、「未照合（通信に失敗）」は回線が落ちて照会できませんでした。後の 2 つは OK ではありません
