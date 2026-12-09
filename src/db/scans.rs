@@ -340,12 +340,12 @@ pub fn touch_seen(conn: &Connection, id: i64, run_id: i64, now: i64) -> Result<(
     Ok(())
 }
 
-/// 物理属性と seen を更新する（タグは触らない）
+/// 物理属性と seen を更新する（タグは触らない）。`run_id` は走査（走査の外の配置は `None`）
 pub fn update_physical(
     conn: &Connection,
     id: i64,
     ph: &Physical,
-    run_id: i64,
+    run_id: Option<i64>,
     now: i64,
 ) -> Result<()> {
     conn.execute(

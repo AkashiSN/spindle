@@ -108,6 +108,7 @@ impl Env {
             artwork: None,
             before_artwork: None,
             coverart: None,
+            rg_reference: -18.0,
         });
         match after_scan {
             Some(gate) => h.with_after_scan(Arc::new(move || {

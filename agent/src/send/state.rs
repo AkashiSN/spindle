@@ -31,6 +31,10 @@ pub enum FailureKind {
     VerifyMismatch,
     NoSpace,
     Conflict,
+    /// サーバが同じ盤を持っていると断った（409 `already_placed`、または下見・送り始めの検査で承認済み・
+    /// 配置済みと分かった）。続きから送っても同じ理由で断られるので、画面は「続きから送る」を出さず、
+    /// 「すべて選ぶ」にも入れない（Library 側を直した後に明示の操作で試し直す）
+    AlreadyPlaced,
     Server,
     NotPaired,
 }

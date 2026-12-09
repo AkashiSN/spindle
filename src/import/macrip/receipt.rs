@@ -44,6 +44,10 @@ pub enum MacRipError {
     StillInInbox,
     #[error("前に送った件はもう Library に配置済み")]
     AlreadyPlaced,
+    /// 受信記録の無い盤の PCM の MD5 が全部 Library にある（Mac から一度も送っていない盤でも出る）。
+    /// 応答の code は [`MacRipError::AlreadyPlaced`] と同じ `already_placed`
+    #[error("同じ音声の盤がもう Library にあります（サーバで取り込み済みなど）")]
+    LibraryHasAudio,
     /// 要求の世代が今の世代と合わない
     #[error("世代が合わない")]
     Generation,

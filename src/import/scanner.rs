@@ -1686,7 +1686,7 @@ impl Commit {
                         if row.dev != Some(e.ph.dev) {
                             // dev の付け替え（D-62）: 同じ実体なので読み直さないが、次回の段 1 が
                             // 引けるよう dev を現在値へ直す（他の物理属性は一致している）
-                            scans::update_physical(&tx, *track_id, &e.ph, run_id, now)?;
+                            scans::update_physical(&tx, *track_id, &e.ph, Some(run_id), now)?;
                         } else {
                             scans::touch_seen(&tx, *track_id, run_id, now)?;
                         }
@@ -1698,7 +1698,7 @@ impl Commit {
                         continue;
                     }
                     group.dirty = true;
-                    scans::update_physical(&tx, *track_id, &e.ph, run_id, now)?;
+                    scans::update_physical(&tx, *track_id, &e.ph, Some(run_id), now)?;
                     match read {
                         Some(Ok(r)) => {
                             let jobs =

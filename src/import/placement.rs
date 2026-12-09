@@ -6,13 +6,15 @@
 //! - `remove_placed`: 登録に失敗したとき、この呼び出しで新しく置いたファイルだけを消す
 //! - `find_or_create_album`: 宛先ディレクトリの album を計画のリリースキーで再検証して返す
 //!   （rename は `library` の排他を取らないので、計画と登録の間に別の album が入り得る）
-//! - `register_track`: 同じパスの行があれば音声の同一性が一致するときだけ採用、無ければ挿入
+//! - `register_track`: 同じパスの行（消えた行も）があれば音声の同一性が一致するときだけ採用（消えた行は
+//!   生き返らせる）、無ければ挿入
 
 use std::fs::File;
 use std::io::Read;
 
 use rusqlite::{params, Connection, OptionalExtension as _};
 
+use crate::db::replaygain as dbrg;
 use crate::db::scans::{self, AlbumMeta, Fingerprint, Physical, TrackContent};
 use crate::db::DbError;
 use crate::domain::relpath::RelPath;
@@ -167,19 +169,26 @@ pub fn find_or_create_album(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Registered {
     pub id: i64,
-    /// 既存の行を採用した（配置の後に落ちてスキャナが先に拾った等）
+    /// 既存の行を採用した（配置の後に落ちてスキャナが先に拾った、同じ音声の消えた行を生き返らせた等）
     pub adopted: bool,
     pub audio_version: i64,
 }
 
-/// 同じパスの active な行があれば、音声の同一性（可逆は `audio_md5`、非可逆は `audio_fp`）が
-/// 一致するときだけ採用し、違えば `Err(理由)`。無ければ挿入する（`source_type` は呼び出し側）
+/// 同じパス（`rel_path_key`）の行を `missing_since` を問わず引き、音声の同一性（可逆は `audio_md5`、
+/// 非可逆は `audio_fp`）が一致するときだけ採用する。違えば `Err(理由)`。無ければ挿入する
+/// （`source_type` は呼び出し側）。
+///
+/// 消えた行（`missing_since` あり）で音声が同じなら、走査の復活（`revived`）と同じ規則で生き返らせる:
+/// `missing_since` を外し、物理属性と内容（タグ由来の列）を今のファイルに合わせる。ID が残るので再生回数・
+/// プレイリストの登録もそのまま。音声の版は上げない（タグが変わっていれば `tag_version` だけ上げる）。
+/// 消えた行も `tracks.rel_path_key` の UNIQUE に入るので、見落として挿入すると UNIQUE を踏む
 pub fn register_track(
     tx: &Connection,
     rel: &RelPath,
     ph: &Physical,
     content: &TrackContent,
     fp: Fingerprint,
+    rg_reference: f64,
     now: i64,
 ) -> Result<Result<Registered, String>, PlacementError> {
     struct Row {
@@ -187,12 +196,15 @@ pub fn register_track(
         md5: Option<Vec<u8>>,
         afp: Option<Vec<u8>>,
         version: i64,
+        missing: bool,
+        tag_hash: Option<Vec<u8>>,
+        tag_version: i64,
     }
     let rel_key = rel.key();
     let existing: Option<Row> = tx
         .query_row(
-            "SELECT id, audio_md5, audio_fp, audio_version FROM tracks
-              WHERE rel_path_key = ?1 AND missing_since IS NULL",
+            "SELECT id, audio_md5, audio_fp, audio_version, missing_since, tag_hash, tag_version
+               FROM tracks WHERE rel_path_key = ?1",
             [&rel_key],
             |r| {
                 Ok(Row {
@@ -200,17 +212,14 @@ pub fn register_track(
                     md5: r.get(1)?,
                     afp: r.get(2)?,
                     version: r.get(3)?,
+                    missing: r.get::<_, Option<i64>>(4)?.is_some(),
+                    tag_hash: r.get(5)?,
+                    tag_version: r.get(6)?,
                 })
             },
         )
         .optional()?;
-    let Some(Row {
-        id,
-        md5,
-        afp,
-        version,
-    }) = existing
-    else {
+    let Some(row) = existing else {
         let id = scans::insert_track(tx, rel.as_str(), &rel_key, ph, content, fp, None, now)?;
         return Ok(Ok(Registered {
             id,
@@ -219,17 +228,53 @@ pub fn register_track(
         }));
     };
     let same = match fp {
-        Fingerprint::Md5(Some(m)) => md5.as_deref() == Some(m.as_slice()),
-        Fingerprint::Fp(Some(f)) => afp.as_deref() == Some(f.as_slice()),
+        Fingerprint::Md5(Some(m)) => row.md5.as_deref() == Some(m.as_slice()),
+        Fingerprint::Fp(Some(f)) => row.afp.as_deref() == Some(f.as_slice()),
         Fingerprint::Md5(None) | Fingerprint::Fp(None) => false,
     };
-    if same {
-        Ok(Ok(Registered {
-            id,
-            adopted: true,
-            audio_version: version,
-        }))
-    } else {
-        Ok(Err(format!("{rel}: 別の音声の行（track {id}）が既にある")))
+    let id = row.id;
+    match (same, row.missing) {
+        (true, false) => {}
+        (true, true) => {
+            // 走査の復活と同じ: 物理属性（missing_since も外す）→ 内容。走査の外なので seen_run_id は
+            // 挿入と同じく持たない（次の走査が inode で見つけて claim する）
+            tx.execute(
+                "UPDATE tracks SET rel_path = ?2 WHERE id = ?1",
+                params![id, rel.as_str()],
+            )?;
+            scans::update_physical(tx, id, ph, None, now)?;
+            let tags_changed = row.tag_hash.as_deref() != Some(content.tag_hash.as_slice());
+            let tag_version = if tags_changed {
+                row.tag_version + 1
+            } else {
+                row.tag_version
+            };
+            // 走査の `apply_content` と同じ: タグが変わっていれば、今のファイルの RG のタグで `rg_written_at` を
+            // 判定し直す（古い行の「書き込み済み」を残すと、RG の無いファイルを書き込み済みと扱い、同じ値の
+            // 解析し直しでも書き込みが積まれない）。RG のキーが変わっていれば書き込み待ちの印も下ろす（D-48 / D-97）
+            let rg_changed =
+                tags_changed && dbrg::rg_tags_of(tx, id)? != dbrg::rg_tags_in(&content.tags);
+            scans::update_content(tx, id, content, tag_version)?;
+            if tags_changed {
+                dbrg::sync_written_at(tx, id, &content.tags, rg_reference, now)?;
+            }
+            if rg_changed {
+                dbrg::cancel_write_due(tx, id)?;
+            }
+        }
+        (false, false) => {
+            return Ok(Err(format!("{rel}: 別の音声の行（track {id}）が既にある")));
+        }
+        (false, true) => {
+            return Ok(Err(format!(
+                "{rel}: 別の音声の消えた行（track {id}）がこのパスに残っている。\
+                 GC で消えるのを待つか、別の名前で配置する"
+            )));
+        }
     }
+    Ok(Ok(Registered {
+        id,
+        adopted: true,
+        audio_version: row.version,
+    }))
 }
