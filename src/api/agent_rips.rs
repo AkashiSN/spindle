@@ -101,7 +101,9 @@ fn rip_error(e: MacRipError) -> Response {
         MacRipError::Owner => (StatusCode::FORBIDDEN, "rip_owner"),
         MacRipError::ContentMismatch => (StatusCode::CONFLICT, "rip_content_mismatch"),
         MacRipError::StillInInbox => (StatusCode::CONFLICT, "still_in_inbox"),
-        MacRipError::AlreadyPlaced => (StatusCode::CONFLICT, "already_placed"),
+        MacRipError::AlreadyPlaced | MacRipError::LibraryHasAudio => {
+            (StatusCode::CONFLICT, "already_placed")
+        }
         // 受信記録が無い世代へのチャンクも、古い世代と同じ応答（receive_chunk が Generation で返す）
         MacRipError::Generation => (StatusCode::CONFLICT, "generation"),
         MacRipError::Offset { received } => {

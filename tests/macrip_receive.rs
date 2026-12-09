@@ -1315,11 +1315,11 @@ fn begin_first_generation_refused_when_library_has_all_audio() {
             &|| Ok(u64::MAX),
         )
     };
-    // 受信記録が無い: Library に揃っていれば resend を問わず AlreadyPlaced、何も作らない
+    // 受信記録が無い: Library に揃っていれば resend を問わず LibraryHasAudio、何も作らない
     for resend in [false, true] {
         assert!(matches!(
             call(resend, true),
-            Err(MacRipError::AlreadyPlaced)
+            Err(MacRipError::LibraryHasAudio)
         ));
         assert!(read_receipt(&e.inbox, RIP).unwrap().is_none());
     }
@@ -1339,7 +1339,10 @@ fn begin_first_generation_refused_when_library_has_all_audio() {
         Ok(())
     })
     .unwrap();
-    assert!(matches!(call(false, true), Err(MacRipError::AlreadyPlaced)));
+    assert!(matches!(
+        call(false, true),
+        Err(MacRipError::LibraryHasAudio)
+    ));
     assert!(read_receipt(&e.inbox, RIP)
         .unwrap()
         .unwrap()

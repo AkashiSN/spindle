@@ -981,7 +981,11 @@ async fn begin_without_receipt_is_refused_when_library_has_the_audio() {
         let (st, v) = begin(resend).await;
         assert_eq!(st, StatusCode::CONFLICT, "resend={resend}: {v}");
         assert_eq!(v["error"], "already_placed", "{v}");
-        assert!(v["message"].is_string());
+        // 一度も送っていない盤（サーバで取り込み済み）でも出るので、「前に送った件」とは言わない
+        assert_eq!(
+            v["message"], "同じ音声の盤がもう Library にあります（サーバで取り込み済みなど）",
+            "{v}"
+        );
         assert!(
             !app.inbox_path(&format!(".spindle-macrip-{RIP}")).exists(),
             "何も作らない"
