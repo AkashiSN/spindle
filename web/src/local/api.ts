@@ -171,6 +171,7 @@ export type FailureKind =
   | 'verify_mismatch'
   | 'no_space'
   | 'conflict'
+  | 'already_placed'
   | 'server'
   | 'not_paired'
 export type ServerRipState =

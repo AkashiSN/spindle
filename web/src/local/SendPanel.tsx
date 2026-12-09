@@ -1,5 +1,5 @@
 // 真ん中の列の「サーバへの送信」: 開いている盤の送信の状態・サーバでの状態・失敗の理由と次の操作
-// （「続きから送る」「ログインして続ける」「送り直す」）と、承認待ちの件への「下書きを送り直す」。
+// （「続きから送る」「ログインして続ける」「送り直す」「もう一度試す」）と、承認待ちの件への「下書きを送り直す」。
 // 送信の操作そのもの（待ち行列・ログインの小窓）は App が持ち、ここは actions を呼ぶだけ
 
 import { useState } from 'react'
@@ -66,6 +66,7 @@ export function SendPanel({ summary, view, actions, draftUnsaved, onReload }: Se
   const doAction = (a: FailureAction) => {
     switch (a) {
       case '続きから送る':
+      case 'もう一度試す':
         void run(a, async () => {
           await actions.resume([id])
           return null
@@ -119,6 +120,9 @@ export function SendPanel({ summary, view, actions, draftUnsaved, onReload }: Se
             <button type="button" disabled={busy != null} onClick={() => doAction(failure.action!)}>
               {busy === failure.action ? '始めています…' : failure.action}
             </button>
+          )}
+          {failure.action === 'もう一度試す' && (
+            <span className="note">サーバの Library から同じ盤を外した後に試せます</span>
           )}
           <span className="note">{KEEP_NOTE}</span>
         </div>

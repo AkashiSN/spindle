@@ -1093,3 +1093,48 @@ async fn draft_send_second_conflict_is_server_draft_conflict() {
     assert_eq!(v["error"], "server_draft_conflict", "{v}");
     assert_eq!(e.send_of(&id).confirmed_draft.unwrap().rev, 1);
 }
+
+/// サーバが同じ音声の盤を持っていると断った盤（409 already_placed）は、失敗の種類 `already_placed` で画面へ出る
+/// （画面はこれで「続きから送る」を出さない）。Library 側を直した後は、選んで続ける操作で送れる
+#[tokio::test]
+async fn already_placed_refusal_is_reported_as_its_own_kind() {
+    let e = env();
+    let id = done_disc(e.store(), SMALL);
+    e.server.set_library_has(&e.rip_id(&id));
+    let res = call(
+        &e,
+        send_json(
+            &e,
+            Method::POST,
+            "/api/local/send",
+            &serde_json::json!({ "ids": [id] }),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    e.idle().await;
+    let s = e.summary(&id).await;
+    assert_eq!(s["send"]["phase"], "failed", "{s}");
+    assert_eq!(s["send"]["failure"]["kind"], "already_placed", "{s}");
+    assert_eq!(
+        s["send"]["failure"]["message"],
+        "同じ音声の盤がもう Library にあります（サーバで取り込み済みなど）"
+    );
+
+    e.server.clear_library_has(&e.rip_id(&id));
+    let res = call(
+        &e,
+        send_json(
+            &e,
+            Method::POST,
+            "/api/local/send/resume",
+            &serde_json::json!({ "ids": [id] }),
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    e.idle().await;
+    let s = e.summary(&id).await;
+    assert_eq!(s["send"]["phase"], "sent", "{s}");
+    assert_eq!(s["send"]["failure"], serde_json::Value::Null, "{s}");
+}

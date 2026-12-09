@@ -795,6 +795,11 @@ impl FakeServer {
         self.w().rips.library_has.push(rip_id.to_owned());
     }
 
+    /// [`Self::set_library_has`] を取り消す（Library 側で盤を外した模擬）
+    pub fn clear_library_has(&self, rip_id: &str) {
+        self.w().rips.library_has.retain(|r| r != rip_id);
+    }
+
     /// 受信記録を消す（サーバの整理（GC）の模擬。以後の問い合わせは Unknown）
     pub fn forget_rip(&self, rip_id: &str) {
         self.w().rips.rips.remove(rip_id);
@@ -1135,7 +1140,9 @@ impl Server for FakeServer {
             return Err(Error::Rip {
                 status: 409,
                 code: "already_placed".to_owned(),
-                message: Some("前に送った件はもう Library に配置済み".to_owned()),
+                message: Some(
+                    "同じ音声の盤がもう Library にあります（サーバで取り込み済みなど）".to_owned(),
+                ),
                 received: None,
                 rev: None,
             });

@@ -714,7 +714,7 @@ async fn placed_disc_is_refused_even_without_refresh() {
         let st = t.send_of(&id);
         assert_eq!(st.phase, SendPhase::Failed);
         let f = st.failure.unwrap();
-        assert_eq!(f.kind, FailureKind::Conflict);
+        assert_eq!(f.kind, FailureKind::AlreadyPlaced);
         assert_eq!(f.message, PLACED_MESSAGE);
         assert_eq!(st.last_status.unwrap().state, state);
         assert!(st.record_gone_at.is_some());
@@ -1123,7 +1123,7 @@ async fn record_gone_while_verifying_fails() {
 }
 
 #[tokio::test]
-async fn begin_refused_as_already_placed_fails_with_conflict_message() {
+async fn begin_refused_as_already_placed_fails_as_already_placed() {
     let t = env(vec![]);
     let id = done_disc(&t.store, SMALL);
     // 受信記録は無いが、サーバの Library に同じ音声が揃っている（受信記録の GC の後など）
@@ -1134,9 +1134,21 @@ async fn begin_refused_as_already_placed_fails_with_conflict_message() {
     let st = t.send_of(&id);
     assert_eq!(st.phase, SendPhase::Failed);
     let f = st.failure.unwrap();
-    assert_eq!(f.kind, FailureKind::Conflict);
-    assert_eq!(f.message, "前に送った件はもう Library に配置済み");
+    // 続きから送っても同じ理由で断られる失敗として区別する（画面は「続きから送る」を出さない）
+    assert_eq!(f.kind, FailureKind::AlreadyPlaced);
+    assert_eq!(
+        f.message,
+        "同じ音声の盤がもう Library にあります（サーバで取り込み済みなど）"
+    );
     assert_eq!(st.generation, None);
     assert!(t.server.rip_chunk_log().is_empty());
     assert_eq!(t.server.rip_publish_count(), 0);
+
+    // Library 側を直した（盤を外した）後は、選んで続ける（明示の操作）と送れる
+    t.server.clear_library_has(&t.rip_id(&id));
+    t.queue.resume(Some(std::slice::from_ref(&id))).unwrap();
+    t.idle().await;
+    let st = t.send_of(&id);
+    assert_eq!(st.phase, SendPhase::Sent, "{:?}", st.failure);
+    assert_eq!(st.failure, None);
 }

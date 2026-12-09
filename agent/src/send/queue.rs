@@ -251,6 +251,15 @@ fn classify(e: Error) -> Halt {
         } if status == 507 || code == "no_space" => failure(FailureKind::NoSpace, e.to_string()),
         Error::Rip {
             status: 409,
+            ref code,
+            ref message,
+            ..
+        } if code == "already_placed" => failure(
+            FailureKind::AlreadyPlaced,
+            message.clone().unwrap_or_else(|| e.to_string()),
+        ),
+        Error::Rip {
+            status: 409,
             ref message,
             ..
         } => {
@@ -619,7 +628,7 @@ impl SendQueue {
                         refused = true;
                         st.phase = SendPhase::Failed;
                         st.failure = Some(SendFailure {
-                            kind: FailureKind::Conflict,
+                            kind: FailureKind::AlreadyPlaced,
                             message: PLACED_MESSAGE.into(),
                         });
                     }
@@ -778,7 +787,7 @@ impl SendQueue {
             return Err(failure(FailureKind::Conflict, NOT_DONE_MESSAGE));
         }
         if st.placed_or_approved() {
-            return Err(failure(FailureKind::Conflict, PLACED_MESSAGE));
+            return Err(failure(FailureKind::AlreadyPlaced, PLACED_MESSAGE));
         }
         let disc_total: u64 = r.tracks.iter().map(|t| t.size).sum();
 

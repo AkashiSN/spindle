@@ -120,6 +120,10 @@ describe('failureView', () => {
     })
     expect(failureView({ kind: 'conflict', message: '世代が変わりました' }).text).toBe('世代が変わりました')
   })
+  it('サーバが同じ盤を持っていると断った失敗は「続きから送る」を出さず、試し直す操作だけ出す', () => {
+    const m = '同じ音声の盤がもう Library にあります（サーバで取り込み済みなど）'
+    expect(failureView({ kind: 'already_placed', message: m })).toEqual({ text: m, action: 'もう一度試す' })
+  })
 })
 
 describe('formatSpeed / formatEta', () => {
@@ -221,6 +225,24 @@ describe('selectableForSend', () => {
       failure: { kind: 'conflict', message: 'サーバで配置済みです' },
     })
     expect(selectableForSend(disc('a', 'done', refused))).toBe(false)
+  })
+  it('サーバが同じ盤を持っていると断った盤（already_placed）は選べない（「すべて選ぶ」にも入らない）', () => {
+    const refused = summary({
+      phase: 'failed',
+      server_state: null,
+      failure: { kind: 'already_placed', message: '同じ音声の盤がもう Library にあります' },
+    })
+    expect(selectableForSend(disc('a', 'done', refused))).toBe(false)
+    expect(selectAllState([disc('a', 'done', refused), disc('b')], new Set(['b']))).toBe('all')
+    expect(planSend([disc('a', 'done', refused)], new Set(['a']))).toEqual({ fresh: [], resume: [], resend: [] })
+    // 理由は出し、操作は「もう一度試す」（承認済み・配置済みと分かっている盤は操作を出さない）
+    expect(sendFailureView(refused)).toEqual({ text: '同じ音声の盤がもう Library にあります', action: 'もう一度試す' })
+    const owned = summary({
+      phase: 'failed',
+      server_state: 'placed',
+      failure: { kind: 'already_placed', message: 'サーバで承認済み・配置済みのため送れません' },
+    })
+    expect(sendFailureView(owned)).toEqual({ text: 'サーバで承認済み・配置済みのため送れません', action: null })
   })
   it('記録が整理された盤は選べない', () => {
     expect(

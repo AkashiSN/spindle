@@ -31,7 +31,7 @@ export function sendStateLabel(s: SendSummary): string | null {
   return s.record_gone ? `${label}（サーバの記録は整理済み）` : label
 }
 
-export type FailureAction = '続きから送る' | 'ログインして続ける' | '送り直す'
+export type FailureAction = '続きから送る' | 'ログインして続ける' | '送り直す' | 'もう一度試す'
 
 /**
  * 盤の送信の失敗・停止の理由と次の操作（理由のある失敗・停止でなければ null）。サーバで承認済み・配置済みの盤は
@@ -70,6 +70,10 @@ export function failureView(f: SendFailure): { text: string; action: FailureActi
     case 'server':
     case 'conflict':
       return { text: f.message, action: '続きから送る' }
+    case 'already_placed':
+      // サーバが同じ盤を持っていると断った。続きから送っても同じ理由で断られるので「続きから送る」は出さず、
+      // Library 側を直した後に試し直す操作だけ出す（送り方は続きからと同じ。まだ揃っていれば同じ理由で断られる）
+      return { text: f.message, action: 'もう一度試す' }
     case 'not_paired':
       return { text: 'spindle と pair していません', action: null }
   }
@@ -175,7 +179,9 @@ export function discSendLine(d: DiscSummary, v: SendView | null): string | null 
 
 /**
  * 送信に選べる盤: 取り込み済みで、送ったことが無い・止めた・失敗した・送り直せる。記録が整理された盤、
- * サーバで承認済み・配置済みの盤（止めた・失敗したより先に見る。送る前の下見で断られた盤も含む）は選べない
+ * サーバで承認済み・配置済みの盤（止めた・失敗したより先に見る。送る前の下見で断られた盤も含む）、サーバが
+ * 同じ盤を持っていると断った盤（`already_placed`。送っても同じ理由で断られる。試し直しは盤の「もう一度試す」）は
+ * 選べない
  */
 export function selectableForSend(d: DiscSummary): boolean {
   if (d.state !== 'done') return false
@@ -185,6 +191,7 @@ export function selectableForSend(d: DiscSummary): boolean {
   if (serverOwned(s)) return false
   // 積んだ・送っている盤は、送り直しの最中で前の状態（破棄）が残っていても選ばせない
   if (s.phase === 'queued' || s.phase === 'sending' || s.phase === 'publishing') return false
+  if (s.phase === 'failed' && s.failure?.kind === 'already_placed') return false
   return s.phase === 'paused' || s.phase === 'failed' || s.can_resend
 }
 
