@@ -82,6 +82,7 @@ pub fn router(state: AppState) -> Router<AppState> {
             post(adopt_state).layer(DefaultBodyLimit::max(REPORT_BODY_LIMIT)),
         )
         // Mac の取り込みの受け口（計画 5）
+        .route("/library/audio", post(agent_rips::library_audio))
         .route("/rips", post(agent_rips::begin))
         .route("/rips/status", post(agent_rips::status_batch))
         .route("/rips/{rip_id}", get(agent_rips::status_one))
@@ -615,6 +616,7 @@ async fn rip_settings(
     Json(agent_proto::RipSettings {
         flac_compression: state.config.encode.flac_compression,
         retry_on_mismatch: state.config.rip.retry_on_mismatch,
+        trash_retention_days: state.config.gc.retention_days,
     })
 }
 

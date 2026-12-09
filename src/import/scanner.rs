@@ -1259,7 +1259,7 @@ fn reclaim_tmp(root: &RootDir, rel: &RelPath, now: i64, inv: &mut Inventory) {
 // ---------------------------------------------------------------- Phase 2 / 3 の読み取り
 
 /// 可逆の `audio_md5`。非可逆・未設定・読めないときは None
-fn lossless_md5(root: &RootDir, rel: &RelPath, ext_codec: Codec) -> Option<[u8; 16]> {
+pub(crate) fn lossless_md5(root: &RootDir, rel: &RelPath, ext_codec: Codec) -> Option<[u8; 16]> {
     let ext = rel.file_name().rsplit_once('.').map(|(_, x)| x);
     lossless_md5_with(&|| root.open_file(rel).ok(), rel, ext, ext_codec)
 }

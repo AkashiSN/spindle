@@ -1823,7 +1823,10 @@ async fn rip_settings_returns_server_values() {
         .agent_call(Some(&token), Method::GET, "/api/agent/rip-settings", None)
         .await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(v, json!({"flac_compression": 5, "retry_on_mismatch": 3}));
+    assert_eq!(
+        v,
+        json!({"flac_compression": 5, "retry_on_mismatch": 3, "trash_retention_days": 7})
+    );
     let (st, _) = app
         .agent_call(None, Method::GET, "/api/agent/rip-settings", None)
         .await;

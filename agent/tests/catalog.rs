@@ -161,6 +161,7 @@ fn refresh_saves_rip_settings() {
     s.set_rip_settings(RipSettings {
         flac_compression: 5,
         retry_on_mismatch: 3,
+        trash_retention_days: 7,
     });
     let r = refresh(&store, &settings, &s, 100).unwrap();
     assert!(r.rip_settings_updated);
@@ -170,7 +171,8 @@ fn refresh_saves_rip_settings() {
         got.settings,
         RipSettings {
             flac_compression: 5,
-            retry_on_mismatch: 3
+            retry_on_mismatch: 3,
+            trash_retention_days: 7,
         }
     );
 }

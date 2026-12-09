@@ -23,8 +23,8 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use spindle_cd::sendproto::{
-    BeginRequest, DraftUpdate, DraftUpdated, PublishRequest, RipStatus, StatusBatchRequest,
-    StatusBatchResponse,
+    BeginRequest, DraftUpdate, DraftUpdated, LibraryAudio, LibraryAudioRequest,
+    LibraryAudioResponse, PublishRequest, RipStatus, StatusBatchRequest, StatusBatchResponse,
 };
 
 use super::agent::AgentDevice;
@@ -36,9 +36,10 @@ use crate::db::now_epoch;
 use crate::domain::relpath::{canonical_key, RelPath};
 use crate::fsroot::RootDir;
 use crate::import::macrip::{
-    begin as begin_rip, library_has_manifest, publish_generation, published_state, receive_chunk,
-    repair_files, rip_status, status_with_backfill, update_mac_draft, with_receipt_guard,
-    with_rejection_lock, DraftOutcome, MacRipError, Receipt, VerifyTicket,
+    begin as begin_rip, decide_library_audio, library_file_md5, library_has_manifest,
+    parse_pcm_md5s, publish_generation, published_state, receive_chunk, repair_files, rip_status,
+    status_with_backfill, update_mac_draft, with_receipt_guard, with_rejection_lock, DraftOutcome,
+    LibraryRow, MacRipError, Receipt, VerifyTicket,
 };
 use crate::jobs::handlers::inbox::new_inbox_job;
 
@@ -427,6 +428,52 @@ pub async fn status_batch(
     .await?;
     submit_all(&cx, tickets);
     Ok(Json(StatusBatchResponse { rips }).into_response())
+}
+
+/// `POST /api/agent/library/audio`: Mac の盤の全トラックの PCM MD5 が Library の実ファイルで確かめられるか
+/// （計画 6。Mac の後始末の前に agent が呼ぶ）。DB の行だけでは確かめたことにせず、行が指すファイルの
+/// STREAMINFO の MD5 を読んで合わせる。重複する MD5 を含む要求は DB を引かずに `unconfirmed`
+pub async fn library_audio(
+    State(state): State<AppState>,
+    Extension(dev): Extension<AgentDevice>,
+    req: Result<Json<LibraryAudioRequest>, JsonRejection>,
+) -> Result<Response, Fail> {
+    let Some(library) = state.library.clone() else {
+        return Err(error_response(StatusCode::SERVICE_UNAVAILABLE, "library_unavailable").into());
+    };
+    let req = json_body(req)?;
+    let md5s = parse_pcm_md5s(&req.pcm_md5s)?;
+    let n = md5s.len();
+    let mut uniq = md5s.clone();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let audio = if uniq.len() != n {
+        LibraryAudio::Unconfirmed
+    } else {
+        let rows = state
+            .db
+            .read(move |conn| crate::db::tracks::active_rel_paths_by_audio_md5(conn, &uniq))
+            .await
+            .map_err(MacRipError::from)?;
+        let rows: Vec<LibraryRow> = rows
+            .into_iter()
+            .map(|(md5, rel_path)| LibraryRow { md5, rel_path })
+            .collect();
+        let joined = tokio::task::spawn_blocking(move || {
+            decide_library_audio(&md5s, &rows, &mut |p| library_file_md5(&library, p))
+        })
+        .await;
+        match joined {
+            Ok(a) => a,
+            Err(e) => {
+                return Err(ApiError::Internal(format!("Library の確認が異常終了: {e}"))
+                    .into_response()
+                    .into())
+            }
+        }
+    };
+    tracing::info!(device = %dev.name, files = n, result = ?audio, "Library の音声の確認");
+    Ok(Json(LibraryAudioResponse { audio }).into_response())
 }
 
 #[derive(Serialize)]
