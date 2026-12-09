@@ -6,3 +6,4 @@ pub mod pipeline;
 pub mod recheck;
 pub mod settings;
 pub mod store;
+pub mod trash;
