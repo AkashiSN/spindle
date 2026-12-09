@@ -430,6 +430,7 @@ async fn nameless_disc_completes_to_inbox_and_through_approval() {
         artwork: None,
         before_artwork: None,
         coverart: None,
+        rg_reference: -18.0,
     };
     let out = place_item(&env, &item, &CancellationToken::new())
         .await

@@ -14,6 +14,7 @@ use std::io::Read;
 
 use rusqlite::{params, Connection, OptionalExtension as _};
 
+use crate::db::replaygain as dbrg;
 use crate::db::scans::{self, AlbumMeta, Fingerprint, Physical, TrackContent};
 use crate::db::DbError;
 use crate::domain::relpath::RelPath;
@@ -187,6 +188,7 @@ pub fn register_track(
     ph: &Physical,
     content: &TrackContent,
     fp: Fingerprint,
+    rg_reference: f64,
     now: i64,
 ) -> Result<Result<Registered, String>, PlacementError> {
     struct Row {
@@ -241,12 +243,24 @@ pub fn register_track(
                 params![id, rel.as_str()],
             )?;
             scans::update_physical(tx, id, ph, None, now)?;
-            let tag_version = if row.tag_hash.as_deref() == Some(content.tag_hash.as_slice()) {
-                row.tag_version
-            } else {
+            let tags_changed = row.tag_hash.as_deref() != Some(content.tag_hash.as_slice());
+            let tag_version = if tags_changed {
                 row.tag_version + 1
+            } else {
+                row.tag_version
             };
+            // 走査の `apply_content` と同じ: タグが変わっていれば、今のファイルの RG のタグで `rg_written_at` を
+            // 判定し直す（古い行の「書き込み済み」を残すと、RG の無いファイルを書き込み済みと扱い、同じ値の
+            // 解析し直しでも書き込みが積まれない）。RG のキーが変わっていれば書き込み待ちの印も下ろす（D-48 / D-97）
+            let rg_changed =
+                tags_changed && dbrg::rg_tags_of(tx, id)? != dbrg::rg_tags_in(&content.tags);
             scans::update_content(tx, id, content, tag_version)?;
+            if tags_changed {
+                dbrg::sync_written_at(tx, id, &content.tags, rg_reference, now)?;
+            }
+            if rg_changed {
+                dbrg::cancel_write_due(tx, id)?;
+            }
         }
         (false, false) => {
             return Ok(Err(format!("{rel}: 別の音声の行（track {id}）が既にある")));

@@ -1206,6 +1206,9 @@ pub struct PlaceItemEnv {
     pub before_artwork: Option<crate::cd::place::PlaceHook>,
     /// CD の取り込みの表の画像を取る Cover Art Archive（D-91）。無ければ取りに行かない
     pub coverart: Option<Arc<crate::cd::coverart::CoverArtClient>>,
+    /// ReplayGain の内部基準（LUFS。`[replaygain].reference_lufs`）。同じ音声の消えた行を生き返らせるとき、
+    /// ファイルの RG のタグが解析値と一致するかを判定し直すのに使う（走査の復活と同じ規則）
+    pub rg_reference: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2278,6 +2281,7 @@ fn register_item(
     normalize: bool,
     rip: Option<&RipBinding>,
     log_rel: Option<&str>,
+    rg_reference: f64,
 ) -> Result<Result<RegisteredItem, InboxError>, DbError> {
     let tx = conn.transaction()?;
     let now = now_epoch();
@@ -2353,7 +2357,7 @@ fn register_item(
     let mut track_ids = Vec::with_capacity(plan.paths.len());
     let mut expected = Vec::with_capacity(plan.paths.len());
     for (rel, (ph, content, fp)) in plan.paths.iter().zip(&placed.tracks) {
-        let id = match register_track(&tx, rel, ph, content, *fp, now) {
+        let id = match register_track(&tx, rel, ph, content, *fp, rg_reference, now) {
             Ok(Ok(r)) => {
                 expected.push((r.id, r.audio_version));
                 r.id
@@ -2970,6 +2974,7 @@ pub async fn place_item(
     });
     // 4. 登録（normalize の投入と件の placed も同じトランザクション）
     let normalize = env.wav_to_flac && env.editor.as_ref().is_some_and(|e| e.can_normalize());
+    let rg_reference = env.rg_reference;
     let registered = {
         let (plan_tx, draft_tx, files_tx, rip_tx) =
             (plan.clone(), draft.clone(), Arc::clone(&files), rip.clone());
@@ -2985,6 +2990,7 @@ pub async fn place_item(
                     normalize,
                     rip_tx.as_deref(),
                     log_rel.as_deref(),
+                    rg_reference,
                 )
             })
             .await

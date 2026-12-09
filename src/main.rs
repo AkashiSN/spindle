@@ -633,6 +633,7 @@ async fn main() -> anyhow::Result<()> {
             artwork: Some(Arc::clone(&artwork)),
             before_artwork: None,
             coverart: Some(Arc::clone(&caa)),
+            rg_reference: state.config.replaygain.reference_lufs,
         })),
     );
     // ブラウザからのアップロード（zip の展開 / Inbox への公開）。鍵は上で作った 1 つを共有する

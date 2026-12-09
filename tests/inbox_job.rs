@@ -99,6 +99,7 @@ impl Lib {
             artwork: Some(Arc::new(ArtworkStore::new(self.dir.path().join("thumbs")))),
             before_artwork,
             coverart: None,
+            rg_reference: -18.0,
         }
     }
 
@@ -746,6 +747,91 @@ async fn placing_the_same_audio_over_a_missing_row_revives_it() {
     );
     assert_eq!(album_missing, None);
     assert!(it.placed_album_id.is_some());
+}
+
+/// 解析して RG を書き込み済みだった消えた行を、RG のタグの無い同じ音声で生き返らせると、「書き込み済み」を
+/// 今のファイルで判定し直す（残すと、同じ値の解析し直しでも書き込みが積まれず、RG の無いファイルが書き込み済みに
+/// 見えたままになる）
+#[tokio::test]
+async fn reviving_a_written_row_with_a_file_without_rg_rejudges_written() {
+    let lib = Lib::new();
+    let Some((id, _)) = place_then_vanish(&lib).await else {
+        eprintln!("ffmpeg が無いので skip");
+        return;
+    };
+    // 前の行は解析済み・書き込み済み（ファイルにも RG のタグがあった）
+    let c = lib.conn();
+    c.execute(
+        "UPDATE tracks SET rg_track_gain = -6.5, rg_track_peak = 0.9, rg_scanned_at = 4000,
+                rg_written_at = 4100, rg_write_due = 0, tag_hash = zeroblob(32) WHERE id = ?1",
+        [id],
+    )
+    .unwrap();
+    for (k, v) in [
+        ("REPLAYGAIN_TRACK_GAIN", "-6.50 dB"),
+        ("REPLAYGAIN_TRACK_PEAK", "0.900000"),
+    ] {
+        c.execute(
+            "INSERT INTO track_tags (track_id, key, idx, value) VALUES (?1, ?2, 0, ?3)",
+            rusqlite::params![id, k, v],
+        )
+        .unwrap();
+    }
+    // RG のタグの無い同じ音声を同じ宛先へ
+    lib.add("AlbumB/01.flac", 1, "One", "B", 1).unwrap();
+    lib.scan(6000).await;
+    let b = lib.item("AlbumB").unwrap();
+    lib.approve(
+        b.id,
+        &draft_for(&[("AlbumB/01.flac", 1, "One")], None, "Album"),
+    );
+    assert_eq!(lib.run_job().await, JobState::Done);
+    let it = inbox::get(&lib.conn(), b.id).unwrap().unwrap();
+    assert_eq!(it.state, ItemState::Placed, "{:?}", it.error);
+    let af = spindle::domain::tags::read_audio_file(
+        std::fs::File::open(lib.lib_path("_Unsorted/Artist/Album/01 One.flac")).unwrap(),
+        Some("flac"),
+    )
+    .unwrap();
+    assert_eq!(af.tags.first("REPLAYGAIN_TRACK_GAIN"), None);
+    let (got, written, rg_tags): (i64, Option<i64>, i64) = lib
+        .conn()
+        .query_row(
+            "SELECT id, rg_written_at,
+                    (SELECT count(*) FROM track_tags WHERE track_id = tracks.id AND key LIKE 'REPLAYGAIN_%')
+               FROM tracks",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(got, id);
+    assert_eq!(written, None, "RG の無いファイルを書き込み済みと扱わない");
+    assert_eq!(rg_tags, 0);
+    // 解析し直しが同じ値を保存すると、書き込み待ちになる（rgwrite が書く）
+    let c = lib.conn();
+    spindle::db::replaygain::store(
+        &c,
+        &[(
+            id,
+            spindle::domain::replaygain::Values {
+                track_gain: -6.5,
+                track_peak: 0.9,
+                album_gain: None,
+                album_peak: None,
+            },
+        )],
+        7000,
+    )
+    .unwrap();
+    let (due, written): (i64, Option<i64>) = c
+        .query_row(
+            "SELECT rg_write_due, rg_written_at FROM tracks WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(due, 1);
+    assert_eq!(written, None);
 }
 
 /// 同じパスに別の音声の消えた行があれば、配置は理由つきで失敗し、Library と DB を変えない

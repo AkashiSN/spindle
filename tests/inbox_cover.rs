@@ -361,6 +361,7 @@ async fn the_inbox_job_fetches_covers_for_existing_imports() {
         artwork: Some(lib.store.clone()),
         before_artwork: None,
         coverart: Some(lib.client.clone()),
+        rg_reference: -18.0,
     };
     let mut reg = Registry::new();
     reg.register(JobType::Inbox, Arc::new(InboxHandler::new(env)));
