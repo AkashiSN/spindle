@@ -74,6 +74,28 @@ pub struct TrackCrcs {
     pub ctdb: u32,
 }
 
+/// 取り込んだ機器（Mac の agent が入れる。サーバの取り込みは `None`）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RipOrigin {
+    Mac { host: String, drive: Option<String> },
+}
+
+/// 照会した手法
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LookupKind {
+    Ctdb,
+    Accuraterip,
+}
+
+/// 照会の失敗（通信が落ちた等。「DB に無い」とは区別する）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookupFailure {
+    pub kind: LookupKind,
+    pub error: String,
+}
+
 /// 吸い出しの記録。`reads` / `crcs` は音声トラック順で TOC と同じ長さ、`ctdb` / `accuraterip` の
 /// `tracks` も同じ順。Inbox のサイドカー（`import::sidecar::RipEntry`）に JSON で載る
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +123,12 @@ pub struct RipReport {
     pub accuraterip: Option<MethodResult>,
     /// CTDB の修復で直した語数（None = 修復なし）
     pub repaired_words: Option<u64>,
+    /// 取り込んだ機器。サーバの取り込みは None（これより前の記録にも無い）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<RipOrigin>,
+    /// 照会に失敗した手法とその理由（その手法の結果は None になる）。これより前の記録には無い（空）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lookup_failures: Vec<LookupFailure>,
 }
 
 impl RipReport {
@@ -449,6 +477,13 @@ pub fn render_log(
         format_utc(report.started_at),
         format_utc(report.finished_at)
     );
+    if let Some(RipOrigin::Mac { host, drive }) = &report.origin {
+        let _ = writeln!(
+            s,
+            "取り込み: Mac で取り込み（{host} / {}）",
+            drive.as_deref().unwrap_or("(不明)")
+        );
+    }
     let _ = writeln!(
         s,
         "ドライブ: {} ({})",

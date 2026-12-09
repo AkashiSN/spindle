@@ -624,3 +624,23 @@ pub fn placed_tracks(conn: &Connection, item_id: i64) -> Result<Vec<i64>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
+
+/// `md5s` のうち、active（`missing_since IS NULL`）なトラックの `audio_md5` にある異なる値の数
+/// （Mac の取り込みの「Library に配置済み」の簡易な判定。計画 5 Task 5）。値は個数分の `?` でバインドする
+pub fn active_md5_count(conn: &Connection, md5s: &[[u8; 16]]) -> Result<usize> {
+    if md5s.is_empty() {
+        return Ok(0);
+    }
+    let marks = (1..=md5s.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT count(DISTINCT audio_md5) FROM tracks
+          WHERE missing_since IS NULL AND audio_md5 IN ({marks})"
+    );
+    let params: Vec<&dyn rusqlite::ToSql> =
+        md5s.iter().map(|m| m as &dyn rusqlite::ToSql).collect();
+    let n: i64 = conn.query_row(&sql, params.as_slice(), |r| r.get(0))?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}

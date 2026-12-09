@@ -445,11 +445,11 @@ pub struct VerifyConfig {
 }
 
 fn default_accuraterip_url() -> String {
-    "http://www.accuraterip.com/accuraterip/".to_owned()
+    spindle_cd::endpoints::DEFAULT_ACCURATERIP_URL.to_owned()
 }
 
 fn default_ctdb_url() -> String {
-    "http://db.cuetools.net/lookup2.php".to_owned()
+    spindle_cd::endpoints::DEFAULT_CTDB_URL.to_owned()
 }
 
 impl Default for VerifyConfig {
@@ -482,11 +482,11 @@ pub use spindle_cd::net::AddressFamily;
 pub use spindle_cd::offset::DriveOffset;
 
 fn default_musicbrainz_url() -> String {
-    "https://musicbrainz.org/ws/2/".to_owned()
+    spindle_cd::endpoints::DEFAULT_MUSICBRAINZ_URL.to_owned()
 }
 
 fn default_cover_art_url() -> String {
-    "https://coverartarchive.org/".to_owned()
+    spindle_cd::endpoints::DEFAULT_COVER_ART_URL.to_owned()
 }
 
 #[derive(Debug, Clone, Deserialize)]

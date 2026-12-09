@@ -143,16 +143,7 @@ fn is_valid_tag_key(key: &str) -> bool {
         && key.chars().all(|c| (' '..='}').contains(&c) && c != '=')
 }
 
-/// MusicBrainz の MBID（UUID `8-4-4-4-12`）か。大文字も通す（foobar2000 などが書いた既存のタグ。値は
-/// スキャナが album の `mb_release_id` に入れる値と揃えるため正規化しない。`/api/cd/lookup` の検証と同じ）
-pub(crate) fn is_mbid(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('-').collect();
-    parts.len() == 5
-        && parts
-            .iter()
-            .zip([8, 4, 4, 4, 12])
-            .all(|(p, n)| p.len() == n && p.bytes().all(|b| b.is_ascii_hexdigit()))
-}
+pub(crate) use spindle_cd::musicbrainz::is_mbid;
 
 /// `YYYY[-MM[-DD]]` か
 fn is_valid_date(s: &str) -> bool {
@@ -569,6 +560,9 @@ pub struct Proposed {
     pub warnings: Vec<String>,
     /// CD の件（サイドカーに `rip`）の照会の材料。承認画面が MusicBrainz を引き直すのに使う（P4-21）
     pub lookup: Option<RipLookup>,
+    /// 提案を作るのに読んだサイドカー（読めなければ None）。件の表示（アップロードの記録・Mac の版）は
+    /// これから作り、読み直さない（Mac の下書きの版と中身が別々の読みで食い違わないように）
+    pub sidecar: Option<Sidecar>,
 }
 
 /// 承認画面から `POST /api/cd/lookup` を引き直す材料（P4-21）。CD 画面の照会と同じ入力
@@ -684,7 +678,7 @@ fn slip_warning(entry: &crate::import::sidecar::RipEntry) -> Option<String> {
     })
 }
 
-/// 件の提案（D-68 / D-70）: タグからの下書き → サイドカーの category（語彙にあるとき）→ `pending` で
+/// 件の提案（D-68 / D-70）: タグからの下書き → サイドカーの category（語彙にあるとき）→ Mac の下書き（D-125）→ `pending` で
 /// 保存した下書きがあれば merge → 追記先の album を引き（配置済みの件は引かない）→ TRACKNUMBER の無いトラックを採番。
 /// サイドカーが壊れていれば無いものとして扱い、警告に載せる
 pub fn propose(
@@ -712,7 +706,16 @@ pub fn propose(
             Err(_) => None,
         }
     };
-    if let Some(name) = sidecar.as_ref().and_then(|s| s.category.as_deref()) {
+    // Mac から送った件の category は Mac の下書き（apply_mac_draft）が決める（サイドカーの category は同じ値の写し。
+    // 語彙に無いときの警告を二重に出さない）
+    let from_mac = sidecar
+        .as_ref()
+        .is_some_and(|s| s.rip.is_some() && s.mac.is_some());
+    if let Some(name) = sidecar
+        .as_ref()
+        .filter(|_| !from_mac)
+        .and_then(|s| s.category.as_deref())
+    {
         let key = canonical_key(name);
         match categories.iter().find(|(_, n)| canonical_key(n) == key) {
             Some((_, n)) => draft.category = Some(n.clone()),
@@ -730,6 +733,14 @@ pub fn propose(
         for t in &mut draft.tracks {
             t.picture = Some(picture.to_owned());
         }
+    }
+    // Mac から送った件（D-125）: 提案に Mac の下書きを重ねる。画像（CAA）には触れず、保存した下書きが
+    // あればそちらが勝つ（merge_saved。DB の下書きがあれば実効の下書きはそれ 1 つ）
+    if let Some((entry, mac)) = sidecar
+        .as_ref()
+        .and_then(|s| Some((s.rip.as_ref()?, s.mac.as_ref()?)))
+    {
+        crate::import::macrip::apply_mac_draft(&mut draft, entry, mac, categories, &mut warnings);
     }
     if item.state == ItemState::Pending {
         if let Some(saved) = item
@@ -807,6 +818,7 @@ pub fn propose(
         same_titles,
         warnings,
         lookup,
+        sidecar,
     })
 }
 
@@ -1170,7 +1182,7 @@ use crate::import::placement::{
     find_or_create_album, place_one, register_track, remove_placed, PlacedFile, PlacementError,
 };
 use crate::import::scanner::{read_fingerprint, track_content_with_pictures};
-use crate::import::sidecar::{RipEntry, Sidecar};
+use crate::import::sidecar::{RipEntry, RipEntryExt, Sidecar};
 use crate::jobs::handlers::rg::{new_album_job, new_track_job};
 use crate::jobs::{Event, Jobs, LibraryEvent};
 

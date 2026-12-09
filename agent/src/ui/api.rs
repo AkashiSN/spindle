@@ -36,6 +36,7 @@ struct RefreshBody {
     albums: usize,
     thumbs_fetched: usize,
     thumbs_failed: usize,
+    rip_settings: bool,
 }
 
 impl From<RefreshSummary> for RefreshBody {
@@ -45,6 +46,7 @@ impl From<RefreshSummary> for RefreshBody {
             albums: s.albums,
             thumbs_fetched: s.thumbs_fetched,
             thumbs_failed: s.thumbs_failed,
+            rip_settings: s.rip_settings_updated,
         }
     }
 }
@@ -89,7 +91,7 @@ fn finish<T: IntoResponse>(
 /// `Error` の文をそのまま画面に出す。トークンそのものは持たないが、cloudflared の stderr に
 /// ログイン用の転送 URL（`token=` を含む）が載ることがある。`access.rs` で `token=<伏せ字>` に
 /// 置き換えてあり、表示先も Cookie で守った本人の画面だけ
-fn map_error(e: &Error) -> Response {
+pub(crate) fn map_error(e: &Error) -> Response {
     match e {
         Error::AccessLogin { app } => (
             StatusCode::CONFLICT,
@@ -110,7 +112,27 @@ fn map_error(e: &Error) -> Response {
             })),
         )
             .into_response(),
-        Error::Server(_) | Error::Stop(_) => {
+        // Mac の取り込みの受け口の断り: 409（版・状態の食い違い）は画面が扱えるよう状態・code・文を
+        // そのまま返す。それ以外（400・413・5xx など）は上流の失敗として 502 にし、code と文は渡す
+        // （上流の 401 / 403 / 404 を画面のセッション切れ・経路なしと取り違えさせない）
+        Error::Rip {
+            status,
+            code,
+            message,
+            ..
+        } => {
+            let st = if *status == 409 {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            error(
+                st,
+                code,
+                Some(message.clone().unwrap_or_else(|| e.to_string())),
+            )
+        }
+        Error::Server(_) | Error::Network(_) | Error::Stop(_) => {
             error(StatusCode::BAD_GATEWAY, "server", Some(e.to_string()))
         }
         _ => error(
@@ -207,7 +229,7 @@ pub async fn refresh(State(s): State<Arc<UiState>>) -> Response {
         }
         // 毎回作る（Access のトークンの控えを持ち越さない。ログイン直後の更新が新しいトークンを拾う）
         let server = (s2.server_factory)()?;
-        let summary = catalog::refresh(&s2.catalog, server.as_ref(), now())?;
+        let summary = catalog::refresh(&s2.catalog, &s2.settings, server.as_ref(), now())?;
         Ok(Outcome::Done(Json(summary.into())))
     })
     .await;

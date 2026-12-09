@@ -612,6 +612,18 @@ impl DriveMonitor {
         r
     }
 
+    /// 使い回している TOC（と ISRC / MCN）を捨てて状態を見直す。DiscOk のままでも TOC を読み直す
+    /// （周回が抜き取りを観測しないうちに盤が替わっていたと分かったとき。Mac の取り込みが使う）
+    pub fn invalidate_toc_and_poll(&self, drive: &dyn Drive, now: i64) {
+        let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut s = self.status.write().unwrap_or_else(|e| e.into_inner());
+            s.toc = None;
+            s.ids = DiscIds::default();
+        }
+        self.poll_locked(drive, now);
+    }
+
     fn poll_locked(&self, drive: &dyn Drive, now: i64) {
         let prev = self.snapshot();
         let had_toc = prev.toc.is_some();

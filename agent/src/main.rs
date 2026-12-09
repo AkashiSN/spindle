@@ -19,12 +19,17 @@ use spindle_agent::music::jxa::{JxaMusic, ProcessOsascript};
 use spindle_agent::music::UnsupportedMusic;
 use spindle_agent::progress::{render_line, Progress, ProgressSent, ProgressSink, ProgressView};
 use spindle_agent::recover::Resolution;
+use spindle_agent::rips::events::EventBus;
+use spindle_agent::rips::manager::RipManager;
+use spindle_agent::rips::settings::RipSettingsStore;
+use spindle_agent::rips::store::StagingStore;
 #[cfg(target_os = "macos")]
 use spindle_agent::secrets::keychain::{KeychainSecrets, ACCOUNT, SERVICE};
 use spindle_agent::secrets::{FileSecrets, Secrets};
 use spindle_agent::server::{HttpServer, Server};
 use spindle_agent::state::StateFile;
 use spindle_agent::sync::{self, Paths, SyncOutcome};
+use spindle_agent::ui::UiServices;
 use spindle_agent::{Error, Result};
 
 const USAGE: &str = "使い方:
@@ -333,23 +338,151 @@ fn drive_cmd(paths: &Paths, eject: bool) -> Result<()> {
 fn drive_offset(paths: &Paths, model: &str) -> Option<i32> {
     use spindle_cd::driveoffsets::{DriveOffsetTable, TABLE_NAME};
 
+    use spindle_cd::endpoints::DEFAULT_ACCURATERIP_URL;
+
     let dir = paths.state_dir.join("cd");
     std::fs::create_dir_all(&dir).ok()?;
-    let ua = format!(
-        "spindle-agent/{} ( https://github.com/AkashiSN/spindle )",
-        env!("CARGO_PKG_VERSION")
-    );
-    let table = DriveOffsetTable::new(
-        "http://www.accuraterip.com/accuraterip/",
-        &ua,
-        dir.join(TABLE_NAME),
-    )
-    .ok()?;
+    let table =
+        DriveOffsetTable::new(DEFAULT_ACCURATERIP_URL, &user_agent(), dir.join(TABLE_NAME)).ok()?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .ok()?;
     rt.block_on(table.lookup(model)).map(|e| e.offset)
+}
+
+/// 照会に付ける UA（`spindle-agent/<版> ( … )`）
+fn user_agent() -> String {
+    spindle_cd::endpoints::agent_user_agent(env!("CARGO_PKG_VERSION"))
+}
+
+/// `ui` の取り込み・照会の部品。照会のクライアントを作れなければ警告を出して None（画面は開く）
+fn ui_services(paths: &Paths) -> UiServices {
+    use spindle_cd::coverart::CoverArtClient;
+    use spindle_cd::endpoints::{DEFAULT_COVER_ART_URL, DEFAULT_MUSICBRAINZ_URL};
+    use spindle_cd::musicbrainz::MusicBrainzClient;
+
+    let ua = user_agent();
+    let store = Arc::new(StagingStore::new(&paths.state_dir));
+    let events = EventBus::new();
+    let settings = Arc::new(RipSettingsStore::new(&paths.state_dir));
+    let tools = spindle_agent::tools::detect();
+    // MusicBrainz の規約の 1 req/s
+    let musicbrainz =
+        match MusicBrainzClient::new(DEFAULT_MUSICBRAINZ_URL, &ua, Duration::from_secs(1)) {
+            Ok(c) => Some(Arc::new(c)),
+            Err(e) => {
+                eprintln!("警告: MusicBrainz のクライアントを作れません（{e}）");
+                None
+            }
+        };
+    let coverart = match CoverArtClient::new(DEFAULT_COVER_ART_URL, &ua) {
+        Ok(c) => Some(Arc::new(c)),
+        Err(e) => {
+            eprintln!("警告: Cover Art Archive のクライアントを作れません（{e}）");
+            None
+        }
+    };
+    let (rips, drive_table) = match rip_manager(paths, &ua, &store, &events, &settings, &tools) {
+        Ok(Some((m, t))) => (Some(m), Some(t)),
+        Ok(None) => (None, None),
+        Err(e) => {
+            eprintln!("警告: CD 取り込みを準備できません（{e}）");
+            (None, None)
+        }
+    };
+    UiServices {
+        store,
+        events,
+        settings,
+        rips,
+        musicbrainz,
+        coverart,
+        tools,
+        drive_table,
+    }
+}
+
+type Rips = Option<(
+    Arc<RipManager>,
+    Arc<spindle_cd::driveoffsets::DriveOffsetTable>,
+)>;
+
+/// Mac の光学ドライブの取り込みの見張り（`cd-paranoia` で読み、サーバと同じ照会先で照合する）
+#[cfg(target_os = "macos")]
+fn rip_manager(
+    paths: &Paths,
+    ua: &str,
+    store: &Arc<StagingStore>,
+    events: &EventBus,
+    settings: &Arc<RipSettingsStore>,
+    tools: &spindle_agent::tools::ToolReport,
+) -> Result<Rips> {
+    use std::path::PathBuf;
+
+    use spindle_agent::rips::manager::{
+        host_name, paranoia_reader, statvfs_free_bytes, ManagerConfig,
+    };
+    use spindle_agent::rips::offsets::FileOffsetStore;
+    use spindle_agent::rips::pipeline::PipelineParts;
+    use spindle_cd::accuraterip::AccurateRipClient;
+    use spindle_cd::ctdb::CtdbClient;
+    use spindle_cd::driveoffsets::{DriveOffsetTable, TABLE_NAME};
+    use spindle_cd::endpoints::{DEFAULT_ACCURATERIP_URL, DEFAULT_CTDB_URL};
+    use spindle_cd::macdrive::MacDrive;
+    use spindle_cd::rip::HttpLookup;
+
+    let stop = |what: &str, e: &dyn std::fmt::Display| Error::Stop(format!("{what}: {e}"));
+    let dir = paths.state_dir.join("cd");
+    std::fs::create_dir_all(&dir)?;
+    // D-122: AccurateRip のドライブ表は <state_dir>/cd/DriveOffsets.bin
+    let table = Arc::new(
+        DriveOffsetTable::new(DEFAULT_ACCURATERIP_URL, ua, dir.join(TABLE_NAME))
+            .map_err(|e| stop("AccurateRip のドライブ表", &e))?,
+    );
+    let lookup = HttpLookup {
+        ctdb: CtdbClient::new(DEFAULT_CTDB_URL, ua).map_err(|e| stop("CTDB", &e))?,
+        accuraterip: AccurateRipClient::new(DEFAULT_ACCURATERIP_URL, ua)
+            .map_err(|e| stop("AccurateRip", &e))?,
+        drives: Arc::clone(&table),
+    };
+    let drive = MacDrive::new();
+    let program = |i: &spindle_agent::tools::ToolInfo| {
+        i.path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(i.tool.program()))
+    };
+    let m = RipManager::new(ManagerConfig {
+        drive: Arc::new(drive),
+        device_path: Arc::new(move || drive.device_path()),
+        reader: paranoia_reader(program(&tools.cd_paranoia)),
+        lookup: Arc::new(lookup),
+        table: Some(Arc::clone(&table)),
+        offsets: Arc::new(FileOffsetStore::new(&paths.state_dir)),
+        pipeline: PipelineParts {
+            store: Arc::clone(store),
+            flac: program(&tools.flac),
+            settings: Arc::clone(settings),
+            host: host_name(),
+            events: events.clone(),
+        },
+        tools: tools.clone(),
+        free_bytes: Arc::new(statvfs_free_bytes),
+    });
+    Ok(Some((m, table)))
+}
+
+/// Mac 以外は取り込まない（状態は「CD 取り込みは Mac だけで使えます」）
+#[cfg(not(target_os = "macos"))]
+fn rip_manager(
+    _paths: &Paths,
+    _ua: &str,
+    _store: &Arc<StagingStore>,
+    _events: &EventBus,
+    _settings: &Arc<RipSettingsStore>,
+    _tools: &spindle_agent::tools::ToolReport,
+) -> Result<Rips> {
+    Ok(None)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -421,6 +554,7 @@ fn run(cmd: Command) -> Result<()> {
                 port,
                 open,
                 Box::new(move || Ok(Box::new(paired_server(&p)?) as Box<dyn Server>)),
+                ui_services(&paths),
             )
         }
     }

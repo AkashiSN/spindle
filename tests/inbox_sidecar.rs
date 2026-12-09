@@ -3,7 +3,7 @@
 
 use spindle::domain::relpath::RelPath;
 use spindle::fsroot::RootDir;
-use spindle::import::sidecar::{FileEntry, Sidecar, SidecarError, SIDECAR_NAME};
+use spindle::import::sidecar::{FileEntry, RipEntryExt as _, Sidecar, SidecarError, SIDECAR_NAME};
 
 fn root() -> (tempfile::TempDir, RootDir) {
     let dir = tempfile::tempdir().unwrap();

@@ -97,6 +97,8 @@ fn report(n: usize) -> RipReport {
                 .collect(),
         }),
         repaired_words: Some(3),
+        origin: None,
+        lookup_failures: Vec::new(),
     }
 }
 

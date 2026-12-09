@@ -21,8 +21,12 @@
 │   │   spindle-inbox.json を同梱。D-70）
 │   ├── upload/<AlbumArtist>/<Album>/  ブラウザからのアップロードの公開先（アルバム名なしは upload/_untitled/<元の名前>/、
 │   │   既にあれば「 (2)」を付ける。spindle-inbox.json を同梱。§7.12、D-116）
-│   └── .spindle-upload-<id>/          アップロードのステージング（upload.json が状態の正。走査は . で始まる名前を
-│       飛ばすので件に見えない。GC が消す。§7.12）
+│   ├── CD/<AlbumArtist> - <Album> [<Disc ID>]/  CD の取り込みの置き場（サーバの吸い出しと Mac から送った盤。Mac の盤は
+│   │   名前がぶつかれば「 (2)」〜「 (9)」を付ける。§7.11、D-124）
+│   ├── .spindle-upload-<id>/          アップロードのステージング（upload.json が状態の正。走査は . で始まる名前を
+│   │   飛ばすので件に見えない。GC が消す。§7.12）
+│   └── .spindle-macrip-<rip_id>/      Mac から送る盤の受信記録（rip.json が状態の正。世代ごとの g<N>/ に受け取り中の
+│       NN.flac.part / NN.flac。公開で g<N>/ ごと CD/… へ rename する。件に見えない。GC が消す。§7.11、D-124）
 └── Playlists/
     ├── m3u8/                          旧ライブラリから移した m3u8（取り込み元）
     └── <profile>/<name>.m3u8          書き出し（internal / android / foobar。D-53）

@@ -184,13 +184,37 @@ GET    /api/agent/catalog                         If-None-Match 可 → 200 { ge
                                                   「ライブラリ」（サーバの目録の写し）。active なアルバムと active なトラックだけ。並びはカテゴリの
                                                   sort_key → アルバムアーティスト → アルバム、曲はディスク番号 → トラック番号。ETag は albums の
                                                   JSON の sha256（generated_at を含めない）。差分は返さず、変われば全体を返す（D-121）
+GET    /api/agent/rip-settings                    → 200 { flac_compression, retry_on_mismatch }（`[encode].flac_compression`・`[rip].retry_on_mismatch`）。
+                                                  Bearer 必須（401）。Mac の取り込みがサーバと同じ値で吸うための写し。「ライブラリを更新」のときだけ取る（D-123）
 GET    /api/agent/artwork/:hash                   → 200 image/webp（256px のサムネイル。原画像は返さない。immutable で長くキャッシュ可）。
                                                   400 bad_request（64 桁の 16 進でない）、404 not_found（サムネイルが無い）、503 artwork_unavailable
+POST   /api/agent/rips                            BeginRequest { manifest: RipManifest, resend? } → 200 RipStatus（受信中 / 既存の状態）。Mac の取り込みの送信の
+                                                  始まり。再送の状態機械で続き・既存・新しい世代を決める（§7.11、D-124）。409 rip_content_mismatch /
+                                                  still_in_inbox / already_placed / uncertain、507 no_space、400 bad_request（マニフェストの検証）、413 too_large（`[upload]` の上限）
+PUT    /api/agent/rips/:rip_id/g/:generation/files/:name?offset=N
+                                                  本文はバイト列（32 MiB まで。経路の上限 40 MiB）→ 200 ChunkResponse { received, complete, verify }。
+                                                  offset が受け取った量と違えば 409 offset（本文に received）、最新でない・公開済みの世代は 409 generation、
+                                                  413 too_large。揃ったファイルは裏で照合し、最後のチャンクは照合を待たずに返す（verify: pending）
+POST   /api/agent/rips/:rip_id/publish            PublishRequest { generation, rip: RipEntry, draft, draft_sha256, companions: { log, cue, toc } }
+                                                  → 200 RipStatus（pending_approval）。全ファイルが照合済みでなければ 409 not_complete。公開の後に
+                                                  inbox ジョブを投入する。同じ要求のやり直しは既存の公開を返す。本文の上限 8 MiB
+GET    /api/agent/rips/:rip_id                    → 200 RipStatus（受信記録が無ければ 200 で state: unknown）
+POST   /api/agent/rips/status                     { rip_ids }（200 件まで。超えれば 400）→ 200 { rips: [RipStatus] }。受信記録が無いものは unknown
+PUT    /api/agent/rips/:rip_id/draft              DraftUpdate { base_rev, draft, draft_sha256 } → 200 { rev }（同じハッシュの再送も 200）。
+                                                  409 draft_conflict（本文に今の rev）/ server_edited / not_pending / not_published（D-125）
+                                                  /api/agent/rips/* はどれも、受信記録が別の端末のものなら何も書かずに 403 rip_owner（一括の問い合わせは
+                                                  1 つでも含めば全体）。Bearer 必須（401）。`[paths].inbox` が無ければ 503 inbox_unavailable。
+                                                  誤りの本文は { error, message }。照合の失敗は誤りにせず、状態の files[].verify に failed で出す
 // CatalogAlbum = { id, category, albumartist, album, date, catalog_numbers: [品番], barcodes: [JAN], artwork: sha256 | null,
 //                  tracks: [{ disc_no, track_no, title, artist, duration_ms }] }
 //                （品番と JAN はトラックのタグを重複なしの昇順に集めた一覧。D-121）
 // Report = { generation, plan_id, state: { tracks: [{ track_id, dest_path, token, size, sha256 }],
 //            playlists: [{ playlist_id, name, token }] }, errors: [{ kind: track | playlist, ref_id, reason }] }
+// RipManifest = { rip_id（32 桁の小文字 16 進）, toc, content_sha256, files: [{ name, size, sha256, pcm_md5, samples }] }
+// RipStatus = { rip_id, state: receiving | pending_approval | approved | placed | discarded | unconfirmed | unknown, generation,
+//               files: [{ name, total, received, verify: pending | verifying | verified | { failed: { reason } } }],
+//               inbox: { rel_dir, item_id, item_state, discard_requested_at } | null, draft: { rev, sha256, server_edited } | null,
+//               can_resend, seq }（型は spindle-cd::sendproto。seq は受信記録の書き込みごとに上がる。D-124）
 // Plan   = { plan_id, generation, plan_token, items: [{ op_id, op, track_id, from, to, token, size, sha256 }],
 //            playlists: [{ op_id, op, playlist_id, from, to, token }] }
 //          op = add | update | move | update_move | delete（プレイリストは add | update | delete）
@@ -276,7 +300,7 @@ GET    /api/logs/{key}/text?disc=N                ログ本文（text/plain; cha
                                                   `log_too_large`、key が不正なら 400、`data/verify`（吸い出しは Library）を開けなければ 503
                                                   `logs_unavailable`（D-106）
 POST   /api/scan                                  {"kind": "incremental" | "deep"}。scan ジョブを投入
-GET    /api/gc/preview                            GC の dry-run（区分ごとの件数・バイト数・先頭 50 件、`jobs: { done, failed }` は掃除するジョブ行の数、`plans` は消す終端した計画の数。何も消さない。D-56、D-102）
+GET    /api/gc/preview                            GC の dry-run（区分ごとの件数・バイト数・先頭 50 件、`jobs: { done, failed }` は掃除するジョブ行の数、`plans` は消す終端した計画の数。区分は Mac から送る盤の受信記録 `macrips` を含む。何も消さない。D-56、D-102、D-124）
 GET    /api/inbox                                 承認キュー { "items": [{ id, rel_dir, state, detected_at, error, placed_album_id,
                                                   proposal, draft, warnings, destination, tracks: [{ rel_path, codec, lossless,
                                                   sample_rate, bit_depth, channels, duration_ms, tags, source,
@@ -294,7 +318,8 @@ GET    /api/inbox                                 承認キュー { "items": [{ 
                                                   rip は CD の件の照会の材料 { toc, isrcs, mcn } | null（P4-21）、rip_files は件のディレクトリに
                                                   ある吸い出しのテキストの名前（`rip*.log` / `disc*.cue` / `disc*.toc`。D-106）。upload はアップロードで置いた件の
                                                   記録 { upload_id, group_key, uploaded_at, origins } | null、companions は件のディレクトリ直下の
-                                                  同梱ファイルの名前（§7.12、D-116）
+                                                  同梱ファイルの名前（§7.12、D-116）。mac_rip は Mac から送った件の出どころと下書きの版
+                                                  { host, drive, draft_rev } | null（サイドカーの rip.report.origin と mac。§7.8、D-125）
 GET    /api/inbox/:id/files/:name                 取り込みの吸い出しファイル本文（`rip*.log` / `disc*.cue` / `disc*.toc` だけ。
                                                   `GET /api/inbox` の各項目の `rip_files` が名前の一覧。D-106）。Inbox の root の dirfd から
                                                   件の `rel_dir` を `openat2` で辿る。許可外の名前・件が無い・ファイルが無いは 404
@@ -309,7 +334,9 @@ POST   /api/inbox/:id/approve                     { category, albumartist, album
                                                   track_no, title, artist, keep_artists?, tags?, picture? }] }。検証に通らなければ 400、pending / failed 以外は 409 → approved +
                                                   ジョブ投入。件の再判定ジョブが queued / running なら 409 `rejudging`（message 付き。
                                                   YouTube 機能が無効なら見ない。§7.8、D-114）。album_gain は既定 false（D-74）。tags / picture は §7.8（D-86）。
-                                                  差し替える画像の artwork 行が無ければ 400
+                                                  差し替える画像の artwork 行が無ければ 400。`?draft_rev=N`: Mac から送った件（サイドカーに mac がある件）は、
+                                                  承認画面が下書きを作った時点の版を渡す。無い・今の版と違えば 409 draft_conflict（message 付き。件は
+                                                  そのまま。サイドカーが読めなければ draft_rev 付きの要求だけ 409）。mac の無い件は見ない（§7.8、D-125）
 POST   /api/inbox/:id/preview                     { draft }（approve と同じ形）。音声を読まずに配置の計画を引く →
                                                   200 { rel_dir, paths, error }（決められなければ rel_dir は null で error に
                                                   理由）。自分の成果物の再利用は見ないので見込み（D-86）
@@ -317,8 +344,10 @@ POST   /api/inbox/:id/rejudge                     pending の件の YouTube 由�
                                                   `[ytmusic].enabled` でなければ 404 / 件が無ければ 404 / pending でない・YouTube 由来の曲が
                                                   無ければ 409 `state` / 同じ件のジョブがあれば 409 `duplicate` / 503 `inbox_unavailable`（§7.8、D-114）
 POST   /api/inbox/:id/reject, /reopen             rejected へ / pending へ戻す（approved / rejected / failed から）。件の再判定ジョブが
-                                                  queued / running なら 409 `rejudging`（approve と同じ）
-POST   /api/inbox/:id/discard, /undiscard         却下した取り込みを破棄待ちにする / 取り消す（rejected だけ。消すのは GC。D-90）
+                                                  queued / running なら 409 `rejudging`（approve と同じ）。Mac から送った件は受信記録の却下の記録も
+                                                  更新する（D-124）
+POST   /api/inbox/:id/discard, /undiscard         却下した取り込みを破棄待ちにする / 取り消す（rejected だけ。消すのは GC。D-90）。Mac から送った件の破棄待ちは
+                                                  受信記録の却下の記録も入れる（取り消しは触れない。D-124）
 POST   /api/uploads                               ブラウザからのアップロードを作る → 201 UploadView（§7.12、D-116。以下 uploads は
                                                   `[paths].inbox` が無ければ 503 `inbox_unavailable`）
 GET    /api/uploads                               → { items: [UploadView]（捨てていないもの。新しい順）, broken: [{ dir, mtime_ns, reason,

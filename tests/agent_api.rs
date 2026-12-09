@@ -1810,3 +1810,22 @@ async fn agent_artwork_serves_only_thumbnails() {
         .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
+
+// ---------------------------------------------------------------- 吸い出しの設定
+
+#[tokio::test]
+async fn rip_settings_returns_server_values() {
+    let app =
+        App::with_config("[encode]\nflac_compression = 5\n[rip]\nretry_on_mismatch = 3\n").await;
+    let id = app.create_iphone("iPhone").await;
+    let token = app.pair(id).await;
+    let (st, v) = app
+        .agent_call(Some(&token), Method::GET, "/api/agent/rip-settings", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({"flac_compression": 5, "retry_on_mismatch": 3}));
+    let (st, _) = app
+        .agent_call(None, Method::GET, "/api/agent/rip-settings", None)
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}

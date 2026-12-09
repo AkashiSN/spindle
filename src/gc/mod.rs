@@ -16,7 +16,10 @@
 //! - G アップロード: 捨てた・壊れたステージング、`garbage` の古い展開世代を消し、放置したものを
 //!   破棄扱いにする（[`upload`]。SPEC §7.12「GC」）
 //!
-//! 実行順は A → B → E(行) を 1 トランザクション → C → D → E(dir) → F → G。ファイル削除は 1 件ずつ、
+//! - H Mac の取り込みの受信記録: 公開した件が Inbox から消えた・受信途中のまま放置された・壊れた
+//!   `.spindle-macrip-<rip_id>/` を期限の後に消し、放置したものを破棄扱いにする（[`macrip`]。計画 5）
+//!
+//! 実行順は A → B → E(行) を 1 トランザクション → C → D → E(dir) → F → G → H。ファイル削除は 1 件ずつ、
 //! 失敗はログして続行し、最後に区分ごとの件数・バイト数を出す
 
 use std::collections::HashSet;
@@ -30,7 +33,12 @@ use crate::domain::relpath::{canonical_key, RelPath};
 use crate::fsroot::{FileKind, FsError, RootDir, Stat, TMP_PREFIX};
 use crate::media::artwork::ArtworkStore;
 
+pub mod macrip;
 pub mod upload;
+pub use macrip::{
+    apply_macrip, execute_macrips, plan_macrips, GcMacRips, MacRipBasis, MacRipGcReason,
+    MacRipOutcome, PlannedMacRip,
+};
 pub use upload::{execute_uploads, GcUploads, PlannedUpload, UploadBasis, UploadGcReason};
 
 /// Derived の孤児として消すまでの猶予（in-flight の書き込みと手作業で置いた実体の保護）
@@ -46,6 +54,8 @@ pub struct GcRoots {
     pub inbox: Option<Arc<RootDir>>,
     /// アップロードの鍵と `[upload]`（無ければ、または `inbox` が無ければ G 区分を飛ばす）
     pub uploads: Option<GcUploads>,
+    /// Mac の取り込みの鍵と `[upload]`（無ければ、または `inbox` が無ければ H 区分を飛ばす）
+    pub macrips: Option<GcMacRips>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -58,6 +68,8 @@ pub enum GcError {
     Cancelled,
     #[error("ブロッキングタスクが異常終了: {0}")]
     Join(#[from] tokio::task::JoinError),
+    #[error("Mac の取り込みの受信記録: {0}")]
+    MacRip(#[from] crate::import::macrip::MacRipError),
 }
 
 // ---------------------------------------------------------------- 計画
@@ -126,6 +138,8 @@ pub struct Plan {
     pub inbox: Vec<PlannedInbox>,
     /// アップロードのステージング（G）
     pub uploads: Vec<PlannedUpload>,
+    /// Mac の取り込みの受信記録（H）
+    pub macrips: Vec<PlannedMacRip>,
 }
 
 /// 消すものを決める（読み取りのみ）。`retention_secs` は `[gc].retention_days` を秒にしたもの
@@ -257,6 +271,20 @@ pub async fn plan(
         _ => Vec::new(),
     };
 
+    // H。一覧できなければ警告して空（他の区分は続ける）
+    let macrips = match (&roots.inbox, &roots.macrips) {
+        (Some(inbox), Some(m)) => {
+            let (inbox, cfg) = (Arc::clone(inbox), m.cfg.clone());
+            tokio::task::spawn_blocking(move || macrip::plan_with_cutoff(&inbox, &cfg, cutoff, now))
+                .await?
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "Mac の取り込みの受信記録を一覧できないので飛ばす");
+                    Vec::new()
+                })
+        }
+        _ => Vec::new(),
+    };
+
     Ok(Plan {
         now,
         cutoff,
@@ -269,6 +297,7 @@ pub async fn plan(
         artwork_dirs,
         inbox,
         uploads,
+        macrips,
     })
 }
 
@@ -412,6 +441,7 @@ pub struct Summary {
     pub artwork_dirs: Counts,
     pub inbox: Counts,
     pub uploads: Counts,
+    pub macrips: Counts,
 }
 
 impl Summary {
@@ -424,6 +454,7 @@ impl Summary {
             + self.artwork_dirs.deleted
             + self.inbox.deleted
             + self.uploads.deleted
+            + self.macrips.deleted
     }
 
     pub fn total_bytes(&self) -> u64 {
@@ -432,6 +463,7 @@ impl Summary {
             + self.artwork_dirs.bytes
             + self.inbox.bytes
             + self.uploads.bytes
+            + self.macrips.bytes
     }
 }
 
@@ -835,8 +867,25 @@ pub async fn execute_all(
             ..Counts::default()
         },
     };
+    summary.macrips = execute_macrips_or_skip(roots, plan, token).await?;
     log_summary(&summary);
     Ok(summary)
+}
+
+/// H を実行する（`macrips` が無ければ全部を見送りに数える）
+pub async fn execute_macrips_or_skip(
+    roots: &GcRoots,
+    plan: &Plan,
+    token: &CancellationToken,
+) -> Result<Counts, GcError> {
+    match &roots.macrips {
+        Some(m) => execute_macrips(roots, &m.locks, plan, token).await,
+        None => Ok(Counts {
+            planned: plan.macrips.len(),
+            skipped: plan.macrips.len(),
+            ..Counts::default()
+        }),
+    }
 }
 
 /// 削除件数のログ（必須。D-56）
@@ -856,6 +905,9 @@ pub fn log_summary(s: &Summary) {
         uploads = s.uploads.deleted,
         uploads_bytes = s.uploads.bytes,
         uploads_marked = s.uploads.marked,
+        macrips = s.macrips.deleted,
+        macrips_bytes = s.macrips.bytes,
+        macrips_marked = s.macrips.marked,
         skipped = s.tracks.skipped
             + s.albums.skipped
             + s.archived.skipped
@@ -863,12 +915,14 @@ pub fn log_summary(s: &Summary) {
             + s.artwork_rows.skipped
             + s.artwork_dirs.skipped
             + s.inbox.skipped
-            + s.uploads.skipped,
+            + s.uploads.skipped
+            + s.macrips.skipped,
         failed = s.archived.failed
             + s.derived.failed
             + s.artwork_dirs.failed
             + s.inbox.failed
-            + s.uploads.failed,
+            + s.uploads.failed
+            + s.macrips.failed,
         "GC を実行した"
     );
 }
@@ -965,6 +1019,8 @@ pub struct Preview {
     pub inbox: PreviewSection,
     /// アップロードのステージング（放置の破棄扱いも 1 件に数える。bytes は消す見込み）
     pub uploads: PreviewSection,
+    /// Mac の取り込みの受信記録（印だけの破棄扱い・消す予定への出し入れも 1 件に数える。bytes は消す見込み）
+    pub macrips: PreviewSection,
     /// 掃除するジョブ行の数（P4-18）
     pub jobs: PreviewJobs,
     /// 掃除する終端の同期計画の数（P5-6）
@@ -1020,6 +1076,11 @@ impl Preview {
                 &plan.uploads,
                 plan.uploads.iter().map(|u| u.bytes).sum(),
                 PlannedUpload::label,
+            ),
+            macrips: section(
+                &plan.macrips,
+                plan.macrips.iter().map(|m| m.bytes).sum(),
+                PlannedMacRip::label,
             ),
             jobs: PreviewJobs::default(),
             plans: 0,

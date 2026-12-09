@@ -24,12 +24,9 @@
 //! 消してから作り直す
 
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
-use md5::{Digest as _, Md5};
 use tokio_util::sync::CancellationToken;
 
 use super::device::DiscIds;
@@ -46,12 +43,11 @@ use crate::fsroot::{FileKind, FsError, RootDir};
 use crate::import::placement::{place_one, PlacementError};
 use crate::import::sidecar::{RipEntry, Sidecar, SidecarError};
 use crate::jobs::handlers::inbox::new_inbox_job;
-use crate::jobs::process::{ExternalCommand, PathStyle, ProcessError};
+use crate::jobs::process::ProcessError;
 use crate::jobs::{Jobs, TempGuard};
 use crate::media::fingerprint::flac_streaminfo_md5;
+use spindle_cd::encode::{encode_raw_track, verify_streaminfo_md5, EncodeError, RawEncode};
 
-/// 1 トラックのエンコードのタイムアウト
-const ENCODE_TIMEOUT: Duration = Duration::from_secs(1800);
 /// tmp のエンコード出力の前置き
 const TMP_PREFIX: &str = "spindle-rip-";
 /// 公開先の親（Inbox 相対）
@@ -140,33 +136,7 @@ impl From<PlacementError> for PlaceError {
 
 // ---------------------------------------------------------------- MD5
 
-/// トラックごとの PCM の MD5（STREAMINFO と同じ LE インターリーブのバイト列の MD5）。
-/// ファイル長が `total_samples × 4` でなければ `InvalidData`
-pub fn pcm_md5s(pcm: &Path, layout: &TrackLayout) -> std::io::Result<Vec<[u8; 16]>> {
-    let mut f = File::open(pcm)?;
-    let expected = layout.total_samples() * 4;
-    let actual = f.metadata()?.len();
-    if actual != expected {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("PCM の長さが TOC と合わない: 期待 {expected}、実際 {actual}"),
-        ));
-    }
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut out = Vec::with_capacity(layout.track_count());
-    for &n in layout.lengths() {
-        let mut remaining = n * 4;
-        let mut h = Md5::new();
-        while remaining > 0 {
-            let want = (buf.len() as u64).min(remaining) as usize;
-            f.read_exact(&mut buf[..want])?;
-            h.update(&buf[..want]);
-            remaining -= want as u64;
-        }
-        out.push(<[u8; 16]>::from(h.finalize()));
-    }
-    Ok(out)
-}
+pub use spindle_cd::encode::pcm_md5s;
 
 // ---------------------------------------------------------------- 名前
 
@@ -207,13 +177,7 @@ fn staging_dir(toc: &Toc) -> Result<RelPath, PlaceError> {
         .map_err(|e| PlaceError::Conflict(format!("組み立て用のディレクトリ名を作れない: {e}")))
 }
 
-/// 音声トラック順のファイル名（`NN.flac`。TOC の番号）。名前での対応付けの鍵になるので、承認で
-/// 変わる値（タイトル）を入れない
-pub fn track_file_names(toc: &Toc) -> Vec<String> {
-    toc.audio_tracks()
-        .map(|t| format!("{:02}.flac", t.number))
-        .collect()
-}
+pub use spindle_cd::encode::track_file_names;
 
 // ---------------------------------------------------------------- エンコード
 
@@ -238,7 +202,6 @@ pub async fn encode_tracks(
     token: &CancellationToken,
 ) -> Result<Vec<TempGuard>, PlaceError> {
     std::fs::create_dir_all(&env.tmp_dir)?;
-    let level = format!("-{}", env.compression.min(8));
     let mut out = Vec::with_capacity(layout.track_count());
     let mut skip: u64 = 0;
     for (i, &len) in layout.lengths().iter().enumerate() {
@@ -247,31 +210,26 @@ pub async fn encode_tracks(
         }
         let until = skip + len;
         let guard = TempGuard::new(tmp_path(&env.tmp_dir, "flac")?);
-        ExternalCommand::new(&env.flac)
-            .path_style(PathStyle::DoubleDash)
-            .args([
-                level.as_str(),
-                "--verify",
-                "--silent",
-                "--force-raw-format",
-                "--endian=little",
-                "--sign=signed",
-                "--channels=2",
-                "--bps=16",
-                "--sample-rate=44100",
-            ])
-            .arg(format!("--skip={skip}"))
-            .arg(format!("--until={until}"))
-            .arg("-o")
-            .arg(guard.path())
-            .path_arg(pcm)
-            .timeout(ENCODE_TIMEOUT)
-            .run(token)
-            .await
-            .map_err(|e| match e {
-                ProcessError::Cancelled => PlaceError::Cancelled,
-                other => PlaceError::Encode(other),
-            })?;
+        encode_raw_track(
+            RawEncode {
+                flac: &env.flac,
+                compression: env.compression,
+                pcm,
+                skip,
+                until,
+                out: guard.path(),
+            },
+            token,
+        )
+        .await
+        .map_err(|e| match e {
+            EncodeError::Cancelled => PlaceError::Cancelled,
+            EncodeError::Process(p) => PlaceError::Encode(p),
+            EncodeError::Io(e) => PlaceError::Io(e),
+            EncodeError::Md5Mismatch => PlaceError::Md5Mismatch {
+                number: meta.tracks.get(i).map(|t| t.number).unwrap_or(0),
+            },
+        })?;
         skip = until;
         let path = guard.path().to_path_buf();
         let tags = TransferTags {
@@ -282,10 +240,12 @@ pub async fn encode_tracks(
         let number = meta.tracks.get(i).map(|t| t.number).unwrap_or(0);
         tokio::task::spawn_blocking(move || -> Result<(), PlaceError> {
             let mut f = File::options().read(true).write(true).open(&path)?;
-            let md5 =
-                flac_streaminfo_md5(&mut f).map_err(|e| std::io::Error::other(e.to_string()))?;
-            if md5.is_none() || md5 != expected {
-                return Err(PlaceError::Md5Mismatch { number });
+            match expected {
+                Some(e) => verify_streaminfo_md5(&path, e).map_err(|err| match err {
+                    EncodeError::Io(e) => PlaceError::Io(e),
+                    _ => PlaceError::Md5Mismatch { number },
+                })?,
+                None => return Err(PlaceError::Md5Mismatch { number }),
             }
             write_flac_tags(&mut f, &tags)?;
             f.sync_all()?;

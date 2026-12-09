@@ -3,13 +3,14 @@
 //! （検証して approved にし、inbox ジョブを投入）、`/reject`、`/reopen`、`/discard`・`/undiscard`
 //! （却下した件の破棄待ちとその取り消し。消すのは GC。D-90）
 
-use axum::extract::{Path, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::cd::riplog::{is_companion_name, is_rip_text_name};
+use crate::cd::riplog::{is_companion_name, is_rip_text_name, RipOrigin};
 use crate::db::inbox::{self as dbinbox, FileRow, Item, ItemState};
 use crate::db::now_epoch;
 use crate::db::scans;
@@ -19,6 +20,7 @@ use crate::fsroot::{FileKind, RootDir};
 use crate::import::inbox::{
     destination, embedded_picture, propose, Destination, InboxDraft, RipLookup, SameTitle,
 };
+use crate::import::macrip::{transition_with_rejection, MacRipError};
 use crate::import::sidecar::{FileEntry, Sidecar, UploadEntry};
 use crate::jobs::handlers::inbox::new_inbox_job;
 use crate::jobs::handlers::inbox_rejudge::{new_inbox_rejudge_job, rejudge_active};
@@ -57,6 +59,30 @@ pub struct ItemView {
     pub upload: Option<UploadEntry>,
     /// 件のディレクトリ直下の同梱ファイル（ブックレット PDF・画像・吸い出しの記録）。承認でアルバムのフォルダへ一緒に移る
     pub companions: Vec<String>,
+    /// Mac で取り込んで送った件の出どころと下書きの版（計画 5。承認画面の「Mac で取り込み」と承認の版）
+    pub mac_rip: Option<MacRipView>,
+}
+
+/// Mac から送った件（サイドカーの `rip.report.origin` と `mac`）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MacRipView {
+    pub host: String,
+    pub drive: Option<String>,
+    /// 実効の下書きの版（`approve?draft_rev=` に渡す）
+    pub draft_rev: u64,
+}
+
+impl MacRipView {
+    fn of(s: &Sidecar) -> Option<Self> {
+        let mac = s.mac.as_ref()?;
+        match s.rip.as_ref()?.report.origin.as_ref()? {
+            RipOrigin::Mac { host, drive } => Some(Self {
+                host: host.clone(),
+                drive: drive.clone(),
+                draft_rev: mac.draft_rev,
+            }),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -177,6 +203,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Response, ApiError> {
         ));
     };
     let layout = state.config.layout.clone();
+    let after_propose = state.macrip.as_ref().and_then(|m| m.after_propose.clone());
     // 段の表示だけに使う（少し古くてよい）
     let snap = state.db.device_snapshot_for_display().await?;
     let (items, subscriptions) = state
@@ -195,6 +222,9 @@ pub async fn list(State(state): State<AppState>) -> Result<Response, ApiError> {
                     Ok(p) => p,
                     Err(e) => return Ok(Err(e.to_string())),
                 };
+                if let Some(hook) = &after_propose {
+                    hook();
+                }
                 let mut same = p.same_titles.into_iter();
                 let tracks = files
                     .into_iter()
@@ -215,10 +245,9 @@ pub async fn list(State(state): State<AppState>) -> Result<Response, ApiError> {
                     None
                 };
                 let rip_files = rip_files(&inbox, &item.rel_dir);
-                let upload = RelPath::parse(&item.rel_dir)
-                    .ok()
-                    .and_then(|d| Sidecar::read(&inbox, &d).ok().flatten())
-                    .and_then(|s| s.upload);
+                // 提案と同じ 1 回の読みから（読み直すと Mac の更新が間に入り、版と中身が食い違う）
+                let mac_rip = p.sidecar.as_ref().and_then(MacRipView::of);
+                let upload = p.sidecar.and_then(|s| s.upload);
                 let companions = companions(&inbox, &item.rel_dir);
                 out.push(ItemView {
                     item,
@@ -231,6 +260,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Response, ApiError> {
                     rip_files,
                     upload,
                     companions,
+                    mac_rip,
                 });
             }
             // 件が参照する購読だけ（購読の表は小さいので 1 回で読んで絞る。件ごとに引かない）
@@ -282,14 +312,65 @@ pub async fn scan(State(state): State<AppState>) -> Result<Response, ApiError> {
     })
 }
 
+/// `POST /api/inbox/{id}/approve?draft_rev=N` の問い合わせ（N は承認画面が下書きを作った時点の Mac の下書きの版）
+#[derive(Debug, Default, Deserialize)]
+pub struct ApproveQuery {
+    #[serde(default)]
+    pub draft_rev: Option<u64>,
+}
+
+/// 承認の 409 `draft_conflict` の文言
+pub const DRAFT_CONFLICT_MESSAGE: &str =
+    "Mac から新しい下書きが届きました。画面を読み込み直してから承認してください";
+
+/// 承認のときに読んだ件のサイドカーの Mac の下書きの版
+enum MacRev {
+    /// 読めて、Mac から送った件でない（サイドカーが無い・`mac` が無い）
+    None,
+    /// Mac から送った件の今の版
+    Rev(u64),
+    /// サイドカーが読めない（壊れている）
+    Unreadable,
+}
+
+fn mac_draft_rev(inbox: &RootDir, rel_dir: &str) -> MacRev {
+    let Some(dir) = RelPath::parse(rel_dir).ok().filter(|_| !rel_dir.is_empty()) else {
+        return MacRev::None;
+    };
+    match Sidecar::read(inbox, &dir) {
+        Ok(s) => match s.and_then(|s| s.mac) {
+            Some(m) => MacRev::Rev(m.draft_rev),
+            None => MacRev::None,
+        },
+        Err(e) => {
+            tracing::warn!(dir = %rel_dir, error = %e, "承認の版の確認でサイドカーを読めない");
+            MacRev::Unreadable
+        }
+    }
+}
+
 pub async fn approve(
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    q: Result<Query<ApproveQuery>, QueryRejection>,
     Json(draft): Json<InboxDraft>,
 ) -> Result<Response, ApiError> {
-    if let Some(r) = unavailable(&state) {
-        return Ok(r);
-    }
+    let q = match q {
+        Ok(Query(q)) => q,
+        Err(e) => {
+            return Ok(error_response_with_message(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                e.body_text(),
+            ))
+        }
+    };
+    let Some(inbox) = state.inbox.clone() else {
+        return Ok(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "inbox_unavailable",
+        ));
+    };
     let value = serde_json::to_value(&draft)
         .map_err(|e| ApiError::Internal(format!("下書きを JSON にできない: {e}")))?;
     let layout = state.config.layout.clone();
@@ -307,6 +388,15 @@ pub async fn approve(
             }
             if !matches!(item.state, ItemState::Pending | ItemState::Failed) {
                 return Ok(Approve::State);
+            }
+            // Mac から送った件は、画面が見ていた版が今の版であること（D-125）。Mac の下書きの更新は
+            // 同じ書き込みのコネクションのトランザクションの中でサイドカーを書くので、この読みとは行き違わない
+            // 読めないサイドカー: 版を付けた承認（Mac の件を見ていた画面）は確かめられないので止める。版の無い承認は
+            // 他の経路の件と同じく止めない
+            match mac_draft_rev(&inbox, &item.rel_dir) {
+                MacRev::Rev(rev) if q.draft_rev != Some(rev) => return Ok(Approve::DraftConflict),
+                MacRev::Unreadable if q.draft_rev.is_some() => return Ok(Approve::DraftConflict),
+                _ => {}
             }
             let files = dbinbox::files(c, id)?;
             let names: Vec<String> = files.iter().map(|f| f.rel_path.clone()).collect();
@@ -352,6 +442,13 @@ pub async fn approve(
         Approve::NotFound => return Ok(error_response(StatusCode::NOT_FOUND, "not_found")),
         Approve::State => return Ok(error_response(StatusCode::CONFLICT, "state")),
         Approve::Rejudging => return Ok(rejudging("承認")),
+        Approve::DraftConflict => {
+            return Ok(error_response_with_message(
+                StatusCode::CONFLICT,
+                "draft_conflict",
+                DRAFT_CONFLICT_MESSAGE,
+            ))
+        }
         Approve::Bad(msg) => {
             return Ok(error_response_with_message(
                 StatusCode::BAD_REQUEST,
@@ -417,6 +514,8 @@ enum Approve {
     State,
     /// 件の再判定ジョブが queued / running
     Rejudging,
+    /// Mac の下書きの版が承認画面の版と違う（無い）
+    DraftConflict,
     Bad(String),
     Ok,
 }
@@ -487,6 +586,78 @@ enum Transition {
     NotFound,
 }
 
+/// 件が Mac の取り込み（サイドカーに `mac` がある）なら、その rip_id と世代。受け口が無い・件が無いなら `None`。
+/// 今の状態では遷移しない件でも返す（遷移してよいかは鍵の中の CAS が決める。鍵の前の状態で絞ると、
+/// 鍵の外の CAS が鍵の中の却下と行き違う）
+async fn mac_rip_of(state: &AppState, id: i64) -> Result<Option<(String, u32)>, ApiError> {
+    let (Some(_), Some(inbox)) = (state.macrip.as_ref(), state.inbox.clone()) else {
+        return Ok(None);
+    };
+    // 鍵の前に読むのは件の rel_dir とサイドカーの mac（rip_id と世代）だけ。どちらも公開で決まり、件の
+    // 状態遷移では変わらない（mac を持たない件が後から持つことも無い）ので、鍵の前に読んでも行き違わない
+    let Some(item) = state.db.read(move |c| dbinbox::get(c, id)).await? else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || {
+        let dir = RelPath::parse(&item.rel_dir).ok()?;
+        match Sidecar::read(&inbox, &dir) {
+            Ok(s) => s.and_then(|s| s.mac).map(|m| (m.rip_id, m.generation)),
+            Err(e) => {
+                tracing::warn!(dir = %item.rel_dir, error = %e, "件のサイドカーを読めない（受信記録には触れない）");
+                None
+            }
+        }
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("サイドカーの読み込みが異常終了: {e}")))
+}
+
+/// 件が Mac の取り込みなら、DB の遷移 `cas` を rip_id の鍵の中で受信記録の却下の記録と決まった順序で行う
+/// （[`transition_with_rejection`]。`rejected` は却下・破棄の要求、偽は再開）。そうでなければ `cas` だけを行う
+async fn with_mac_record<T, F, Fut>(
+    state: &AppState,
+    mac: Option<(String, u32)>,
+    rejected: bool,
+    moved: fn(&T) -> bool,
+    cas: F,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, crate::db::DbError>>,
+{
+    let (Some((rip_id, generation)), Some(mr), Some(inbox)) =
+        (mac, state.macrip.clone(), state.inbox.clone())
+    else {
+        return Ok(cas().await?);
+    };
+    if let Some(hook) = &mr.before_lock {
+        hook();
+    }
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        transition_with_rejection(
+            &inbox,
+            &mr.locks,
+            &rip_id,
+            generation,
+            rejected,
+            now_epoch(),
+            || {
+                let out = handle.block_on(cas())?;
+                let m = moved(&out);
+                Ok((out, m))
+            },
+        )
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("却下の記録が異常終了: {e}")))?
+    .map_err(|e| match e {
+        MacRipError::Db(e) => ApiError::Db(*e),
+        e => ApiError::Internal(format!("受信記録に却下を記録できない: {e}")),
+    })
+}
+
 async fn transition(
     state: &AppState,
     id: i64,
@@ -497,13 +668,24 @@ async fn transition(
     if let Some(r) = unavailable(state) {
         return Ok(r);
     }
+    // Mac の取り込みの件の却下・再開は受信記録にも残す（件と rip_id を知るための読みは鍵の前でよい。
+    // 遷移そのものは鍵の中の CAS。CAS が外れたら却下は記録せず、再開は消した rejected_at を戻す）
+    let record = match to {
+        ItemState::Rejected => Some(true),
+        ItemState::Pending => Some(false),
+        _ => None,
+    };
+    let mac = match record {
+        Some(_) => mac_rip_of(state, id).await?,
+        None => None,
+    };
     // 遷移は CAS（今の状態が `from` のどれかのときだけ）。外れたら 404 か 409 を状態で分ける。
     // 件の再判定が queued / running なら動かさない（同じトランザクションで見るので投入と競合しない）
     let from = from.to_vec();
     let ytmusic = state.config.ytmusic.enabled;
-    let moved = state
-        .db
-        .transaction(move |c| {
+    let db = state.db.clone();
+    let cas = move || async move {
+        db.transaction(move |c| {
             if dbinbox::get(c, id)?.is_none() {
                 return Ok(Transition::NotFound);
             }
@@ -518,7 +700,16 @@ async fn transition(
                 },
             )
         })
-        .await?;
+        .await
+    };
+    let moved = with_mac_record(
+        state,
+        mac,
+        record.unwrap_or(false),
+        |t: &Transition| matches!(t, Transition::Done),
+        cas,
+    )
+    .await?;
     Ok(match moved {
         Transition::Done => StatusCode::NO_CONTENT.into_response(),
         Transition::State => error_response(StatusCode::CONFLICT, "state"),
@@ -576,9 +767,16 @@ async fn discard_cas(state: &AppState, id: i64, request: bool) -> Result<Respons
     if let Some(r) = unavailable(state) {
         return Ok(r);
     }
-    let moved = state
-        .db
-        .transaction(move |c| {
+    // 破棄の要求は Mac の取り込みの件なら受信記録にも却下を残す（遷移の後）。破棄の取り消しは行を rejected に
+    // 戻すだけなので受信記録に触れない（rejected_at を消すと「最後に確定した操作が却下 ⇔ rejected_at」が崩れる）
+    let mac = if request {
+        mac_rip_of(state, id).await?
+    } else {
+        None
+    };
+    let db = state.db.clone();
+    let cas = move || async move {
+        db.transaction(move |c| {
             let done = if request {
                 dbinbox::request_discard(c, id, now_epoch())?
             } else {
@@ -589,7 +787,9 @@ async fn discard_cas(state: &AppState, id: i64, request: bool) -> Result<Respons
             }
             Ok(dbinbox::get(c, id)?.map(|_| false))
         })
-        .await?;
+        .await
+    };
+    let moved = with_mac_record(state, mac, true, |m: &Option<bool>| *m == Some(true), cas).await?;
     Ok(match moved {
         Some(true) => StatusCode::NO_CONTENT.into_response(),
         Some(false) => error_response(StatusCode::CONFLICT, "state"),

@@ -1,4 +1,3 @@
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -71,8 +70,7 @@ fn login_stop_names_the_command() {
 /// 偽の cloudflared（#!/bin/sh スクリプト）を置く
 fn fake(dir: &Path, body: &str) -> std::path::PathBuf {
     let p = dir.join("cloudflared");
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&p, &format!("#!/bin/sh\n{body}\n"));
     p
 }
 
@@ -143,4 +141,23 @@ fn login_failure_redacts_token_in_stderr() {
     assert!(!msg.contains("SECRETVALUE"), "{msg}");
     assert!(msg.contains("token=<伏せ字>"), "{msg}");
     assert!(msg.contains("&a=b"), "{msg}");
+}
+
+/// 実行するスクリプトを子のプロセス（sh）に書かせる。試験は並列に走るので、このプロセスが書き込みの fd を
+/// 持っている間に別の試験が fork すると、その子が exec するまでの間こちらの exec が ETXTBSY で落ちる
+fn write_executable(path: &std::path::Path, content: &str) {
+    use std::io::Write;
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(content.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success(), "{}", path.display());
 }

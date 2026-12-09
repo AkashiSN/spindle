@@ -12,6 +12,12 @@ pub mod crctable;
 pub mod ctdb;
 pub mod device;
 pub mod driveoffsets;
+pub mod encode;
+pub mod endpoints;
+#[cfg(feature = "fake")]
+pub mod fake;
+pub mod flacinfo;
+pub mod lookupapi;
 pub mod macdrive;
 pub mod metadata;
 pub mod musicbrainz;
@@ -22,9 +28,12 @@ pub mod record;
 pub mod repair;
 pub mod rip;
 pub mod riplog;
+pub mod sendproto;
+pub mod sidecar;
 pub mod temp;
 pub mod time;
 pub mod toc;
+pub mod verdict;
 pub mod verify;
 
 use std::net::SocketAddr;

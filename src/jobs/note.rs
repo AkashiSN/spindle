@@ -25,14 +25,20 @@ pub fn human_bytes(n: u64) -> String {
 /// `downloads` は消した期限切れのダウンロードの（件数, バイト数）
 pub fn gc_note(s: &Summary, jobs: (usize, usize), plans: usize, downloads: (usize, u64)) -> String {
     let total = s.total_deleted();
-    if total == 0 && s.uploads.marked == 0 && jobs == (0, 0) && plans == 0 && downloads.0 == 0 {
+    if total == 0
+        && s.uploads.marked == 0
+        && s.macrips.marked == 0
+        && jobs == (0, 0)
+        && plans == 0
+        && downloads.0 == 0
+    {
         return "消すものは無かった".to_owned();
     }
     let mut lines = vec![format!(
         "{total} 件・{} を削除",
         human_bytes(s.total_bytes())
     )];
-    let rows: [(&str, &crate::gc::Counts, bool); 8] = [
+    let rows: [(&str, &crate::gc::Counts, bool); 9] = [
         ("欠落トラック", &s.tracks, false),
         ("空のアルバム", &s.albums, false),
         ("退避ファイル", &s.archived, true),
@@ -41,6 +47,7 @@ pub fn gc_note(s: &Summary, jobs: (usize, usize), plans: usize, downloads: (usiz
         ("サムネイル", &s.artwork_dirs, true),
         ("Inbox", &s.inbox, true),
         ("アップロード", &s.uploads, true),
+        ("Mac の取り込みの受信記録", &s.macrips, true),
     ];
     let (mut skipped, mut failed) = (0, 0);
     for (label, c, bytes) in rows {
@@ -59,6 +66,12 @@ pub fn gc_note(s: &Summary, jobs: (usize, usize), plans: usize, downloads: (usiz
         lines.push(format!(
             "放置したアップロードを破棄扱い {}",
             s.uploads.marked
+        ));
+    }
+    if s.macrips.marked > 0 {
+        lines.push(format!(
+            "Mac の取り込みの受信記録に印 {}（放置の破棄扱い・消す予定への出し入れ）",
+            s.macrips.marked
         ));
     }
     if skipped + failed > 0 {

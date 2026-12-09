@@ -406,6 +406,15 @@ mod linux {
             rustix::fs::fsync(&dir)?;
             Ok(())
         }
+
+        /// tmp を対象へ置き換える rename だけを行う（親ディレクトリの fsync はしない）。呼び出し側が
+        /// 続けて [`Self::fsync_dir`] で永続化を確かめる（rename と fsync の間の失敗を区別したい受信記録用）
+        pub fn rename_replace(&self, tmp: &RelPath, dst: &RelPath) -> Result<(), FsError> {
+            let from_dir = self.open_parent(tmp)?;
+            let to_dir = self.open_parent(dst)?;
+            rustix::fs::renameat(&from_dir, tmp.file_name(), &to_dir, dst.file_name())?;
+            Ok(())
+        }
     }
 
     /// 開いた FD の stat（事前条件の確認は open した FD に対して行う。SPEC §7.5）
@@ -572,6 +581,10 @@ mod stub {
         }
 
         pub fn replace_file(&self, _tmp: &RelPath, _dst: &RelPath) -> Result<(), FsError> {
+            Err(FsError::Openat2Unsupported)
+        }
+
+        pub fn rename_replace(&self, _tmp: &RelPath, _dst: &RelPath) -> Result<(), FsError> {
             Err(FsError::Openat2Unsupported)
         }
     }

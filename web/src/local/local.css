@@ -25,6 +25,13 @@
   --button-hover: #f3f4f6;
   --backdrop: rgba(0, 0, 0, 0.3);
   --shadow: rgba(0, 0, 0, 0.2);
+  --ok: #15803d;
+  --ok-bg: #f0fdf4;
+  --warn: #b45309;
+  --warn-bg: #fffbeb;
+  --edited: #fef9c3;
+  --badge-bg: #eef0f3;
+  --badge-fg: #374151;
   color-scheme: light;
 }
 
@@ -50,6 +57,13 @@
     --button-hover: #2c3039;
     --backdrop: rgba(0, 0, 0, 0.55);
     --shadow: rgba(0, 0, 0, 0.6);
+    --ok: #4ade80;
+    --ok-bg: #12251a;
+    --warn: #fbbf24;
+    --warn-bg: #2a2110;
+    --edited: #3a3412;
+    --badge-bg: #2c3039;
+    --badge-fg: #d1d5db;
     color-scheme: dark;
   }
 }
@@ -395,4 +409,576 @@ button:disabled {
 .dialog .primary:hover:not(:disabled) {
   background: var(--band);
   filter: brightness(1.1);
+}
+
+/* ------------------------------------------------------------ CD 取り込み（左・真ん中・帯の下） */
+
+/* 共有部品（CdCandidates・Hint）が使う汎用の class */
+.muted {
+  color: var(--muted);
+}
+.small {
+  font-size: 12px;
+}
+.error {
+  color: var(--error);
+}
+.spacer {
+  flex: 1;
+}
+.op-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0;
+}
+.badge {
+  display: inline-block;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 11px;
+  line-height: 16px;
+  background: var(--badge-bg);
+  color: var(--badge-fg);
+}
+.badge.muted {
+  color: var(--muted);
+}
+.hint {
+  position: relative;
+  display: inline-block;
+  color: var(--muted);
+  cursor: help;
+  line-height: 1;
+}
+.hint-tip {
+  display: none;
+  position: absolute;
+  left: 0;
+  top: calc(100% + 6px);
+  z-index: 20;
+  width: max-content;
+  max-width: min(360px, calc(100vw - 32px));
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 4px 12px var(--shadow);
+  font-size: 12px;
+  font-weight: normal;
+  line-height: 1.5;
+  white-space: normal;
+}
+.hint:hover .hint-tip,
+.hint:focus .hint-tip,
+.hint:focus-within .hint-tip {
+  display: block;
+}
+.cd-candidates {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 360px;
+  overflow-y: auto;
+}
+.cd-candidates li {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--row-border);
+}
+.cd-candidates label {
+  cursor: pointer;
+}
+.cd-candidates .badge {
+  margin-left: 8px;
+}
+.cd-candidates a {
+  margin-left: 6px;
+}
+.cd-candidates-row {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+.cd-cover {
+  width: 140px;
+  height: 140px;
+  object-fit: contain;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-alt);
+}
+.cd-cover.empty {
+  display: block;
+}
+.cd-other {
+  margin: 8px 0;
+}
+.cd-catno-mismatch {
+  color: var(--warn);
+}
+.cd-copy-scope {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 8px 6px;
+  margin: 8px 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+.cd-copy-scope legend {
+  padding: 0 4px;
+  color: var(--muted);
+}
+
+input[type='text'],
+textarea,
+select {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 3px 6px;
+}
+
+.message.warn,
+.warn {
+  color: var(--warn);
+}
+.message.error {
+  color: var(--error);
+}
+.message.pad {
+  padding: 6px 10px;
+}
+
+/* 帯の取り込み中の要約（押すとその盤を開く） */
+.band .rip-pill {
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+}
+.band .rip-pill:hover:not(:disabled) {
+  background: var(--band-pill);
+  filter: brightness(1.15);
+}
+
+/* 帯の下のドライブの様子 */
+.drive-line {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--list-border);
+  background: var(--list-bg);
+  font-size: 12px;
+}
+.drive-line button {
+  padding: 1px 8px;
+  font-size: 12px;
+}
+.drive-line code,
+.tool code {
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--badge-bg);
+  font-family: ui-monospace, Menlo, monospace;
+}
+
+/* 左の一覧 */
+.discs .sect {
+  margin-top: 10px;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--list-head);
+}
+.disc {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 2px 6px;
+  padding: 6px 10px;
+  cursor: pointer;
+  border-left: 3px solid transparent;
+}
+.disc:hover {
+  background: var(--hover);
+}
+.disc.selected {
+  background: var(--selected);
+  border-left-color: var(--band);
+}
+.disc input[type='checkbox'] {
+  margin: 2px 0 0;
+}
+.disc .dot {
+  color: var(--band);
+}
+.disc .body {
+  flex: 1;
+  min-width: 0;
+}
+.disc .progress,
+.disc .failed {
+  order: 3;
+  flex-basis: 100%;
+  font-size: 11px;
+  color: var(--muted);
+}
+.disc .failed {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--error);
+}
+.disc .failed button {
+  padding: 0 6px;
+  font-size: 11px;
+}
+.disc .name,
+.broken .name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.disc .meta,
+.broken .meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.disc .meta .artist {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.mark {
+  font-weight: 600;
+}
+.tone-ok {
+  color: var(--ok);
+}
+.tone-warn {
+  color: var(--warn);
+}
+.tone-bad {
+  color: var(--error);
+}
+.discs .send {
+  padding: 6px 10px;
+}
+.broken {
+  padding: 6px 10px;
+  color: var(--muted);
+}
+
+/* 真ん中 */
+.disc-pane section {
+  margin: 0 0 16px;
+}
+.other-rip {
+  display: block;
+  width: 100%;
+  margin-bottom: 8px;
+  padding: 3px 8px;
+  border-color: var(--list-border);
+  background: var(--list-bg);
+  font-size: 12px;
+  text-align: left;
+}
+.pane-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-bottom: 8px;
+}
+.pane-head h2 {
+  margin: 0;
+  font-size: 16px;
+  min-width: 0;
+}
+.pane-head h2 .sub {
+  margin-left: 8px;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.state {
+  padding: 1px 8px;
+  border-radius: 10px;
+  background: var(--badge-bg);
+  font-size: 11px;
+}
+.state-failed,
+.state-interrupted,
+.state-cancelled {
+  color: var(--error);
+}
+.verdict-box {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.verdict-box p {
+  margin: 0 0 6px;
+}
+.verdict-box .ripping {
+  color: var(--band);
+  font-weight: 600;
+}
+.headline {
+  font-size: 16px;
+  font-weight: 700;
+}
+.headline.tone-ok {
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: var(--ok-bg);
+}
+.headline.tone-warn {
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px dashed var(--warn);
+  background: var(--warn-bg);
+}
+.headline.tone-bad {
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: var(--error-bg);
+}
+.note {
+  color: var(--muted);
+  font-size: 11px;
+}
+table.checks,
+table.tracks {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 6px 0;
+  font-size: 12px;
+}
+table.checks th,
+table.tracks th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  padding: 2px 6px;
+}
+table.checks td,
+table.tracks td {
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--row-border);
+}
+table.checks tr.ng td {
+  color: var(--error);
+}
+.no,
+.dur {
+  width: 1%;
+  white-space: nowrap;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.sect-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.sect-head h3 {
+  margin: 0;
+  font-size: 13px;
+}
+.typed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.candidates .note {
+  margin: 4px 0;
+}
+
+/* 下書きのフォーム */
+table.kv {
+  border-collapse: collapse;
+  width: 100%;
+  max-width: 720px;
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+table.kv:focus,
+table.tracks:focus {
+  outline: 1px solid var(--border);
+}
+table.kv th {
+  width: 150px;
+  text-align: left;
+  font-weight: 500;
+  color: var(--muted);
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--row-border);
+}
+table.kv td {
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--row-border);
+}
+table.kv td.tools {
+  width: 1%;
+}
+table.kv tr {
+  cursor: default;
+}
+table.kv tr.selected,
+table.tracks tr.selected {
+  background: var(--hover);
+}
+table.kv tr.edited td,
+table.tracks td.edited {
+  background: var(--edited);
+}
+table.kv input,
+table.kv select,
+table.tracks input {
+  width: 100%;
+}
+table.tracks td.cell {
+  position: relative;
+}
+table.tracks td.cur {
+  outline: 1px solid var(--band);
+  outline-offset: -1px;
+}
+.find {
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  font-size: 11px;
+  visibility: hidden;
+}
+tr:hover .find,
+tr.selected .find {
+  visibility: visible;
+}
+table.tracks td.cell .find {
+  float: right;
+}
+.paste summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.paste p {
+  margin: 4px 0;
+  font-size: 12px;
+}
+.paste textarea {
+  width: 100%;
+  max-width: 720px;
+}
+.paste .row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0;
+}
+.paste .warnings {
+  margin: 4px 0;
+  padding-left: 18px;
+  color: var(--warn);
+  font-size: 12px;
+}
+
+/* ライブラリの「表記を写す」 */
+.library .copy-note {
+  color: var(--band);
+}
+.detail .copy-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.detail td.act {
+  width: 1%;
+  white-space: nowrap;
+}
+.copy {
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+/* 下書きの保存が弾かれた（ほかの画面が先に保存した） */
+.conflict {
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  background: var(--warn-bg);
+}
+.conflict p {
+  margin: 0 0 4px;
+}
+.conflict ul {
+  margin: 0 0 6px;
+  padding-left: 18px;
+  font-size: 12px;
+}
+.conflict .row {
+  display: flex;
+  gap: 8px;
+}
+
+/* 送信 */
+.band .send-pill {
+  font-weight: 600;
+}
+.discs .sect .select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.discs .sect .sect-hint {
+  margin-left: 6px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.disc .check-gap {
+  display: inline-block;
+  width: 13px;
+}
+.disc .send-line {
+  font-size: 11px;
+  color: var(--muted);
+}
+.disc .send-line.warn {
+  color: var(--warn);
+}
+.discs .send .message {
+  margin-top: 4px;
+  font-size: 11px;
+}
+.send-box .row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0;
+}
+.drive-line .small {
+  margin-left: 4px;
+  padding: 0 4px;
 }

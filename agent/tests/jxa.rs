@@ -1,7 +1,6 @@
 //! JXA の `Music` 実装の試験。osascript は偽の実行器・偽の実行ファイルで置き換え、Linux でも走る
 
 use std::cell::RefCell;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -203,8 +202,7 @@ fn serial() -> MutexGuard<'static, ()> {
 /// 偽の osascript（シェルスクリプト）を置き、実行ビットを付ける
 fn fake_program(dir: &Path, body: &str) -> PathBuf {
     let prog = dir.join("fake-osascript");
-    std::fs::write(&prog, body).unwrap();
-    std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&prog, body);
     prog
 }
 
@@ -295,4 +293,23 @@ fn add_refused_maps_to_music_error() {
     assert!(
         matches!(m.add(Path::new("/r/x.m4a")), Err(Error::Music(msg)) if msg.contains("追加しなかった"))
     );
+}
+
+/// 実行するスクリプトを子のプロセス（sh）に書かせる。試験は並列に走るので、このプロセスが書き込みの fd を
+/// 持っている間に別の試験が fork すると、その子が exec するまでの間こちらの exec が ETXTBSY で落ちる
+fn write_executable(path: &std::path::Path, content: &str) {
+    use std::io::Write;
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(content.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success(), "{}", path.display());
 }

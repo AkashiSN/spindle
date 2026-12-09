@@ -49,7 +49,11 @@ import {
   rejudgeWatchFinish,
   rejudgeWatchSettle,
   REJUDGE_SETTLE_TIMEOUT_MS,
-  refreshedDraft,
+  approveQuery,
+  heldStateFrom,
+  syncHeld,
+  type HeldState,
+  macRipLabel,
   sameTitleCount,
   stageText,
   stateLabel,
@@ -254,19 +258,14 @@ function ItemForm({
   // React の作法。App.tsx の settleFilterTotal と同じ）
   // 提案だけが変わった（走査の後に CD の表の画像が取れた等。D-91）ときは、人がまだ触っていなければ取り込む
   const fresh = useMemo(() => draftFrom(item), [item])
-  const [draft, setDraft] = useState<InboxDraft>(fresh)
-  const [base, setBase] = useState<InboxDraft>(fresh)
-  const [fileKey, setFileKey] = useState(() => filesKey(item))
   const currentKey = filesKey(item)
-  if (currentKey !== fileKey) {
-    setFileKey(currentKey)
-    setDraft(fresh)
-    setBase(fresh)
-  } else if (base !== fresh) {
-    const next = refreshedDraft(base, draft, fresh)
-    setBase(fresh)
-    if (next != null) setDraft(next)
-  }
+  const [heldState, setHeldState] = useState<HeldState>(() => heldStateFrom(item, currentKey))
+  const nextSync = syncHeld(heldState, item, currentKey)
+  if (nextSync !== heldState) setHeldState(nextSync)
+  const held = nextSync.held
+  const draft = held.draft
+  const setDraft = (u: InboxDraft | ((d: InboxDraft) => InboxDraft)) =>
+    setHeldState((s) => ({ ...s, held: { ...s.held, draft: typeof u === 'function' ? u(s.held.draft) : u } }))
   const [submitError, setSubmitError] = useState<string | null>(null)
 
   const names = useMemo(() => item.tracks.map((f) => f.rel_path), [item.tracks])
@@ -298,7 +297,7 @@ function ItemForm({
 
   const approve = async () => {
     setSubmitError(null)
-    const msg = await inbox.approve(item.id, draftForSubmit(draft))
+    const msg = await inbox.approve(item.id, draftForSubmit(draft), approveQuery(held))
     if (msg != null) setSubmitError(msg)
   }
 
@@ -379,6 +378,7 @@ function ItemForm({
             <dt>出どころ</dt>
             <dd>
               {source}
+              {macRipLabel(item.mac_rip) != null && ` · ${macRipLabel(item.mac_rip)}`}
               {item.upload != null &&
                 `（${formatDateTime(item.upload.uploaded_at)}、${item.upload.origins.join(', ')}）`}
             </dd>
@@ -488,7 +488,25 @@ function ItemForm({
             </code>
           </div>
         )}
-        {submitError != null && <p className="error">{submitError}</p>}
+        {submitError != null && (
+          <p className="error">
+            {submitError}
+            {item.mac_rip != null && (
+              <>
+                {' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSubmitError(null)
+                    setHeldState(heldStateFrom(item, currentKey))
+                  }}
+                >
+                  読み込み直す
+                </button>
+              </>
+            )}
+          </p>
+        )}
         <div className="op-row">
           {editable && (
             <button

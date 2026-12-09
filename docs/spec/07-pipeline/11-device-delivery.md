@@ -373,7 +373,7 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
   （`Origin` があれば完全一致、無ければ `Sec-Fetch-Site`）を通す。CORS は許可せず、全応答に `Referrer-Policy: no-referrer` と
   `frame-ancestors 'none'` を付ける。`ui` の多重起動は state の `ui.lock` で防ぐ
   - **見分け**: 上の帯を琥珀色（`#b45309`。サーバの青と別）にし、常に「Mac（ローカル）」「サーバではありません」と出す
-  - **画面構成**: 3 列。左「取り込んだ盤」と真ん中は CD 取り込みの段で中身を入れる（今は枠だけ）。右「ライブラリ」は畳め、
+  - **画面構成**: 3 列。左「取り込んだ盤」と真ん中は CD の取り込み（下の「Mac での CD 取り込み」）。右「ライブラリ」は畳め、
     起動時は開いている。開閉はブラウザの `localStorage` に覚える（オリジンごとなので、既定のポートを固定して起動をまたいで残す）。畳むと右端に細い帯が残る。再生はしない
   - **ライブラリ**: サーバの目録（`GET /api/agent/catalog`）の写しを state の `catalog.json` に、サムネイル（256px）を
     `thumbs/<sha256>.webp` に置く。取得は「ライブラリを更新」を押したときだけ（自動では取らない）。`If-None-Match` で
@@ -383,6 +383,130 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
     品番・JAN を NFKC + 小文字で比べ、品番と JAN は両側から英数字以外を除いて比べる）
   - **Cloudflare Access**: 更新で Access のログインを求められたら（409 `access_login`）、ダイアログの「Cloudflare にログイン」で
     `cloudflared access login <origin>` を走らせ（5 分で打ち切る）、済めば更新をやり直す。更新とログインは同時にそれぞれ 1 つまで
+- **Mac での CD 取り込み**（[D-123](../../decisions/D-123.md)。送信は [D-124](../../decisions/D-124.md)、下書きの版は [D-125](../../decisions/D-125.md)。ドライブは [D-122](../../decisions/D-122.md)、共通部分は [D-120](../../decisions/D-120.md)）:
+  `spindle-agent ui` を開いた Mac に USB ドライブで CD を入れると、すぐ吸い出し・照合・再リップ・CTDB 修復・`flac --verify` まで進み、Mac の
+  ステージングに「未送信」の盤として溜まる。利用者が選んで送ると、サーバが全部デコードして照合してから、サーバで吸った盤と同じ形の
+  取り込みとして Inbox に入れる（下の「送信」「サーバの受け口」）。品質の中核は §7.2 と同じ
+  `rip_core` と共有のエンコード（`flac -<flac_compression> --verify`、STREAMINFO の MD5 照合）で、既定値も同じ（`retry_on_mismatch = 2`、CTDB 優先）。
+  `flac_compression` と `retry_on_mismatch` はサーバの設定の写しを state の `cd/rip-settings.json` に持ち（`GET /api/agent/rip-settings`。
+  「ライブラリを更新」のときだけ取る）、まだ取っていなければ 8 と 2 で吸う
+  - **ステージング**（ファイルが正。メモリの状態は起動時にここから作り直す）:
+    ```
+    <state_dir>/rips/<disc id 16 桁の 16 進>/
+      disc.json   盤の状態。state（reading / encoding / done / failed / interrupted / cancelled）・TOC・ids・tracks・verdict・
+                  rip_id・artifacts（今の成果物の世代。0 = まだ無い）
+      draft.json  下書き（メタデータ・候補を写した直後の値 base・利用者が打った品番 / JAN・rev）。disc.json と別
+      a<N>/       成果物の世代 N。NN.flac・rip.log・disc.cue・disc.toc・spindle-inbox.json。一式で 1 単位で、書いた後に中身を変えない
+      tmp/        作業用（PCM・エンコード途中）。成果物は置かない
+    <state_dir>/cd/offsets.json   学習した読み取りオフセット（型番 → offset・method・confidence・learned_at）
+    ```
+    成果物は新しい世代 `a<N+1>/` に一式を書いて fsync し、`disc.json` の `artifacts` などを書き換える**1 回の耐久書き込みだけが確定点**。
+    途中で止まっても前の世代のままで、新旧は混ざらない。前の世代と確定しなかった世代は消さない（確定しなかった世代は
+    `abandoned-a<M>-<epoch>/` へ外す）。`disc.json` を書くのは盤ごとの鍵の中だけ（ファイルの排他ロックは使わない）。
+    `rip_id`（32 桁の 16 進の乱数）は完成した FLAC の中身と結びつけ、中身が変わるたびに振り直す。起動時に `reading` / `encoding` で残っていた盤は
+    `interrupted` にして `tmp/` を消す（下書きと成果物は残す）。ステージングの同梱ファイルの名前は `rip.log` / `disc.cue` / `disc.toc` で固定
+    （公開の名前は送信のときに描き直す）。FLAC にタグは書かない（サーバが公開のときに下書きから書く。Mac のステージングの FLAC は曲名が出ない）
+  - **自動開始**: 1 秒ごとにドライブを見て、音楽 CD の TOC が前の周回と違うときだけ判断する。吸い出し中なら何もしない。外部コマンドが
+    無ければ止まって入れ方を案内する。同じ TOC の `done` の盤があれば吸わず「取り込み済み」と出す（`failed` / `interrupted` / `cancelled` の盤は
+    数えないので、入れ直せば自動で新しい盤として吸う）。Mac の空きが 4 GiB 未満なら始めない。それ以外は新しい盤を作って吸い始める。
+    盤を作れなかったときは、盤を入れ直すか利用者がやり直すまで同じ盤で毎秒やり直さない。取り込み済みの盤の「もう一度取り込む」と、
+    終わった盤の「取り込み直す」は、いまドライブにある盤が同じ TOC のときだけ受け、いつも**新しい盤**を作る（前の取り込みは残す）。
+    取り込みの間はスリープを止める
+  - **終わり方**: 完了（`done`）なら結論が OK でなくても排出する。ただし排出の直前に TOC を読み直し、取り込んだ盤のときだけ出す
+    （別の盤に替わっていたら出さず、見張りの TOC も読み直す）。失敗（読めない・盤が替わった・抜かれた）と取り消しは排出しない
+    （すぐ取り込み直せるように）。盤が替わる・抜かれる場合、`rip_core` が見るのは開始時だけで、読み取り中の抜き取りは読み取りの誤りとして出る。
+    FLAC は完成扱いで残らない
+  - **結論**（`spindle_cd::verdict`。サーバと同じ照合の記録（`RipReport` の AccurateRip・CTDB の結果）から導く）: トラックは CTDB か AccurateRip のどちらかがオフセット 0 で一致すれば ok。
+    全トラック ok なら「照合 OK」。どちらかの手法に候補があって合わなければ「一部不一致」。それ以外で、照会の通信が落ちた手法がある
+    なら「未照合（通信に失敗）」、両方を照会できてどちらも見つからなければ「DB に無い」。通信の失敗は `RipReport.lookup_failures`（手法と理由）に
+    記録し、取り込んだ機器は `RipReport.origin` に記録する。サーバの `rip.log` の出力は変えない。Mac の取り込みの `rip.log` には
+    「取り込み: Mac で取り込み（ホスト / ドライブ）」の 1 行だけを足し、`lookup_failures` はサイドカーの JSON にだけ載る（`rip.log` には出さない）。画面は「✓ 照合 OK — 返却して大丈夫です」を OK だけに出し、
+    ほかの 3 つは OK と見た目を変える
+  - **再照合**（盤を抜いた後でもできる）: `done` の盤の保存した FLAC をデコードした PCM を、ドライブの代わりの `OfflineDrive`（読み手は `StagedPcmReader`。
+    オフセット 0・吸い直し 0）で `rip_core` に流し、照会・照合・CTDB 修復を吸い出しと同じコードで通し直す。修復もオフセットの検出も無ければ、
+    `a<N+1>/` に FLAC を hard link して、直した記録の同梱ファイルとサイドカーだけを書き、確定する（`rip_id` は同じ）。修復した・オフセットを
+    検出したときは返った PCM で `a<N+1>/` を作り直して確定し、`rip_id` を振り直す。確定はどちらも 1 回の書き込みで、盤の state（`done`）は変えない。
+    音声が同じで、今の記録に結果がある手法の照会が失敗したときは確定せず（502 `lookup_failed`）、今の世代のまま残る。失敗したら `tmp/` を消し、
+    確定しなかった世代を外す。吸い出し中・再照合中は 409 `busy`
+  - **オフセット**: 学習したオフセットは `cd/offsets.json` に置く。読めなければ吸い出しを止める（黙って AccurateRip の表からやり直さない。D-120）。
+    ドライブの表は D-122 の `cd/DriveOffsets.bin`
+  - **外部コマンド**（`tools.rs`）: `cd-paranoia`（`SPINDLE_AGENT_CD_PARANOIA`。`brew install libcdio-paranoia`）・`flac`（`SPINDLE_AGENT_FLAC`。
+    `brew install flac`）・`cloudflared`（`SPINDLE_AGENT_CLOUDFLARED`）。環境変数があればそのファイル、無ければ PATH から探す。
+    環境変数のファイルが実行できなければ誤りにして止め、無ければ帯で案内する
+  - **スリープ**（`sleep.rs`）: 取り込み・再照合の間は IOKit の `IOPMAssertion`（`PreventUserIdleSystemSleep`）でスリープを止める。`caffeinate` は起動しない。
+    プロセスが落ちれば OS が解く。macOS 以外は何もしない
+  - **API**（`/api/local/*`。すべて既存の `guard` の内側）:
+
+    | メソッド・パス | 内容 |
+    |---|---|
+    | `GET /api/local/discs` | 盤の一覧（取り込み中 → 新しい順）と、読めない盤（`broken`。理由つき） |
+    | `GET /api/local/discs/{id}` | 詳細: `summary`・`toc`・`tracks`・`ids`・`report`・`verdict`・`draft`・`progress`。`report` は今の世代のサイドカーの吸い出しの記録の抜粋（`read_offset`・`offset_source`・`attempts`・`repaired_words`・`lookup_failures`・`drive`。`RipReport` 全体ではない） |
+    | `PUT /api/local/discs/{id}/draft` | 下書きの保存。盤の TOC と合うものだけ。任意の `base_rev` が今の `rev` と違えば 409 `draft_conflict`（書かない）。最後に確かめたサーバの状態が承認済み・配置済みなら 409 `server_owned`、送った盤で `base` を変える（候補の選び直し）なら 409 `sent`（同じ `base` は通す）。どちらも `draft_conflict` と別 |
+    | `POST /api/local/discs/{id}/rerip` | 新しい盤として取り込み直す（202 `{ id }`）。409 `no_disc` / `different_disc` / `busy` / `blocked` |
+    | `POST /api/local/discs/{id}/recheck` | ディスクなしの再照合（終わるまで待つ。結果の `outcome` は `unchanged` / `updated` / `repaired`）。409 `busy` / `not_done` / `blocked`、502 `lookup_failed`、500 `recheck_failed`。送った盤は、最後に確かめた状態が破棄か `unknown` でなければ 409 `sent`（送信中・状態の問い合わせ中も 409 `sent`） |
+    | `POST /api/local/discs/{id}/draft/send` | 送った後に直した下書きをサーバへ送り直す → 200 `{ rev }`。409 `server_edited` / `not_pending` / `not_sent` / `busy`（その盤を送信中）/ `server_draft_conflict`（1 回送り直しても版が食い違う） |
+    | `POST /api/local/send` | `{ ids, resend? }` を送信の待ち行列に積む（202）。409 `not_done` / `busy` / `already_placed`、404 `not_found` |
+    | `POST /api/local/send/stop` | 送信を止める（202。今のチャンクが返ったところで止まり、次は続きから） |
+    | `POST /api/local/send/resume` | `{ ids? }` を続きから送る（202）。`ids` が無ければ止めた待ち行列と Paused の盤だけ（Failed は選んで渡す）。409 `already_placed` |
+    | `GET /api/local/send` | 待ち行列の進み具合（`SendView`: 送信中の盤・待ち・この回の枚数・バイト数・速度・残り時間・`blocked`） |
+    | `POST /api/local/send/refresh` | `{ quiet }` 送った盤のサーバでの状態をまとめて問い合わせる → 200 `{ updated }`。Access のログインが要れば、`quiet` なら 200 `{ access_login: true }`、でなければ 409 `access_login` |
+    | `POST /api/local/discs/{id}/cancel` | 吸い出し中の盤の取り消し（202）。409 `not_ripping` |
+    | `POST /api/local/drive/eject` | トレイを開ける。吸い出し中は 409 `busy` |
+    | `POST /api/local/cd/lookup` | MusicBrainz の照会。サーバの `/api/cd/lookup` と同じ入出力・検証 |
+    | `GET /api/local/cd/cover/{release_id}` | ジャケット（Cover Art Archive。サーバの `/api/cd/cover/{release_id}` と同じ写像・キャッシュ） |
+    | `GET /api/local/events` | SSE |
+
+    ドライブを扱えない環境（macOS 以外）では、ドライブの見張りを要する操作（`rerip`・`recheck`・`cancel`・`eject`）だけが 503 `cd_unavailable` を返す
+    （一覧・詳細・下書き・照会・ジャケット・SSE は使える）。SSE の event 名は `drive`（帯。ドライブの状態・型番・オフセット・
+    取り込み済みの盤・取り込み中の盤・止めている理由）・`disc`（一覧の 1 件）・`draft_saved`（`{ id, rev }`。状態を持たない。下書きの保存では
+    `disc` を流さない）・`progress`（吸い出しの進捗）・`send`（待ち行列の進み具合 `SendView`。待ち行列のタスクだけが 1 秒に 1 回まで、相の変わり目は
+    必ず流す）・`send_changed`（`{ id }`。状態を持たない。送信の経路は `disc` を流さず、受け手がその盤を取り直す）。15 秒ごとに keep-alive。受け手が遅れて出来事を落としたら `resync` を流し、画面は一覧と
+    開いている盤を取り直す。盤ごとの最後の進捗は詳細の `progress` で返す（開いた直後に空に見せない）
+  - **画面**: 左は「取り込んだ盤」（印は「照合 OK」「未照合」「DB に無い」など）。真ん中は盤の詳細（結論・トラック・メタデータの下書き）。
+    下書きは欄の入力を確定して（Enter・欄を離れる）1 秒で自動で保存する（保存ボタンは無い。入力中の文字は確定するまで保存しない。
+    タブを閉じるときは保存していない変更を待たずに送る。届くかは保証しない）。MusicBrainz の候補・品番 / JAN の手入力・ジャケットはサーバの取り込みと同じ照会を通す。
+    category の選択肢はライブラリの写しにある category の一覧（Mac は統制語彙を持たない。確定はサーバの承認）
+  - **送信**（[D-124](../../decisions/D-124.md)。`agent/src/send/`）: 一覧の「未送信」の盤にチェックを付けて「選んだものを送信」で送る（見出しの「すべて選ぶ」で
+    選べる盤を全部選ぶ。送信は必ず利用者の操作から始める）。待ち行列は 1 枚ずつ順に送り、送信中も取り込みと編集は続けられる。待ち行列が動いている
+    間はスリープを止める
+    - **1 枚の送り方**: その盤の通信の鍵（`SendLocks`）を取ってから `disc.json` と下書きを読み直し、マニフェスト（ファイルごとの名前・大きさ・sha256・
+      PCM の MD5・サンプル数。sha256 は大きさと mtime が同じなら控えを使う）で begin → Receiving ならファイルごとにサーバの答えた `received` から
+      8 MiB ずつ PUT（409 `offset` はその位置から続ける。回線の失敗は 2・5・10 秒おいて 3 回までやり直す）→ 2 秒おきに状態を問い合わせて照合を待つ
+      （画面は「サーバで照合中」）→ 全ファイルが Verified なら、送る下書きのハッシュ（`publish_draft_sha256`）を `disc.json` に書いてから公開を送る
+      （今の成果物の世代のサイドカーの記録と今の下書きから、同梱ファイルの本文をメモリの上で描いて載せる。ステージングは書き換えない）→ Sent。
+      begin が既存を返したら Sent。最初の 1 枚の前に待ち行列の全 rip_id を下見し、Access のログインが要ればデータを送る前に止まる。下見・送り始めの
+      直前に、最後に確かめた状態が承認済み・配置済みの盤は begin を呼ばずに外す（「サーバで承認済み・配置済みのため送れません」）
+    - **状態**（`disc.json` の `send`。書き込みは `StagingStore::update` だけ）: 相（`queued` / `sending` / `publishing` / `sent` / `paused` / `failed`）・
+      失敗（種類と文）・最後に確かめたサーバの状態 `last_status` と `last_order`（`(世代, seq, 段)`。これより古い応答は捨てる）・サーバが答えた下書き
+      `confirmed_draft`（[D-125](../../decisions/D-125.md)）・ファイルの sha256 の控え。`send.rip_id` が盤の `rip_id` と違う（再照合の修復で振り直した）送信の状態は
+      無いものとして扱い、次に送るときに作り直す。起動時に `queued` / `sending` / `publishing` で残っていた盤は `paused` にする。begin の答えは権威で、
+      反映するときは `last_order` を初期化し、Receiving なら `confirmed_draft` と `publish_draft_sha256` を消す。サーバの記録が消えた（`unknown`）後も、
+      最後に確かめた状態が承認済み・配置済みの盤は格下げせず「（サーバの記録は整理済み）」を添えて出し、送り直さない（409 `already_placed`）。世代番号は
+      覚えて判断しない（サーバの GC の後に同じ番号が使われうる）
+    - **サーバでの状態の表示**: 「サーバで受信中」「サーバの Inbox で承認待ち」「サーバで承認済み（配置待ち）」「Library に配置済み」「サーバで破棄」
+      「サーバで確かめられません（配置済みか破棄かが分かりません）」「サーバに記録がありません」。画面を開いたときに黙って問い合わせ（`quiet`。Access の
+      ログインが要っても小窓を出さず「状態を確かめるにはログインが必要です」とだけ出す）、「状態を更新」でも問い合わせる。「Library に配置済み」は表示の
+      ためだけで、Mac のファイルは何も消さない（消すのは計画 6）
+    - **失敗と次の操作**: 回線が切れた →「続きから送る」、Access のログインの期限切れ（その盤で止まり、後ろの盤は待ち行列に残る）→「ログインして続ける」
+      （小窓で `cloudflared access login` → 済めば続きから）、サーバでの照合が一致しない →「送り直す」（そのファイルを 0 から）、サーバの空き容量が
+      足りない・ほかの断り（本文の文）→「続きから送る」、pair していない → 操作なし。破棄された盤には「送り直す」（`resend: true`。新しい件として
+      Inbox に入れ直す）。「送信を止める」で止めても次は続きから。Mac のファイルは消えない
+    - **下書きの送り直し**（D-125）: 送った後に直した下書きは「下書きを送り直す」を押したときだけ送る（承認待ちで、サーバで編集されていないとき）。
+      サーバで人が直した件は「サーバで編集済み」で送れない。承認された後は Mac の下書きは読み取りだけ。一度でも公開された盤（D-124 の 15）は
+      MusicBrainz の候補を選び直せず（文字の修正だけ）、破棄・記録無しと確かめるまで照合し直せない。積んだだけ・公開の前に止まった盤はどちらもできる。
+      公開の後の下書きの送り直しが変えるのはサイドカーの `mac` だけで、同梱の CUE / LOG / TOC の本文は公開時のまま
+    - **承認済み・配置済みの盤**: 最後に確かめた状態が承認済み・配置済みの盤は、失敗・停止のままでも送信に選べず「続きから送る」も出さない
+  - **サーバの受け口**（[D-124](../../decisions/D-124.md)。`/api/agent/rips/*`、[§9](../09-http-api.md)。`import/macrip/`）: 状態の正は Inbox 直下の受信記録
+    `.spindle-macrip-<rip_id>/rip.json` と世代ごとの `g<N>/`（`NN.flac.part` の実際の大きさが受け取った量）。DB に表を作らない。受信記録は送った端末の
+    uuid に結び、どの経路でも別の端末なら 403 `rip_owner`。begin は再送の状態機械（D-124 の 4）で続き・既存・新しい世代を決める。揃ったファイルは
+    照合係が裏で sha256 と全デコード（PCM の MD5・サンプル数・44.1 kHz / 16 bit / 2 ch）で照合し（要求は待たない）、通らなければ Resetting を先に書いてから
+    `.part` を長さ 0 に戻して Failed にする。全部が通ったら世代のディレクトリでタグ・同梱ファイル・サイドカー（`rip` と `mac`）を書いてから
+    `Inbox/CD/<アルバムアーティスト> - <アルバム> [<Disc ID>]` へ 1 回の rename で公開し（ディレクトリがある・その名前の Inbox の行が残っている（配置済みの
+    行を含む）なら ` (2)`〜` (9)`）、`inbox` ジョブを投入する。受信記録が無い盤の begin は、音声が全部 Library にあれば 409 `already_placed`。状態の
+    問い合わせは受信記録・Inbox の行・Library の `audio_md5` から答える（D-124 の 11。却下の記録は受信記録の `rejected_at`）。受信記録は GC の区分 H で
+    片付ける（[§6](../06-data-model.md)「論理削除」）
+  - **まだ確かめていないこと**: 新しい画面の実ブラウザでの操作と、実機のドライブでの `spindle-agent ui` からの取り込みの通し
+    （D-123 の「確かめていないこと」）、実際の Cloudflare Access の向こうでの送信（D-124 の「確かめていないこと」）
 - **配布**: macOS（arm64）のバイナリは CI で作り、**署名・公証せず** tar.gz を GitHub
   Release に置く（README に `xattr -d com.apple.quarantine` と Automation の許可を書く。[D-101](../../decisions/D-101.md)）。
   ローカル画面は CI の web ジョブが作った `web/dist-local` を受け取ってから release ビルドに同梱する（空の画面を出さない）

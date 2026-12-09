@@ -2,6 +2,8 @@
 //! 偽のミュージック.app と偽のサーバと中断点を共有する
 #![allow(dead_code)]
 
+pub mod send;
+
 use std::path::PathBuf;
 
 use agent_proto::{

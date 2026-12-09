@@ -24,7 +24,7 @@ import {
 } from '../lib/cd'
 
 /** 選択中の候補のジャケット。無い盤・取れない盤は同じ寸法の空枠 */
-function Cover({ releaseId }: { releaseId: string | null }) {
+function Cover({ releaseId, coverBase }: { releaseId: string | null; coverBase: string }) {
   const [failed, setFailed] = useState<string | null>(null)
   if (releaseId == null || failed === releaseId) {
     return <div className="cd-cover empty" aria-hidden="true" />
@@ -32,7 +32,7 @@ function Cover({ releaseId }: { releaseId: string | null }) {
   return (
     <img
       className="cd-cover"
-      src={`/api/cd/cover/${releaseId}`}
+      src={`${coverBase}/${releaseId}`}
       alt="候補のジャケット"
       onError={() => setFailed(releaseId)}
     />
@@ -73,7 +73,8 @@ function CandidateItem({
   )
 }
 
-export function CdCandidates({ cd }: { cd: CdLookupState }) {
+/** `coverBase` はジャケットの API（PC 版の既定 `/api/cd/cover`。Mac は `/api/local/cd/cover`）。画像の URL は `${coverBase}/${releaseId}` */
+export function CdCandidates({ cd, coverBase = '/api/cd/cover' }: { cd: CdLookupState; coverBase?: string }) {
   const { result } = cd
   const [showOther, setShowOther] = useState(false)
   // 別の結果になったら「CD 以外」は畳み直す（既定で隠すため。描画中に直す React の作法で、
@@ -114,7 +115,7 @@ export function CdCandidates({ cd }: { cd: CdLookupState }) {
         </p>
       )}
       <div className="cd-candidates-row">
-        <Cover releaseId={selected?.release_id ?? null} />
+        <Cover releaseId={selected?.release_id ?? null} coverBase={coverBase} />
         <div>
           {split.cd.length > 0 && (
             <ul className="cd-candidates">

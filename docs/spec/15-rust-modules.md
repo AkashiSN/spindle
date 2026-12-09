@@ -60,6 +60,11 @@ src/
 │   ├── upload/          ブラウザからのアップロード（§7.12、D-116）: manifest.rs（upload.json とアップロードごとの鍵）、
 │   │                    receive.rs（チャンク・実体合わせ）、budget.rs、unpack.rs（zip の世代展開）、group.rs（件への分け方。
 │   │                    純粋）、view.rs（③ の表示・状態・読み取りの覚え）、publish.rs（凍結と段階的な公開）、reconcile.rs（照合）
+│   ├── macrip/          Mac から送る盤の受け口（§7.11、D-124 / D-125）: receipt.rs（受信記録 rip.json と rip_id ごとの鍵）、
+│   │                    begin.rs（マニフェストの検証と再送の状態機械。純粋）、receive.rs（begin・チャンク・触れたときの復旧）、
+│   │                    verify.rs（sha256 と全デコードの照合）、verifier.rs（照合係。要求の外で 1 つずつ）、publish.rs（タグ・
+│   │                    サイドカーを組み立てて CD/… へ 1 回の rename）、status.rs（状態の問い合わせと却下の記録）、draft.rs
+│   │                    （Mac の下書きの重ねと版つきの更新）
 │   └── ytmusic/         metadata.rs（メタデータプラグインのプロトコル v1 と呼び出し。D-69）、
 │                        downloader.rs（yt-dlp の dump / download、remux、タグ、Archive、Inbox への配置と
 │                        spindle-inbox.json。D-70）、sidecar.rs（spindle-inbox.json の読み書き。Inbox と共有）、
@@ -85,8 +90,9 @@ src/
 │                        device.rs = device_scan / device_sync / device_verify、source_hash.rs。§7.11。
 │                        upload.rs = zip の展開 / Inbox への公開。§7.12。download.rs = 選んだ曲の zip と置き場。§7.13）
 ├── gc/
-│   ├── mod.rs           物理削除の唯一の経路。plan（判定・dry-run）と execute_*（A〜G の 7 区分。D-56 / D-90 / D-116）
-│   └── upload.rs        区分 G: アップロードのステージング（§7.12、D-116）
+│   ├── mod.rs           物理削除の唯一の経路。plan（判定・dry-run）と execute_*（A〜H の 8 区分。D-56 / D-90 / D-116 / D-124）
+│   ├── upload.rs        区分 G: アップロードのステージング（§7.12、D-116）
+│   └── macrip.rs        区分 H: Mac から送る盤の受信記録（§7.11、D-124）
 ├── playlist/
 │   ├── dsl.rs           pest 文法 → AST
 │   ├── compile.rs       AST → パラメータ化 SQL
@@ -99,6 +105,7 @@ src/
 │   ├── auth.rs          argon2id / セッション Cookie / CSRF / trusted_cidrs のミドルウェア
 │   ├── devices.rs       端末 API（UI 向け。`/api/devices*`）
 │   ├── agent.rs         エージェント API（`/api/agent/*`）と Bearer のミドルウェア（auth::guard の外。D-99）
+│   ├── agent_rips.rs    Mac の取り込みの受け口 `/api/agent/rips/*`（§7.11、D-124）
 │   ├── state.rs  error.rs   AppState、`{ "error": code }` 応答
 └── web/                 SPA を rust-embed で同梱
 
@@ -110,6 +117,21 @@ agent/                   ワークスペースのクレート `spindle-agent`（
 ├── src/pair.rs          pair と冪等な初期化（`.spindle-device`、「spindle」フォルダ）
 ├── src/adopt.rs         `pair --adopt`（DB 全損後の引き継ぎ）と、途中で落ちたときの続き（D-104）
 ├── src/state.rs  ctx.rs state.json（エージェントの実状態の正本）と耐久化
+├── src/rips/            Mac での CD 取り込み（§7.11、D-123）
+│   ├── store.rs         ステージング（`<state_dir>/rips/<id>/`）。disc.json・draft.json・成果物の世代 `a<N>/`・`tmp/`。確定は 1 回の耐久書き込み、盤ごとの鍵
+│   ├── pipeline.rs      1 枚の取り込み（`rip_core` → エンコード → 世代の確定）と同梱ファイル・サイドカーの書き出し
+│   ├── manager.rs       ドライブの見張り（1 秒）と自動開始・取り込み直し・取り消し・排出・再照合の入口。空き容量・外部コマンドの判断
+│   ├── recheck.rs       ディスクなしの再照合（`OfflineDrive` + 保存 PCM を `rip_core` へ。反映は世代の切り替え）
+│   ├── offsets.rs       学習オフセットの置き場（`cd/offsets.json`。`OffsetStore` の Mac 版）
+│   ├── settings.rs      サーバから写した吸い出しの設定（`cd/rip-settings.json`）
+│   └── events.rs        ローカル画面へ流す出来事（`LocalEvent`: drive / disc / draft_saved / progress / send / send_changed。broadcast）
+├── src/send/            Mac の取り込みの送信（§7.11、D-124 / D-125）: state.rs（`disc.json` の `send` と状態の反映の規則。純粋）、
+│                        manifest.rs（送信のマニフェストと公開の要求）、queue.rs（1 枚ずつの待ち行列・盤ごとの通信の鍵）、
+│                        status.rs（状態の問い合わせと下書きの送り直し）
+├── src/ui/              ローカル画面の axum（D-121）: mod.rs（ルート・入口・Cookie）、guard.rs、api.rs（ライブラリ）、
+│                        rips_api.rs（盤・下書き・照会・取り込みの操作）、send_api.rs（送信の操作）、events.rs（SSE と進捗の控え）、assets.rs
+├── src/tools.rs         外部コマンド（cd-paranoia / flac / cloudflared）の検出と入れ方の案内
+├── src/sleep.rs         取り込み中のスリープ抑止（IOPMAssertion。macOS のみ）
 ├── src/recover.rs  rediscover.rs  plan.rs  exec.rs  batch.rs  playlist.rs
 │                        回復・再発見・再開の照合・実行・パス変更のバッチ・プレイリストの入れ替え
 ├── src/local.rs  pathkey.rs   ローカルの root（`~/Music/spindle`）と canonical_key
@@ -143,6 +165,15 @@ spindle-cd/              ワークスペースのクレート。CD 取り込み�
 ├── src/record.rs        照合の記録の型（読み書きは本体の `db::verify`）
 ├── src/process.rs  temp.rs
 │                        外部プロセスの実行（ExternalCommand。プロセスグループ・タイムアウト・終了コード）と一時ファイルのガード
+├── src/encode.rs        raw PCM の `flac` エンコード（`flac -<N> --verify`）と STREAMINFO の MD5 の照合。サーバ（`cd::place`）と Mac の agent が共有（タグは書かない）
+├── src/flacinfo.rs      FLAC の STREAMINFO の読み取り（デコード不要）。サーバ（`media::fingerprint`）と共有
+├── src/sidecar.rs       サイドカー `spindle-inbox.json` の CD の吸い出しの記録（`RipEntry` / `RipSidecar`）。サーバ（Inbox の配置）と Mac（送信）が同じ形
+├── src/sendproto.rs     Mac の取り込みの送信の型（マニフェスト・begin / 公開 / 下書きの要求・状態 `RipStatus`・チャンクの大きさ・中身のハッシュ）。サーバと Mac が共有（D-124）
+├── src/lookupapi.rs     照会 API（`POST /api/cd/lookup`）の入出力と入力の検証・エラー文。サーバのハンドラと Mac の agent が共有
+├── src/endpoints.rs     照会先（AccurateRip・MusicBrainz）の既定値と UA。サーバの設定と Mac が同じ値を使う
+├── src/verdict.rs       盤の照合の結論（`DiscVerdict`: Ok / PartialMismatch / NotInDb / Unverified）とトラックごとの内訳。照会の失敗を「DB に無い」にしない（D-123）
+├── src/fake.rs          試験用の偽物（機能 `fake`）: 偽の Drive・DiscReader・RipLookup・OffsetStore と TOC / CRC 表の組み立て。`spindle-cd` と `spindle-agent` の試験が共有
+├── src/macdrive.rs + macdrive/   Mac の光学ドライブ（`MacDrive`。macOS のみ。IOKit + ioctl。D-122）と、IOKit の生の値を読む純粋関数
 ├── src/net.rs  offset.rs  time.rs  companion.rs
 │                        設定値の型（net.rs: AddressFamily、offset.rs: DriveOffset）、UNIX epoch 秒（time.rs）、
 │                        同梱カバー画像の名前（companion.rs）

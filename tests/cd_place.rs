@@ -24,7 +24,7 @@ use spindle::db::Db;
 use spindle::domain::relpath::RelPath;
 use spindle::fsroot::RootDir;
 use spindle::import::inbox::{place_item, propose, scan_inbox, PlaceItemEnv};
-use spindle::import::sidecar::Sidecar;
+use spindle::import::sidecar::{RipEntryExt as _, Sidecar};
 use spindle::jobs::Jobs;
 
 const SECTOR: usize = 588;
@@ -129,6 +129,8 @@ fn report() -> RipReport {
         }),
         accuraterip: None,
         repaired_words: None,
+        origin: None,
+        lookup_failures: Vec::new(),
     }
 }
 

@@ -13,9 +13,10 @@ use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 
+use super::agent_rips;
 use super::auth::{self, verify_bytes};
 use super::devices;
 use super::error::{error_response, error_response_with_message, ApiError};
@@ -60,6 +61,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/manifest", get(manifest))
         .route("/files/{track_id}", get(file))
         .route("/catalog", get(catalog))
+        .route("/rip-settings", get(rip_settings))
         .route("/artwork/{hash}", get(artwork))
         .route("/plans", post(confirm))
         .route("/plans/open", get(open_plan))
@@ -79,6 +81,19 @@ pub fn router(state: AppState) -> Router<AppState> {
             "/adopt",
             post(adopt_state).layer(DefaultBodyLimit::max(REPORT_BODY_LIMIT)),
         )
+        // Mac の取り込みの受け口（計画 5）
+        .route("/rips", post(agent_rips::begin))
+        .route("/rips/status", post(agent_rips::status_batch))
+        .route("/rips/{rip_id}", get(agent_rips::status_one))
+        .route(
+            "/rips/{rip_id}/g/{generation}/files/{name}",
+            put(agent_rips::chunk).layer(DefaultBodyLimit::max(super::upload::CHUNK_LIMIT)),
+        )
+        .route(
+            "/rips/{rip_id}/publish",
+            post(agent_rips::publish).layer(DefaultBodyLimit::max(agent_rips::PUBLISH_BODY_LIMIT)),
+        )
+        .route("/rips/{rip_id}/draft", put(agent_rips::draft))
         .fallback(not_found)
         .route_layer(middleware::from_fn_with_state(state, guard))
 }
@@ -590,6 +605,17 @@ async fn catalog(
         res.headers_mut().insert(header::ETAG, v);
     }
     Ok(res)
+}
+
+/// `GET /api/agent/rip-settings`: Mac での吸い出しに使う設定（エンコードの圧縮レベルと再読み取りの回数）
+async fn rip_settings(
+    State(state): State<AppState>,
+    Extension(_dev): Extension<AgentDevice>,
+) -> Json<agent_proto::RipSettings> {
+    Json(agent_proto::RipSettings {
+        flac_compression: state.config.encode.flac_compression,
+        retry_on_mismatch: state.config.rip.retry_on_mismatch,
+    })
 }
 
 /// `GET /api/agent/artwork/{hash}`: 256px のサムネイルだけ返す（原画像は返さない）

@@ -23,7 +23,7 @@ export type InboxState = {
   /** 走査を今すぐ投入する（走っていれば 409 → その旨を notice に） */
   scan: () => Promise<void>
   /** 承認して配置を投入する。失敗した理由（文字列）を返す。成功は null */
-  approve: (id: number, draft: InboxDraft) => Promise<string | null>
+  approve: (id: number, draft: InboxDraft, query?: string) => Promise<string | null>
   reject: (id: number) => Promise<void>
   reopen: (id: number) => Promise<void>
   /** 却下した件を削除（破棄待ち）にする / 取り消す（D-90） */
@@ -42,7 +42,7 @@ function describe(e: unknown): string {
   if (e instanceof ApiError) {
     if (e.code === 'state') return '取り込みの状態が変わっている（一覧を取り直した）'
     if (e.code === 'not_found') return '取り込みが無くなっている（一覧を取り直した）'
-    if (e.code === 'bad_request') return e.message
+    if (e.code === 'bad_request' || e.code === 'draft_conflict') return e.message
     if (e.code === 'duplicate') return '走査は既に投入されている'
     if (e.code === 'inbox_unavailable') return 'Inbox のディレクトリが設定されていない'
   }
@@ -134,10 +134,10 @@ export function useInbox(enabled: boolean, onChanged?: () => void): InboxState {
   }, [run])
 
   const approve = useCallback(
-    (id: number, draft: InboxDraft) =>
+    (id: number, draft: InboxDraft, query = '') =>
       run(
         async () => {
-          await apiPost<{ job_id: number }>(`/api/inbox/${id}/approve`, draft)
+          await apiPost<{ job_id: number }>(`/api/inbox/${id}/approve${query}`, draft)
           setNotice('承認した。配置はジョブで進む')
           return null
         },

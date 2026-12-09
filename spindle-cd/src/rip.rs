@@ -226,7 +226,7 @@ use crate::device::{Drive, DriveError};
 use crate::driveoffsets::DriveEntry;
 use crate::offset::DriveOffset;
 use crate::repair::{DbSyndromes, RepairApplier, SyndromeSampler, MAX_NPAR};
-use crate::riplog::{OffsetSource, RipReport, TrackCrcs};
+use crate::riplog::{LookupFailure, LookupKind, OffsetSource, RipReport, TrackCrcs};
 use crate::temp::TempGuard;
 use crate::time::now_epoch;
 use crate::verify::{ctdb_candidates, match_accuraterip, match_ctdb, MethodResult, Outcome};
@@ -779,18 +779,29 @@ async fn rip_core_inner(
         _ => (None, None),
     };
     let (base, base_source) = choose_offset(env.drive_offset, learned, table);
-    // 照会（失敗しても吸い出しは続け、その手法は「照会しなかった」にする）
+    // 照会（失敗しても吸い出しは続け、その手法は「照会しなかった」にして理由を記録に残す）
+    let mut lookup_failures: Vec<LookupFailure> = Vec::new();
     let ctdb_entries = match env.lookup.ctdb(toc).await {
         Ok(e) => Some(e),
         Err(e) => {
-            tracing::warn!(error = %crate::error_chain(&e), "CTDB を照会できない");
+            let error = crate::error_chain(&e);
+            tracing::warn!(error = %error, "CTDB を照会できない");
+            lookup_failures.push(LookupFailure {
+                kind: LookupKind::Ctdb,
+                error,
+            });
             None
         }
     };
     let ar_entries = match env.lookup.accuraterip(toc).await {
         Ok(e) => Some(e),
         Err(e) => {
-            tracing::warn!(error = %crate::error_chain(&e), "AccurateRip を照会できない");
+            let error = crate::error_chain(&e);
+            tracing::warn!(error = %error, "AccurateRip を照会できない");
+            lookup_failures.push(LookupFailure {
+                kind: LookupKind::Accuraterip,
+                error,
+            });
             None
         }
     };
@@ -1009,6 +1020,8 @@ async fn rip_core_inner(
         ctdb: checked.ctdb,
         accuraterip: checked.ar,
         repaired_words,
+        origin: None,
+        lookup_failures,
     };
     // 確定した PCM の作業ファイルだけを返す（残りはここで消える）
     let pcm = if final_pcm == raw.path() {

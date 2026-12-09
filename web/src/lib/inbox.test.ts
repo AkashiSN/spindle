@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
+  approveQuery,
+  heldFrom,
+  heldOnRefresh,
+  heldReload,
+  heldStateFrom,
+  syncHeld,
+  macRipLabel,
   canRejudge,
   pluginVersionLabel,
   rejudgeConfirmText,
@@ -1206,5 +1213,102 @@ describe('再判定', () => {
       const t = rejudgeWatchSettle(w, atFinish, 1000 + REJUDGE_SETTLE_TIMEOUT_MS)
       expect(t.landed.map((l) => [l.watch.id, l.settle])).toEqual([[7, 'timeout']])
     })
+  })
+})
+
+describe('macRipLabel', () => {
+  it('ホストとドライブを出す', () => {
+    expect(macRipLabel({ host: 'mbp', drive: 'PIONEER BD-RW   BDR-UD02', draft_rev: 1 })).toBe(
+      'Mac で取り込み（mbp / PIONEER BD-RW   BDR-UD02）',
+    )
+    expect(macRipLabel({ host: 'mbp', drive: null, draft_rev: 1 })).toBe('Mac で取り込み（mbp / 不明）')
+    expect(macRipLabel(null)).toBeNull()
+    expect(macRipLabel(undefined)).toBeNull()
+  })
+})
+
+describe('held draft（承認の版）', () => {
+  const rev = (n: number, title = 'x') =>
+    item({
+      mac_rip: { host: 'mbp', drive: null, draft_rev: n },
+      draft: { ...proposal, tracks: proposal.tracks.map((t, i) => (i === 0 ? { ...t, title } : t)) },
+    })
+
+  it('held_rev_is_not_advanced_by_refresh_while_editing', () => {
+    const held = heldFrom(rev(1))
+    const edited = { ...held, draft: { ...held.draft, album: '直した' } }
+    const next = heldOnRefresh(edited, rev(2, 'y'))
+    expect(next.baseRev).toBe(1)
+    expect(next.draft.album).toBe('直した')
+    expect(approveQuery(next)).toBe('?draft_rev=1')
+  })
+
+  it('held_follows_refresh_when_not_editing', () => {
+    const next = heldOnRefresh(heldFrom(rev(1)), rev(2, 'y'))
+    expect(next.baseRev).toBe(2)
+    expect(next.draft.tracks[0]!.title).toBe('y')
+    expect(approveQuery(next)).toBe('?draft_rev=2')
+  })
+
+  it('reload_takes_latest_rev', () => {
+    expect(heldReload(rev(3)).baseRev).toBe(3)
+  })
+
+  it('Mac でない件は版を送らない', () => {
+    expect(approveQuery(heldFrom(item()))).toBe('')
+  })
+})
+
+describe('syncHeld（描画中の同期の収束）', () => {
+  const mk = (n: number, title = 'x') =>
+    item({
+      mac_rip: { host: 'mbp', drive: null, draft_rev: n },
+      draft: { ...proposal, tracks: proposal.tracks.map((t, i) => (i === 0 ? { ...t, title } : t)) },
+    })
+
+  it('初期状態と同じ item では無変更（Mac でない件も）', () => {
+    for (const it of [mk(1), item()]) {
+      const s = heldStateFrom(it, 'k')
+      expect(syncHeld(s, it, 'k')).toBe(s)
+    }
+  })
+
+  it('中身が同じ新しい item オブジェクトでは無変更', () => {
+    const s = heldStateFrom(mk(1), 'k')
+    expect(syncHeld(s, mk(1), 'k')).toBe(s)
+  })
+
+  it('2 回目は同じオブジェクトを返す', () => {
+    const s = heldStateFrom(mk(1), 'k')
+    const a = syncHeld(s, mk(2, 'y'), 'k')
+    expect(a).not.toBe(s)
+    expect(syncHeld(a, mk(2, 'y'), 'k')).toBe(a)
+    const edited = { ...s, held: { ...s.held, draft: { ...s.held.draft, album: 'z' } } }
+    const b = syncHeld(edited, mk(2, 'y'), 'k')
+    expect(syncHeld(b, mk(2, 'y'), 'k')).toBe(b)
+  })
+
+  it('held_rev_follows_identical_resend_when_not_editing', () => {
+    const s = syncHeld(heldStateFrom(mk(1), 'k'), mk(2), 'k')
+    expect(s.held.baseRev).toBe(2)
+    expect(approveQuery(s.held)).toBe('?draft_rev=2')
+  })
+
+  it('編集中は版も base も進めない', () => {
+    const s = heldStateFrom(mk(1), 'k')
+    const edited = { ...s, held: { ...s.held, draft: { ...s.held.draft, album: 'z' } } }
+    const n = syncHeld(edited, mk(2, 'y'), 'k')
+    expect(n.held.baseRev).toBe(1)
+    expect(n.held.base).toBe(s.held.base)
+    expect(n.held.draft.album).toBe('z')
+  })
+
+  it('件のファイルが変わると読み込み直す', () => {
+    const s = heldStateFrom(mk(1), 'k')
+    const edited = { ...s, held: { ...s.held, draft: { ...s.held.draft, album: 'z' } } }
+    const n = syncHeld(edited, mk(3), 'k2')
+    expect(n.held.baseRev).toBe(3)
+    expect(n.held.draft.album).not.toBe('z')
+    expect(n.fileKey).toBe('k2')
   })
 })

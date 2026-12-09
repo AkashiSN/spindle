@@ -63,7 +63,8 @@ export function describeLookupError(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }
 
-export function useCdLookup(): CdLookupState {
+/** `endpoint` は照会の API（PC 版の既定 `/api/cd/lookup`。Mac のローカル画面は `/api/local/cd/lookup`） */
+export function useCdLookup(endpoint = '/api/cd/lookup'): CdLookupState {
   const [s, dispatch] = useReducer(cdReducer, initialCdState)
   // 照会の世代: 最新の要求の応答だけを reducer に入れる（ディスクを続けて替えたとき、古い TOC の候補が
   // 新しい TOC の下に居座らない）。TOC の編集と「結果を消す」も進行中の照会を無効にする
@@ -84,7 +85,7 @@ export function useCdLookup(): CdLookupState {
     dispatch({ type: 'set_toc', toc })
     dispatch({ type: 'lookup_start' })
     try {
-      const r = await apiPost<LookupResponse>('/api/cd/lookup', {
+      const r = await apiPost<LookupResponse>(endpoint, {
         toc: normalized,
         isrcs: extra.isrcs ?? [],
         mcn: extra.mcn ?? null,
@@ -98,7 +99,7 @@ export function useCdLookup(): CdLookupState {
     } catch (e) {
       if (gen.current.isCurrent(id)) dispatch({ type: 'lookup_error', error: describeLookupError(e) })
     }
-  }, [])
+  }, [endpoint])
   const lookup = useCallback(() => lookupToc(s.toc), [lookupToc, s.toc])
 
   const chosen = s.result != null && s.selected != null ? (s.result.candidates[s.selected] ?? null) : null

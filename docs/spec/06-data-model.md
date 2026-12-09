@@ -113,8 +113,14 @@ FTS の更新トリガは索引対象列の `UPDATE OF` にだけ張る。`seen_
 プレイリストと編集履歴が巻き添えになる。既定 7 日経過後に GC（`gc` ジョブ。missing トラック・
 アルバムの行、`Archive/` の退避ファイル、Derived の孤児、アートワークの孤児、却下して「削除」した
 Inbox の取り込みのファイル（[D-90](../decisions/D-090.md)）、捨てた・放置したブラウザのアップロードのステージングと古い展開の世代
-（区分 G。[§7.12](07-pipeline/12-upload.md)、[D-116](../decisions/D-116.md)）を回収する。
-1 日 1 回自動、`POST /api/gc` で手動、`GET /api/gc/preview` が dry-run。[D-56](../decisions/D-056.md)）。GC は保持期間を過ぎた
+（区分 G。[§7.12](07-pipeline/12-upload.md)、[D-116](../decisions/D-116.md)）、Mac から送る盤の受信記録 `.spindle-macrip-<rip_id>/`
+（区分 H。[§7.11](07-pipeline/11-device-delivery.md)、[D-124](../decisions/D-124.md)）を回収する。
+1 日 1 回自動、`POST /api/gc` で手動、`GET /api/gc/preview` が dry-run（区分 H は `macrips`）。[D-56](../decisions/D-056.md)）。
+区分 H は、受信途中のまま `[upload].stale_days` 動きの無い最新の世代に破棄扱いの印（`abandoned_at`。公開の途中の世代は対象外）を付け、
+印から `[gc].retention_days` でその世代を消す。公開した件のディレクトリが Inbox から消えたら印（`gone_at`。戻れば外す）を付け、印から
+`[gc].retention_days` で受信記録ごと消す（「Inbox に無い」はディレクトリだけで見る。DB の行が残っていても消す）。`rip.json` が無い・壊れているものは
+ディレクトリの mtime から `[gc].retention_days` で消す。印を付けるだけの件も dry-run とジョブの note に数える。消す直前に rip_id の鍵の中で
+受信記録の `seq` を読み直し、変わっていれば何もしない。GC は保持期間を過ぎた
 終端の**ジョブ行**も消す（done / cancelled は `[gc].jobs_done_days`、failed は `jobs_failed_days`。0 で
 消さない。P4-18、[D-81](../decisions/D-081.md)）。ライブラリのダウンロードの zip（`[download].dir`）も、`[download].retention_hours` を
 過ぎたものを消す（Library から作り直せる一時ファイルで、論理削除の決まりの対象外。区分には数えず dry-run にも出ない。

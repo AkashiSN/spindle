@@ -177,6 +177,14 @@ export type UploadInfo = {
   origins: string[]
 }
 
+/** Mac で取り込んだ件の出どころと、サイドカーの下書きの版（`GET /api/inbox` の `mac_rip`） */
+export type MacRipInfo = { host: string; drive: string | null; draft_rev: number }
+
+export function macRipLabel(m: MacRipInfo | null | undefined): string | null {
+  if (m == null) return null
+  return `Mac で取り込み（${m.host} / ${m.drive ?? '不明'}）`
+}
+
 export type InboxItem = {
   id: number
   rel_dir: string
@@ -201,6 +209,8 @@ export type InboxItem = {
   destination: InboxDestination | null
   /** CD の件の照会の材料（P4-21）。CD でない件は null（旧サーバでは無い） */
   rip?: RipLookup | null
+  /** Mac の spindle-agent から送られた取り込みの出どころ。そうでない件は null（旧サーバでは無い） */
+  mac_rip?: MacRipInfo | null
   /** CD 取り込みの吸い出しの記録（ログ・cue・toc。D-106）。無ければ空か未定義 */
   rip_files?: string[]
   /** ブラウザからのアップロードの記録（アップロードで置いた件だけ）。無ければ null か未定義 */
@@ -399,6 +409,60 @@ export function refreshedDraft(base: InboxDraft, draft: InboxDraft, fresh: Inbox
   return fresh
 }
 
+/**
+ * 画面が持っている下書き。`baseRev` は、この下書き（`base`）を作った時点の Mac の下書きの版。
+ * 承認はこの版を送る（一覧の取り直しで item だけが新しい版になっても、利用者の編集は前の版から作ったもの）
+ */
+export type HeldDraft = { draft: InboxDraft; base: InboxDraft; baseRev: number | null }
+
+export function heldFrom(item: InboxItem): HeldDraft {
+  const d = draftFrom(item)
+  return { draft: d, base: d, baseRev: item.mac_rip?.draft_rev ?? null }
+}
+
+/** 利用者が直していないときだけ、新しい下書きと版を一緒に進める。直していれば held をそのまま返す */
+export function heldOnRefresh(held: HeldDraft, item: InboxItem): HeldDraft {
+  const fresh = draftFrom(item)
+  const next = refreshedDraft(held.base, held.draft, fresh)
+  if (next == null) return held
+  return { draft: next, base: fresh, baseRev: item.mac_rip?.draft_rev ?? null }
+}
+
+/** 明示の読み込み直し（編集を捨てる） */
+export function heldReload(item: InboxItem): HeldDraft {
+  return heldFrom(item)
+}
+
+/** 画面の状態: held と、最後に取り込んだ item の中身の署名（下書きの内容と版）、件のファイルの鍵 */
+export type HeldState = { held: HeldDraft; seen: string; fileKey: string }
+
+function seenOf(item: InboxItem): string {
+  return JSON.stringify([draftFrom(item), item.mac_rip?.draft_rev ?? null])
+}
+
+export function heldStateFrom(item: InboxItem, fileKey: string): HeldState {
+  return { held: heldFrom(item), seen: seenOf(item), fileKey }
+}
+
+/**
+ * 描画中に呼ぶ同期。何も変わらなければ同じオブジェクトを返す（2 回目は必ず無変更 = 再描画が収束する）。
+ * 件のファイルが変わった → 読み込み直し。item の下書き・版が変わった → 利用者が直していなければ新しい下書きと版に進み、
+ * 直していれば held（base・baseRev）をそのまま保つ
+ */
+export function syncHeld(state: HeldState, item: InboxItem, fileKey: string): HeldState {
+  if (fileKey !== state.fileKey) return { held: heldReload(item), seen: seenOf(item), fileKey }
+  const seen = seenOf(item)
+  if (seen === state.seen) return state
+  const { held } = state
+  const editing = JSON.stringify(held.draft) !== JSON.stringify(held.base)
+  if (editing) return { ...state, seen }
+  return { held: heldFrom(item), seen, fileKey }
+}
+
+export function approveQuery(held: HeldDraft): string {
+  return held.baseRev == null ? '' : `?draft_rev=${held.baseRev}`
+}
+
 /** パス照合の鍵（サーバの canonical_key の近似: NFD + casefold）。表示には使わない */
 function pathKey(s: string): string {
   return s.normalize('NFD').toLowerCase().normalize('NFD')
@@ -537,14 +601,37 @@ export function applyTracklist(
   disc: number,
   parsed: Array<{ no: number; title: string; artist: string | null }>,
 ): { draft: InboxDraft; warnings: string[] } {
-  const warnings: string[] = []
   const rows = new Map<number, number[]>()
   draft.tracks.forEach((t, i) => {
     if (t.disc_no === disc) rows.set(t.track_no, [...(rows.get(t.track_no) ?? []), i])
   })
-  const count = [...rows.values()].reduce((n, v) => n + v.length, 0)
-  if (parsed.length !== count) warnings.push(`貼り付けの行数 ${parsed.length} がディスク ${disc} の ${count} 曲と違う`)
+  const { assign, warnings } = matchTracklistRows(rows, parsed, `ディスク ${disc}`)
   const tracks = draft.tracks.map((t) => ({ ...t }))
+  for (const [at, p] of assign) {
+    const t = tracks[at]!
+    t.title = p.title
+    if (p.artist != null) {
+      t.artist = p.artist
+      t.keep_artists = false
+    }
+  }
+  return { draft: { ...draft, tracks }, warnings }
+}
+
+/**
+ * 貼り付けた行を、トラック番号 → 行の添字の表（`rows`）に突き合わせる（Inbox の承認画面と Mac の下書きで共有。
+ * 警告の文はここ 1 か所）。`label` は警告に出す範囲の名前（「ディスク 1」など）。
+ * 返す `assign` は [行の添字, 貼った行]。番号が表に無い行・番号が重複する行は含めない
+ */
+export function matchTracklistRows<P extends { no: number }>(
+  rows: Map<number, number[]>,
+  parsed: P[],
+  label: string,
+): { assign: Array<[number, P]>; warnings: string[] } {
+  const warnings: string[] = []
+  const count = [...rows.values()].reduce((n, v) => n + v.length, 0)
+  if (parsed.length !== count) warnings.push(`貼り付けの行数 ${parsed.length} が${label} の ${count} 曲と違う`)
+  const assign: Array<[number, P]> = []
   const unknown: number[] = []
   const ambiguous: number[] = []
   const covered = new Set<number>()
@@ -559,20 +646,15 @@ export function applyTracklist(
       continue
     }
     covered.add(p.no)
-    const t = tracks[at[0]!]!
-    t.title = p.title
-    if (p.artist != null) {
-      t.artist = p.artist
-      t.keep_artists = false
-    }
+    assign.push([at[0]!, p])
   }
-  if (unknown.length > 0) warnings.push(`ディスク ${disc} に無い番号: ${unknown.join(', ')}`)
+  if (unknown.length > 0) warnings.push(`${label} に無い番号: ${unknown.join(', ')}`)
   if (ambiguous.length > 0) warnings.push(`番号が重複する行には写さない: ${ambiguous.join(', ')}`)
   const missing = [...rows.keys()]
     .filter((n) => !covered.has(n) && !ambiguous.includes(n))
     .sort((a, b) => a - b)
   if (missing.length > 0) warnings.push(`未設定の行: ${missing.join(', ')}`)
-  return { draft: { ...draft, tracks }, warnings }
+  return { assign, warnings }
 }
 
 /** 送信用に整える: 前後の空白を落とし、空の date / category は null */

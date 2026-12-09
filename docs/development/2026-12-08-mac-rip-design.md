@@ -314,8 +314,9 @@ Mac (spindle-agent ui)                                 サーバ (spindle)
   - ドライブ型番は `Device Characteristics` の Vendor / Product で、AccurateRip の表の `PIONEER  - BD-RW   BDR-UD02`（オフセット +667）と引けた
   - `cd-paranoia -e -r -d /dev/rdisk4 -- "1-2[04:28.45]"` で全体を 1 本で読め、+667 を当てて AccurateRip Verified（信頼度 2）・CTDB Verified（信頼度 31）。
     ARv1 / ARv2 / CTDB は `e94e5715 2c844ee4 1a2c374c` / `81089498 4374c733 2aa4359b`。IOKit での直読みの実験は要らなかった
+  - 同じ盤をサーバ（BDR-209M）で取り込んだ rip.log と、ARv1 / ARv2 / CTDB がすべて一致した
   - ISRC は ioctl で読めた。MCN は EIO（盤に MCN が無い）。ioctl は sudo 不要で、マウント中も動く
-  - **まだ確かめていない**: 同じ盤をサーバでも取り込んだときの CRC との比較（利用者の確認待ち）、傷のある盤、Enhanced CD の実盤、別のドライブ、
+  - **まだ確かめていない**: 傷のある盤、Enhanced CD の実盤、別のドライブ、
     メディア無しの `drutil tray eject` と `MacDrive::eject()` 自体の実機確認（`diskutil eject` は DVD と、cddafs がマウント中の音楽 CD で 2 回成功）、Cloudflare Access のトークンで `/api/agent/` に届くか
 - 仕様にない判断を見つけたら止めて聞く（CLAUDE.md）。新しい判断は `docs/decisions/` の次の番号（D-123〜）で記録
 - DB のスキーマを変えるなら新しいマイグレーションを足す（既存は書き換えない）

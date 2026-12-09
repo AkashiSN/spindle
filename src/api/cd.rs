@@ -20,10 +20,11 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::cd::device::DriveState;
-use crate::cd::musicbrainz::{normalize_catno, LookupStage, ReleaseCandidate};
 use crate::cd::toc::Toc;
 use crate::cd::LookupError;
 use crate::db::now_epoch;
+use spindle_cd::lookupapi::{disc_query, lookup_inputs, lookup_response, toc_tracks};
+pub use spindle_cd::lookupapi::{LookupBody, LookupResponse, TocTrackInfo};
 
 use super::error::{error_response, error_response_with_message, ApiError};
 use super::AppState;
@@ -226,70 +227,6 @@ pub async fn eject(State(state): State<AppState>) -> Result<Response, ApiError> 
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub struct LookupBody {
-    pub toc: String,
-    /// ディスクから読んだ ISRC（`GET /api/cd/status` の `isrcs`。読めなかったトラックは null）
-    #[serde(default)]
-    pub isrcs: Vec<Option<String>>,
-    /// メディアカタログ番号（同 `mcn`）
-    #[serde(default)]
-    pub mcn: Option<String>,
-    /// ユーザが貼った MusicBrainz のリリース URL か MBID
-    #[serde(default)]
-    pub release: Option<String>,
-    /// ユーザが盤（帯・背）から読んで入れた品番（D-94）。段に関係なく常に引く
-    #[serde(default)]
-    pub catno: Option<String>,
-    /// ユーザが入れた JAN / UPC（D-94）。盤から MCN が読めなかったときだけ、バーコードの検索に使う
-    #[serde(default)]
-    pub barcode: Option<String>,
-    /// 覚えている結果を捨てて引き直す（画面の「MusicBrainz に照会」。ディスク検出の自動照会は省略）
-    #[serde(default)]
-    pub refresh: bool,
-    /// 段を打ち切らずに全部引く（画面の「さらに広げて探す」。D-64 追記 4）
-    #[serde(default)]
-    pub widen: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct LookupResponse {
-    pub discid: String,
-    /// MusicBrainz 形式の TOC（`ws/2/discid/-?toc=` に渡す形。表示・デバッグ用）
-    pub mb_toc: String,
-    pub accuraterip_id: String,
-    pub ctdb_toc_id: String,
-    /// DiscID そのもので引けた（false なら TOC の fuzzy + ISRC + バーコード）
-    pub exact: bool,
-    /// 経路（`matched_by`）付きの候補。強い経路の順
-    pub candidates: Vec<ReleaseCandidate>,
-    /// 候補に入れられなかった理由（指定リリースが読めない・トラック数が合わない）
-    pub notes: Vec<String>,
-    /// TOC の音声トラック（番号と長さ）。候補が無くても手入力フォーム（P2-4）の行数と長さの元になる
-    pub tracks: Vec<TocTrackInfo>,
-    /// どの段で止まったか（discid / ids / toc。D-64 追記 4）
-    pub stage: LookupStage,
-    /// まだ引いていない段がある（画面に「さらに広げて探す」を出す）
-    pub can_widen: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct TocTrackInfo {
-    pub number: u8,
-    /// セクタ数から（75 セクタ = 1 秒）
-    pub length_ms: u64,
-}
-
-fn toc_tracks(toc: &Toc) -> Vec<TocTrackInfo> {
-    toc.audio_track_sectors()
-        .into_iter()
-        .map(|(number, sectors)| TocTrackInfo {
-            number,
-            length_ms: u64::from(sectors) * 1000 / 75,
-        })
-        .collect()
-}
-
 pub async fn lookup(
     State(state): State<AppState>,
     body: Result<Json<LookupBody>, JsonRejection>,
@@ -320,90 +257,17 @@ pub async fn lookup(
             "musicbrainz_unavailable",
         ));
     };
-    // ISRC / MCN は MB の Lucene クエリに載せるので、形を検証してから通す（英数字 12 / 数字 13。
-    // 空と null は「無い」）。件数は TOC の音声トラック数まで
-    let audio_tracks = toc.audio_tracks().count();
-    let mut isrcs: Vec<String> = Vec::new();
-    for raw in body.isrcs.iter().flatten() {
-        let v = raw.trim().to_ascii_uppercase();
-        if v.is_empty() {
-            continue;
-        }
-        if v.len() != 12 || !v.chars().all(|c| c.is_ascii_alphanumeric()) {
+    let inputs = match lookup_inputs(&body, &toc) {
+        Ok(i) => i,
+        Err(msg) => {
             return Ok(error_response_with_message(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
-                format!("ISRC の形が不正: {raw:?}（英数字 12 文字）"),
-            ));
-        }
-        if isrcs.contains(&v) {
-            continue;
-        }
-        // 上限は走査中に見る（超えた時点で 400。Vec が入力の長さに比例して伸びない）
-        if isrcs.len() >= audio_tracks {
-            return Ok(error_response_with_message(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                format!("ISRC が音声トラック数 {audio_tracks} を超えている"),
-            ));
-        }
-        isrcs.push(v);
-    }
-    let mcn = match body.mcn.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-        None => None,
-        Some(m) if m.len() == 13 && m.chars().all(|c| c.is_ascii_digit()) => Some(m.to_owned()),
-        Some(m) => {
-            return Ok(error_response_with_message(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                format!("MCN の形が不正: {m:?}（数字 13 桁）"),
+                msg,
             ))
         }
     };
-    let barcode = match body
-        .barcode
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    {
-        None => None,
-        Some(b) if matches!(b.len(), 8 | 12 | 13) && b.chars().all(|c| c.is_ascii_digit()) => {
-            Some(b.to_owned())
-        }
-        Some(b) => {
-            return Ok(error_response_with_message(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                format!("JAN / UPC の形が不正: {b:?}（数字 8・12・13 桁）"),
-            ))
-        }
-    };
-    let catno = match body
-        .catno
-        .as_deref()
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-    {
-        None => None,
-        Some(c) if c.chars().count() <= 32 && normalize_catno(c).is_some() => Some(c),
-        Some(c) => {
-            return Ok(error_response_with_message(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                format!("品番の形が不正: {c:?}（英数字とハイフン・空白、32 文字まで）"),
-            ))
-        }
-    };
-    let query = crate::cd::musicbrainz::DiscQuery {
-        toc: &toc,
-        isrcs: &isrcs,
-        // 盤から読めた MCN が先。無いときだけ手入力の JAN を使う（D-94）
-        mcn: mcn.as_deref().or(barcode.as_deref()),
-        release: body.release.as_deref().filter(|r| !r.trim().is_empty()),
-        catno,
-        refresh: body.refresh,
-        widen: body.widen,
-    };
+    let query = disc_query(&toc, &inputs, &body);
     let result = match client.lookup(&query).await {
         Ok(r) => r,
         // 再試行しても 503（負荷制限）: 使えないのは一時的で、間を置けば通る
@@ -427,21 +291,7 @@ pub async fn lookup(
             ));
         }
     };
-    // candidates を move する前に見る
-    let can_widen = result.can_widen();
-    Ok(Json(LookupResponse {
-        discid: result.discid,
-        mb_toc: toc.musicbrainz_toc(),
-        accuraterip_id: toc.accuraterip_id().to_string(),
-        ctdb_toc_id: toc.ctdb_toc_id(),
-        exact: result.exact,
-        candidates: result.candidates,
-        notes: result.notes,
-        tracks: toc_tracks(&toc),
-        stage: result.stage,
-        can_widen,
-    })
-    .into_response())
+    Ok(Json(lookup_response(&toc, result)).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -513,23 +363,7 @@ pub async fn library(
     .into_response())
 }
 
-/// MBID（8-4-4-4-12 の 16 進）か。上流に投げる前に形を確かめる
-/// （利用者の文字列をそのまま URL に継ぎ足さない。D-82）
-pub(super) fn is_mbid(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('-').collect();
-    parts.len() == 5
-        && [8, 4, 4, 4, 12]
-            == [
-                parts[0].len(),
-                parts[1].len(),
-                parts[2].len(),
-                parts[3].len(),
-                parts[4].len(),
-            ]
-        && parts
-            .iter()
-            .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
-}
+pub(super) use spindle_cd::musicbrainz::is_mbid;
 
 /// `GET /api/cd/release-group/{id}/releases`（D-93）: リリースグループの版（表の画像のある版を先に）。
 /// Inbox の承認画面で表の画像だけ別の版（初回限定盤・BD 付き等）から取るために並べる。

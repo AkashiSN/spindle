@@ -61,6 +61,7 @@ impl Env {
             artwork: Arc::new(ArtworkStore::new(dir.path().join("thumbs"))),
             inbox: Some(Arc::new(RootDir::open(&dir.path().join("Inbox")).unwrap())),
             uploads: None,
+            macrips: None,
         });
         Self {
             dir,

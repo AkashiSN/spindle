@@ -2,6 +2,7 @@
 //! `/api/agent/*` は `agent::guard`（Bearer）で守る
 
 pub mod agent;
+pub mod agent_rips;
 pub mod albums;
 pub mod archive;
 pub mod artwork;
@@ -45,7 +46,7 @@ use axum::response::Response;
 use axum::routing::{get, patch, post, put};
 use axum::{middleware, Router};
 
-pub use state::AppState;
+pub use state::{AppState, BeforeLockHook};
 
 /// ルータを組み立てる
 pub fn router(state: AppState) -> Router {
