@@ -7,6 +7,34 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-09
+
+### Added
+
+- 出先の Mac で CD を取り込み、後でサーバの Inbox へ送る `spindle-agent ui`。Mac のブラウザにローカル画面
+  （琥珀色の帯で「Mac（ローカル）」と出る）を開き、入れた盤をサーバと同じ `spindle-cd` のコードで吸い出して
+  AccurateRip / CTDB で照合する。MusicBrainz の候補とジャケットで下書きを整え、選んだ盤を送ると Inbox に
+  「CD・Mac で取り込み」として出て、承認すれば Library に配置される（D-120〜D-125）
+- 送信は途切れても続きから再開でき、サーバで全デコードして照合してから Inbox の `CD/` に公開する。送った盤の
+  サーバでの状態（承認待ち・配置済みなど）を Mac の画面に出し、下書きを直して送り直せる。承認は Mac から送った
+  下書きの版と突き合わせる（`POST /api/inbox/:id/approve?draft_rev=N`）
+- ローカル画面の右に、サーバのライブラリの写し（`GET /api/agent/catalog` と 256px のサムネイル）を置き、
+  オフラインでも検索できる
+- `spindle-agent drive [--eject]` で、Mac に繋いだ CD ドライブの状態・オフセット・TOC・Disc ID・ISRC を表示する
+- エージェントが LAN 外でも Cloudflare Access の後ろのサーバへつながる。`cloudflared` のトークンを借り、無ければ
+  ログインを案内する（ローカル画面ではログインの小窓を出す）（D-119）
+
+### Fixed
+
+- Library から外したアルバム（消えた扱いの行が残っている）と同じ音声を同じパスへ配置すると、
+  `UNIQUE constraint failed: tracks.rel_path_key` で失敗していた。同じ音声なら消えた行を生き返らせ
+  （再生回数・プレイリストの登録が残る）、違う音声なら理由を出して断る（D-067）
+
+### Changed
+
+- CD の取り込みの中核（TOC・CRC・AccurateRip / CTDB・rip ログ・MusicBrainz・吸い出し）を `spindle-cd` クレートへ
+  切り出した。サーバの振る舞いは変わらない（D-120）
+
 ## [0.9.0] - 2026-12-06
 
 ### Added
@@ -190,7 +218,8 @@
 - YouTube（ytmusic）統合: 再生リストの購読と同期、タイトル解析、Inbox への取り込み（P3、P4）
 - 認証（argon2id、CSRF 検査）、DB の自動バックアップ、GHCR へのイメージ配布（P0、P4-12）
 
-[Unreleased]: https://github.com/AkashiSN/spindle/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/AkashiSN/spindle/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/AkashiSN/spindle/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/AkashiSN/spindle/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/AkashiSN/spindle/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/AkashiSN/spindle/compare/v0.7.0...v0.7.1
