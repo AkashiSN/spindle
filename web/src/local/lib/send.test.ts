@@ -5,6 +5,7 @@ import {
   bandSendSummary,
   canResumePaused,
   canSendDraft,
+  discBadgeLabel,
   discSendLine,
   draftFormKey,
   failureView,
@@ -391,5 +392,39 @@ describe('sendErrorMessage', () => {
   it('コードから文にし、知らないコードは本文', () => {
     expect(sendErrorMessage(new ApiError(409, 'not_done', 'x'))).toBe('取り込みが終わった盤だけ送れます')
     expect(sendErrorMessage(new ApiError(409, 'server_edited', 'サーバで編集済みのため'))).toBe('サーバで編集済みのため')
+  })
+})
+
+describe('discBadgeLabel', () => {
+  it('送ったことが無い盤・取り込み済みでない盤は取り込みの状態', () => {
+    expect(discBadgeLabel(disc('a'))).toBe('取り込み済み（未送信）')
+    expect(discBadgeLabel(disc('a', 'reading'))).toBe('読み取り中')
+    expect(discBadgeLabel(disc('a', 'failed', summary()))).toBe('失敗')
+  })
+  it('送った盤はサーバでの状態（一覧の「送信済み」と同じ文言）', () => {
+    expect(discBadgeLabel(disc('a', 'done', summary()))).toBe('サーバの Inbox で承認待ち')
+    expect(discBadgeLabel(disc('a', 'done', summary({ server_state: 'approved' })))).toBe('サーバで承認済み（配置待ち）')
+    expect(discBadgeLabel(disc('a', 'done', summary({ server_state: 'placed' })))).toBe('Library に配置済み')
+    expect(discBadgeLabel(disc('a', 'done', summary({ server_state: 'discarded', can_resend: true })))).toBe(
+      'サーバで破棄',
+    )
+    expect(discBadgeLabel(disc('a', 'done', summary({ server_state: 'placed', record_gone: true })))).toBe(
+      'Library に配置済み（サーバの記録は整理済み）',
+    )
+    expect(discBadgeLabel(disc('a', 'done', summary({ server_state: null })))).toBe('送信済み')
+  })
+  it('送っている途中・止めた・失敗した盤', () => {
+    expect(discBadgeLabel(disc('a', 'done', summary({ phase: 'queued', server_state: null })))).toBe('送信を待っています')
+    expect(discBadgeLabel(disc('a', 'done', summary({ phase: 'sending', server_state: null })))).toBe('送信中')
+    expect(
+      discBadgeLabel(
+        disc('a', 'done', summary({ phase: 'sending', server_state: 'receiving', bytes_sent: 100, bytes_total: 100 })),
+      ),
+    ).toBe('サーバで照合中')
+    expect(discBadgeLabel(disc('a', 'done', summary({ phase: 'publishing' })))).toBe('サーバの Inbox に入れています')
+    expect(discBadgeLabel(disc('a', 'done', summary({ phase: 'paused', server_state: 'receiving' })))).toBe('送信を止めました')
+    expect(
+      discBadgeLabel(disc('a', 'done', summary({ phase: 'failed', failure: { kind: 'network', message: '' } }))),
+    ).toBe('送信に失敗しました')
   })
 })

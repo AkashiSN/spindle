@@ -3,6 +3,7 @@
 
 import { ApiError } from '../../api/client'
 import type { DiscSummary, SendFailure, SendSummary, SendView, ServerRipState } from '../api'
+import { RIP_STATE_LABELS } from './discs'
 
 /** サーバでの状態の名前（文言は設計で固定） */
 export function serverStateLabel(s: ServerRipState): string {
@@ -174,6 +175,29 @@ export function discSendLine(d: DiscSummary, v: SendView | null): string | null 
       return s.failure != null ? failureView(s.failure).text : '送信に失敗しました'
     case 'sent':
       return sendStateLabel(s)
+  }
+}
+
+/**
+ * 盤の詳細の見出しの札。取り込み済みの盤は送信の状態から作る（送ったことが無ければ「取り込み済み（未送信）」、
+ * 送った後はサーバでの状態。一覧の「送信済み」の行と同じ文言）。取り込み済みでない盤は取り込みの状態
+ */
+export function discBadgeLabel(d: DiscSummary): string {
+  const s = d.send
+  if (d.state !== 'done' || s == null) return RIP_STATE_LABELS[d.state]
+  switch (s.phase) {
+    case 'queued':
+      return '送信を待っています'
+    case 'sending':
+      return isVerifying(s) ? 'サーバで照合中' : '送信中'
+    case 'publishing':
+      return 'サーバの Inbox に入れています'
+    case 'paused':
+      return '送信を止めました'
+    case 'failed':
+      return '送信に失敗しました'
+    case 'sent':
+      return sendStateLabel(s) ?? '送信済み'
   }
 }
 

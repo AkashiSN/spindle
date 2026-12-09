@@ -65,7 +65,7 @@ import {
   type CopyTarget,
 } from './lib/draft'
 import { newerRev, SaveQueues } from './lib/saveQueue'
-import { draftFormKey, publishedOnce, serverOwned } from './lib/send'
+import { discBadgeLabel, draftFormKey, publishedOnce, serverOwned } from './lib/send'
 
 const OFFSET_SOURCE_LABELS: Record<OffsetSource, string> = {
   manual: '手動で指定',
@@ -577,7 +577,7 @@ export function DiscPane({
           {form.album.trim() || '（アルバム名なし）'}
           <span className="sub">{form.album_artist.trim()}</span>
         </h2>
-        <span className={`state state-${s.state}`}>{RIP_STATE_LABELS[s.state]}</span>
+        <span className={`state state-${s.state}`}>{discBadgeLabel(s)}</span>
         <span className="spacer" />
         {cdUnavailable == null && ripNow && (
           <button type="button" onClick={doCancel} disabled={busy != null}>
