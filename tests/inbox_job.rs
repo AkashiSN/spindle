@@ -672,6 +672,121 @@ async fn rerun_after_partial_placement_reuses_files_and_adopts_rows() {
     assert!(!lib.inbox_path("AlbumA/01.flac").exists());
 }
 
+/// 1 曲の盤を配置し、Library の外へ移して走査した後の状態（ファイルが無く、行と album に
+/// `missing_since`）にする。返り値は (track id, audio_version)
+async fn place_then_vanish(lib: &Lib) -> Option<(i64, i64)> {
+    lib.add("AlbumA/01.flac", 1, "One", "A", 1)?;
+    lib.scan(1000).await;
+    let a = lib.item("AlbumA").unwrap();
+    lib.approve(
+        a.id,
+        &draft_for(&[("AlbumA/01.flac", 1, "One")], None, "Album"),
+    );
+    lib.start(false);
+    assert_eq!(lib.run_job().await, JobState::Done);
+    let (id, version): (i64, i64) = lib
+        .conn()
+        .query_row(
+            "SELECT id, audio_version FROM tracks WHERE rel_path = '_Unsorted/Artist/Album/01 One.flac'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    std::fs::remove_dir_all(lib.lib_path("_Unsorted/Artist/Album")).unwrap();
+    let c = lib.conn();
+    c.execute("UPDATE tracks SET missing_since = 5000", [])
+        .unwrap();
+    c.execute("UPDATE albums SET missing_since = 5000", [])
+        .unwrap();
+    Some((id, version))
+}
+
+/// 同じパスに同じ音声の消えた行があれば、配置はその行を生き返らせる（UNIQUE を踏まない。ID・音声の版が残る）
+#[tokio::test]
+async fn placing_the_same_audio_over_a_missing_row_revives_it() {
+    let lib = Lib::new();
+    let Some((id, version)) = place_then_vanish(&lib).await else {
+        eprintln!("ffmpeg が無いので skip");
+        return;
+    };
+    // 同じ音声（同じ seed）を別の Inbox のディレクトリから同じ宛先へ。日付だけ変えてタグを変える
+    lib.add("AlbumB/01.flac", 1, "One", "B", 1).unwrap();
+    lib.scan(6000).await;
+    let b = lib.item("AlbumB").unwrap();
+    let mut draft = draft_for(&[("AlbumB/01.flac", 1, "One")], None, "Album");
+    draft.date = Some("2025".into());
+    lib.approve(b.id, &draft);
+    assert_eq!(lib.run_job().await, JobState::Done);
+    let it = inbox::get(&lib.conn(), b.id).unwrap().unwrap();
+    assert_eq!(it.state, ItemState::Placed, "{:?}", it.error);
+    assert!(lib.lib_path("_Unsorted/Artist/Album/01 One.flac").exists());
+    assert_eq!(lib.count("SELECT count(*) FROM tracks"), 1);
+    let (got, missing, got_version, date, album_missing): (
+        i64,
+        Option<i64>,
+        i64,
+        Option<String>,
+        Option<i64>,
+    ) = lib
+        .conn()
+        .query_row(
+            "SELECT t.id, t.missing_since, t.audio_version, t.date, a.missing_since
+               FROM tracks t JOIN albums a ON a.id = t.album_id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(got, id);
+    assert_eq!(missing, None);
+    assert_eq!(got_version, version, "タグだけの違いで音声の版を上げない");
+    assert_eq!(
+        date.as_deref(),
+        Some("2025"),
+        "内容は今のファイルに合わせる"
+    );
+    assert_eq!(album_missing, None);
+    assert!(it.placed_album_id.is_some());
+}
+
+/// 同じパスに別の音声の消えた行があれば、配置は理由つきで失敗し、Library と DB を変えない
+#[tokio::test]
+async fn placing_other_audio_over_a_missing_row_fails_and_rolls_back() {
+    let lib = Lib::new();
+    let Some((id, version)) = place_then_vanish(&lib).await else {
+        eprintln!("ffmpeg が無いので skip");
+        return;
+    };
+    lib.add("AlbumB/01.flac", 9, "One", "B", 1).unwrap();
+    lib.scan(6000).await;
+    let b = lib.item("AlbumB").unwrap();
+    lib.approve(
+        b.id,
+        &draft_for(&[("AlbumB/01.flac", 1, "One")], None, "Album"),
+    );
+    assert_eq!(lib.run_job().await, JobState::Done);
+    let it = inbox::get(&lib.conn(), b.id).unwrap().unwrap();
+    assert_eq!(it.state, ItemState::Failed);
+    let reason = it.error.unwrap_or_default();
+    assert!(
+        reason.contains("消えた行") && reason.contains(&format!("track {id}")),
+        "{reason}"
+    );
+    // Library に置いたファイルは消え、行は消えたまま、Inbox は残る
+    assert!(!lib.lib_path("_Unsorted/Artist/Album/01 One.flac").exists());
+    assert_eq!(lib.count("SELECT count(*) FROM tracks"), 1);
+    let (missing, got_version): (Option<i64>, i64) = lib
+        .conn()
+        .query_row(
+            "SELECT missing_since, audio_version FROM tracks WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(missing, Some(5000));
+    assert_eq!(got_version, version);
+    assert!(lib.inbox_path("AlbumB/01.flac").exists());
+}
+
 // ---------------------------------------------------------------- クラッシュ境界と競合
 
 /// 前のプロセスが placing のまま落ちた件（ファイルはまだ何も置いていない）は、次のジョブが

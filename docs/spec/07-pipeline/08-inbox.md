@@ -93,6 +93,9 @@ Inbox/ に配置（ポーリング検出）
   ファイルの音声の指紋が承認時に読んだものと一致することを確かめる。どれかが外れたら `Changed`（取り込みは
   `pending` に戻して再承認）。衝突・不足は取り込みを `failed` にして理由を残し、この呼び出しで置いたファイルは
   片付ける。
+  登録で同じパスの行は `missing_since` を問わず引く: 同じ音声の消えた行（Library の外へ移して走査した後に同じ盤を
+  配置した）は走査の復活と同じ規則で生き返らせて使い（ID と音声の版が残る）、別の音声の消えた行は衝突にする
+  （[D-67](../../decisions/D-067.md) 追記 4）。
 - **状態遷移は CAS。** `approve` / `reject` / `reopen` と worker の `approved → placing` は
   `UPDATE … WHERE id = ? AND state IN (…)` で行い（`db::inbox::transition`）、読んでから書くまでの間に
   他（API / worker / 走査）が動かした取り込みを上書きしない（API は 409 `state`、worker はその取り込みを飛ばす）。
