@@ -3,10 +3,10 @@
 // 失敗した盤もここに残して状態を出す）、次に「送信済み」（サーバでの状態）、次に
 // 「うまく取り込めなかった盤」（理由と「取り込み直す」）、末尾に読めない盤のディレクトリ
 
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import type { RipProgress } from '../lib/cdRip'
 import { formatBytes } from '../lib/settings'
-import type { DiscList as List, DiscSummary, SendView } from './api'
+import type { DiscList as List, DiscSummary, SendView, TrashList } from './api'
 import { RIP_STATE_LABELS, discSections, ripProgressText, verdictHeadline, verdictMark } from './lib/discs'
 import {
   discSendLine,
@@ -16,6 +16,7 @@ import {
   sendErrorMessage,
   sendStateLabel,
 } from './lib/send'
+import { trashLine, trashReasonLabel } from './lib/trash'
 
 export type SendPlan = ReturnType<typeof planSend>
 
@@ -32,6 +33,10 @@ interface Props {
   sendView: SendView | null
   /** 選んだ盤を送る（送り方ごとに分けたもの） */
   onSend: (plan: SendPlan) => Promise<void>
+  /** Mac から消す予定の盤（まだ取れていなければ null） */
+  trash: TrashList | null
+  /** 削除待ちの盤を戻す（409 は本文の文で失敗する） */
+  onRestore: (key: string) => Promise<void>
 }
 
 function Row({
@@ -82,10 +87,18 @@ function Row({
   )
 }
 
-export function DiscList({ list, error, progress, selectedId, onSelect, onRerip, reripping, sendView, onSend }: Props) {
+export function DiscList({ list, error, progress, selectedId, onSelect, onRerip, reripping, sendView, onSend, trash, onRestore }: Props) {
   const [checked, setChecked] = useState<ReadonlySet<string>>(new Set())
   const [sending, setSending] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
+  const [restoring, setRestoring] = useState<string | null>(null)
+  const [restoreError, setRestoreError] = useState<string | null>(null)
+  // 「残り N 日」は 1 分ごとに数え直す
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
+  useEffect(() => {
+    const t = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 60_000)
+    return () => clearInterval(t)
+  }, [])
   if (list == null) {
     return error != null ? <div className="message error pad">{error}</div> : <div className="empty">読み込んでいます…</div>
   }
@@ -118,6 +131,19 @@ export function DiscList({ list, error, progress, selectedId, onSelect, onRerip,
       .catch((e: unknown) => setSendError(sendErrorMessage(e)))
       .finally(() => setSending(false))
   }
+  const restore = (key: string) => {
+    setRestoring(key)
+    setRestoreError(null)
+    onRestore(key)
+      .catch((e: unknown) => setRestoreError(sendErrorMessage(e)))
+      .finally(() => setRestoring(null))
+  }
+  const trashCount = trash == null ? 0 : trash.items.length + trash.broken.length
+  const restoreButton = (key: string) => (
+    <button type="button" className="small" disabled={restoring != null} onClick={() => restore(key)}>
+      {restoring === key ? '戻しています…' : '戻す'}
+    </button>
+  )
   return (
     <>
       {error != null && <div className="message error pad">{error}</div>}
@@ -191,6 +217,36 @@ export function DiscList({ list, error, progress, selectedId, onSelect, onRerip,
               sendLine={(d.send != null ? sendStateLabel(d.send) : null) ?? '送信済み'}
             />
           ))}
+        </>
+      )}
+      {trash != null && trashCount > 0 && (
+        <>
+          <div className="sect">Mac から消す予定</div>
+          {trash.items.map((t) => (
+            <div key={t.key} className="disc trash-item">
+              <div className="body">
+                <div className="name">{t.album || '（アルバム名なし）'}</div>
+                <div className="meta">
+                  {t.album_artist && <span className="artist">{t.album_artist}</span>}
+                  {t.bytes > 0 && <span>{formatBytes(t.bytes)}</span>}
+                </div>
+                <div className="send-line">{trashLine(t.purge_at, nowSec)}</div>
+                <div className="send-line">{trashReasonLabel(t.reason)}</div>
+              </div>
+              {restoreButton(t.key)}
+            </div>
+          ))}
+          {trash.broken.map((b) => (
+            <div key={b.dir} className="disc trash-item" title={b.dir}>
+              <div className="body">
+                <div className="name">読めない削除待ち</div>
+                <div className="send-line warn">{b.reason}</div>
+                {b.purge_at != null && <div className="send-line">{trashLine(b.purge_at, nowSec)}</div>}
+              </div>
+              {restoreButton(b.dir)}
+            </div>
+          ))}
+          {restoreError != null && <div className="message error pad">{restoreError}</div>}
         </>
       )}
       {sec.failed.length > 0 && (

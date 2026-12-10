@@ -45,6 +45,7 @@ import {
 } from './api'
 import { DraftForm } from './DraftForm'
 import { SendPanel, type SendActions } from './SendPanel'
+import { libraryCheckNote } from './lib/trash'
 import { ConflictStore, conflictRefetch, conflictReloaded, type Kept } from './lib/conflictStore'
 import {
   EDGE_NOTE,
@@ -148,6 +149,10 @@ export interface DiscPaneProps {
   /** 送信の待ち行列の進み具合 */
   sendView: SendView | null
   sendActions: SendActions
+  /** 削除待ちが保持される日数 */
+  retentionDays: number
+  /** 盤が削除待ちへ移った（一覧と削除待ちを取り直す） */
+  onTrashed: () => void
 }
 
 export function DiscPane({
@@ -163,6 +168,8 @@ export function DiscPane({
   onReload,
   sendView,
   sendActions,
+  retentionDays,
+  onTrashed,
 }: DiscPaneProps) {
   const id = detail.summary.id
   const s = detail.summary
@@ -662,7 +669,10 @@ export function DiscPane({
         actions={sendActions}
         draftUnsaved={dirty || inFlight > 0}
         onReload={() => void onReload()}
+        retentionDays={retentionDays}
+        onTrashed={onTrashed}
       />
+      {libraryCheckNote(s.send) != null && <p className="note warn">{libraryCheckNote(s.send)}</p>}
 
       {/* 候補（MusicBrainz）と品番・JAN。送った盤は選び直せないので隠す */}
       {sentOnce ? (

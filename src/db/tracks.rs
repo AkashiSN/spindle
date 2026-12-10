@@ -940,3 +940,37 @@ pub fn tag_keys(conn: &Connection) -> Result<Vec<TagKeyUsage>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
+
+/// `md5s` のどれかを `audio_md5` に持つ active（`missing_since IS NULL`）なトラックの `(audio_md5, rel_path)`。
+/// `rel_path_key` の順（Mac の確認が同じ MD5 の複数の行を決まった順に読む）。値は個数分の `?` でバインドする
+pub fn active_rel_paths_by_audio_md5(
+    conn: &Connection,
+    md5s: &[[u8; 16]],
+) -> Result<Vec<([u8; 16], String)>> {
+    if md5s.is_empty() {
+        return Ok(Vec::new());
+    }
+    let marks = (1..=md5s.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT audio_md5, rel_path FROM tracks
+          WHERE missing_since IS NULL AND audio_md5 IN ({marks})
+          ORDER BY rel_path_key"
+    );
+    let params: Vec<&dyn rusqlite::ToSql> =
+        md5s.iter().map(|m| m as &dyn rusqlite::ToSql).collect();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params.as_slice(), |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (md5, path) = row?;
+        if let Ok(md5) = <[u8; 16]>::try_from(md5.as_slice()) {
+            out.push((md5, path));
+        }
+    }
+    Ok(out)
+}

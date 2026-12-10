@@ -29,7 +29,9 @@ use spindle_agent::send::state::{current_send, FailureKind, SendPhase, SendState
 use spindle_agent::server::{HttpServer, Server};
 use spindle_agent::sync::Paths;
 use spindle_agent::tools::{Tool, ToolInfo, ToolReport};
-use spindle_agent::ui::{new_send_queue, router as local_router, ServerFactory, UiState};
+use spindle_agent::ui::{
+    new_cleanup, new_send_queue, router as local_router, ServerFactory, UiState,
+};
 use spindle_cd::device::DiscIds;
 use spindle_cd::fake::{self, FakeDrive, FakeLookup, FakeReader, MemStore};
 use spindle_cd::sendproto::ServerRipState;
@@ -308,7 +310,15 @@ fn agent(url: &str, token: &str) -> Agent {
     let store = Arc::new(StagingStore::new(&state_dir));
     let events = EventBus::new();
     // 回線の失敗を自動でやり直さない（切れたら Failed(Network) で止まり、「続きから送る」で続ける）
-    let send = new_send_queue(&store, Arc::new(factory()), &events, None, Vec::new());
+    let (trash, cleanup) = new_cleanup(&state_dir, &store, &events, None);
+    let send = new_send_queue(
+        &store,
+        Arc::new(factory()),
+        &events,
+        None,
+        Vec::new(),
+        Some(Arc::clone(&cleanup)),
+    );
     let shutdown = CancellationToken::new();
     send.spawn(shutdown.clone());
     let state = Arc::new(UiState {
@@ -336,6 +346,8 @@ fn agent(url: &str, token: &str) -> Agent {
         settings: Arc::new(RipSettingsStore::new(&state_dir)),
         progress: Arc::default(),
         send,
+        trash,
+        cleanup,
     });
     Agent {
         _dir: dir,

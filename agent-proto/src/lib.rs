@@ -278,11 +278,18 @@ pub struct ProgressRequest {
 }
 
 /// `GET /api/agent/rip-settings`: Mac での吸い出しに使う、サーバの設定の写し
-/// （`[encode].flac_compression`・`[rip].retry_on_mismatch`）
+/// （`[encode].flac_compression`・`[rip].retry_on_mismatch`・`[gc].retention_days`）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RipSettings {
     pub flac_compression: u8,
     pub retry_on_mismatch: u32,
+    /// Mac の後始末で「ごみ箱へ移す」ものを残す日数（サーバの `[gc].retention_days` の写し）
+    #[serde(default = "default_trash_retention_days")]
+    pub trash_retention_days: u32,
+}
+
+fn default_trash_retention_days() -> u32 {
+    7
 }
 
 impl Default for RipSettings {
@@ -291,6 +298,7 @@ impl Default for RipSettings {
         Self {
             flac_compression: 8,
             retry_on_mismatch: 2,
+            trash_retention_days: default_trash_retention_days(),
         }
     }
 }

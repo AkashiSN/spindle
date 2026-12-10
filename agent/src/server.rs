@@ -15,8 +15,8 @@ use reqwest::header::{
 };
 use reqwest::StatusCode;
 use spindle_cd::sendproto::{
-    BeginRequest, ChunkResponse, DraftUpdate, DraftUpdated, PublishRequest, RipStatus,
-    StatusBatchRequest, StatusBatchResponse,
+    BeginRequest, ChunkResponse, DraftUpdate, DraftUpdated, LibraryAudio, LibraryAudioRequest,
+    LibraryAudioResponse, PublishRequest, RipStatus, StatusBatchRequest, StatusBatchResponse,
 };
 
 use crate::access::{
@@ -132,6 +132,8 @@ pub trait Server {
     /// 200 件ずつに分けて問い合わせ、入力の順に返す
     fn rip_status(&self, rip_ids: &[String]) -> Result<Vec<RipStatus>>;
     fn rip_draft(&self, rip_id: &str, u: &DraftUpdate) -> Result<DraftUpdated>;
+    /// 盤の全トラックの PCM MD5 を Library の実ファイルで確かめる（`POST /api/agent/library/audio`。計画 6）
+    fn library_audio(&self, req: &LibraryAudioRequest) -> Result<LibraryAudio>;
 }
 
 /// `Content-Range: bytes <start>-<end>/<total>` の開始が `offset` なら総サイズを返す
@@ -664,6 +666,15 @@ impl Server for HttpServer {
                 .json(u),
         )?;
         rip_json(res)
+    }
+
+    fn library_audio(&self, req: &LibraryAudioRequest) -> Result<LibraryAudio> {
+        let res = self.send(
+            self.auth(self.client.post(self.url("api/agent/library/audio")?))?
+                .json(req),
+        )?;
+        let b: LibraryAudioResponse = rip_json(res)?;
+        Ok(b.audio)
     }
 
     fn artwork(&self, hash: &str, out: &mut dyn Write) -> Result<bool> {

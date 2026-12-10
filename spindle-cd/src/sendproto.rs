@@ -12,6 +12,32 @@ pub const SERVER_CHUNK_MAX: usize = 32 << 20;
 /// agent が 1 回に送る断片の大きさ
 pub const AGENT_CHUNK: usize = 8 << 20;
 
+/// `POST /api/agent/library/audio` が 1 回に受ける MD5 の数の上限（1 枚の CD は 99 トラックまで）
+pub const LIBRARY_AUDIO_MAX: usize = 99;
+
+/// Mac の盤の全トラックの PCM MD5 を Library の実ファイルで確かめる要求。1 ファイル 1 要素
+/// （重複を畳まない。要素数がファイル数）。16 進 32 桁
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryAudioRequest {
+    pub pcm_md5s: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryAudio {
+    /// 全部の MD5 を Library の実ファイルで確かめた
+    Verified,
+    /// どれかの MD5 が Library に無い
+    Absent,
+    /// DB にはあるが、実ファイルで確かめられない（消えている・読めない・違う）か、重複があって決められない
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryAudioResponse {
+    pub audio: LibraryAudio,
+}
+
 /// `rip_id` として正しいか（32 桁の小文字 16 進。パスに使うので他は通さない）
 pub fn is_rip_id(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))

@@ -74,19 +74,8 @@ fn own_mac(inbox: &RootDir, rel_dir: &RelPath, g: &Generation) -> Option<MacEntr
 fn manifest_md5s(m: &RipManifest) -> Result<Vec<[u8; 16]>, MacRipError> {
     let mut set = BTreeSet::new();
     for f in &m.files {
-        let s = f.pcm_md5.as_bytes();
-        if s.len() != 32 {
-            return Err(bad(format!("{} の pcm_md5 が不正", f.name)));
-        }
-        let mut out = [0u8; 16];
-        for (i, pair) in s.chunks(2).enumerate() {
-            let hi = (pair[0] as char).to_digit(16);
-            let lo = (pair[1] as char).to_digit(16);
-            match (hi, lo) {
-                (Some(h), Some(l)) => out[i] = (h * 16 + l) as u8,
-                _ => return Err(bad(format!("{} の pcm_md5 が不正", f.name))),
-            }
-        }
+        let out = super::library_audio::parse_md5_hex(&f.pcm_md5)
+            .ok_or_else(|| bad(format!("{} の pcm_md5 が不正", f.name)))?;
         set.insert(out);
     }
     Ok(set.into_iter().collect())

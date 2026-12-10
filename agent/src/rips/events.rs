@@ -6,7 +6,7 @@ use spindle_cd::device::DriveState;
 use spindle_cd::lookupapi::TocTrackInfo;
 use spindle_cd::rip::RipProgress;
 use spindle_cd::riplog::OffsetSource;
-use spindle_cd::sendproto::{draft_sha256, ServerRipState};
+use spindle_cd::sendproto::{draft_sha256, LibraryAudio, ServerRipState};
 use spindle_cd::verdict::DiscVerdict;
 use tokio::sync::broadcast;
 
@@ -72,6 +72,9 @@ pub struct SendSummary {
     /// 一度でも公開された（[`crate::send::state::SendState::published_once`]）。真なら候補を選び直せず、
     /// 破棄・記録無しと確かめるまで照合し直せない
     pub published: bool,
+    /// 最後に Library の実ファイルで確かめられなかった答え（`absent` / `unconfirmed`。計画 6）。
+    /// 画面は「Library の実ファイルで確かめられないため、Mac に残しています」などを出す
+    pub library_check: Option<LibraryAudio>,
 }
 
 fn send_summary_of(r: &DiscRecord, d: &DraftFile) -> Option<SendSummary> {
@@ -92,6 +95,7 @@ fn send_summary_of(r: &DiscRecord, d: &DraftFile) -> Option<SendSummary> {
         can_resend: !record_gone && last.is_some_and(|s| s.can_resend),
         record_gone,
         published: st.published_once(),
+        library_check: st.library_check.as_ref().map(|c| c.audio),
     })
 }
 
@@ -132,6 +136,8 @@ pub enum LocalEvent {
     SendChanged {
         id: DiscId,
     },
+    /// 盤を削除待ちへ移した・削除待ちが変わった（状態を持たない。受け手は一覧と削除待ちを取り直す）
+    TrashChanged,
 }
 
 #[derive(Clone)]

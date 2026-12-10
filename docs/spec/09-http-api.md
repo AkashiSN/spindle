@@ -184,8 +184,9 @@ GET    /api/agent/catalog                         If-None-Match 可 → 200 { ge
                                                   「ライブラリ」（サーバの目録の写し）。active なアルバムと active なトラックだけ。並びはカテゴリの
                                                   sort_key → アルバムアーティスト → アルバム、曲はディスク番号 → トラック番号。ETag は albums の
                                                   JSON の sha256（generated_at を含めない）。差分は返さず、変われば全体を返す（D-121）
-GET    /api/agent/rip-settings                    → 200 { flac_compression, retry_on_mismatch }（`[encode].flac_compression`・`[rip].retry_on_mismatch`）。
-                                                  Bearer 必須（401）。Mac の取り込みがサーバと同じ値で吸うための写し。「ライブラリを更新」のときだけ取る（D-123）
+GET    /api/agent/rip-settings                    → 200 { flac_compression, retry_on_mismatch, trash_retention_days }（`[encode].flac_compression`・
+                                                  `[rip].retry_on_mismatch`・`[gc].retention_days`）。Bearer 必須（401）。Mac の取り込みがサーバと同じ値で吸うための写しと、
+                                                  Mac の削除待ちの保持期間（D-126）。「ライブラリを更新」のときだけ取る（D-123）
 GET    /api/agent/artwork/:hash                   → 200 image/webp（256px のサムネイル。原画像は返さない。immutable で長くキャッシュ可）。
                                                   400 bad_request（64 桁の 16 進でない）、404 not_found（サムネイルが無い）、503 artwork_unavailable
 POST   /api/agent/rips                            BeginRequest { manifest: RipManifest, resend? } → 200 RipStatus（受信中 / 既存の状態）。Mac の取り込みの送信の
@@ -205,6 +206,11 @@ PUT    /api/agent/rips/:rip_id/draft              DraftUpdate { base_rev, draft,
                                                   /api/agent/rips/* はどれも、受信記録が別の端末のものなら何も書かずに 403 rip_owner（一括の問い合わせは
                                                   1 つでも含めば全体）。Bearer 必須（401）。`[paths].inbox` が無ければ 503 inbox_unavailable。
                                                   誤りの本文は { error, message }。照合の失敗は誤りにせず、状態の files[].verify に failed で出す
+POST   /api/agent/library/audio                   { pcm_md5s: [16 進 32 桁] }（1 ファイル 1 要素。重複を畳まない。1〜99 個）→ 200 { audio: verified | absent |
+                                                  unconfirmed }。Mac の後始末で、盤の全トラックの音声が Library の実ファイルにあるかを確かめる（受信記録に依らない）。
+                                                  要求に重複があれば unconfirmed、active な行が無い MD5 があれば absent、行の実ファイルを開いて音声ハッシュが合う行が
+                                                  どの MD5 にもあれば verified、それ以外は unconfirmed（§7.11「Mac 側の後始末」、D-126）。400 bad_request（空・99 個超・
+                                                  16 進でない）、503 library_unavailable。Bearer 必須（401）
 // CatalogAlbum = { id, category, albumartist, album, date, catalog_numbers: [品番], barcodes: [JAN], artwork: sha256 | null,
 //                  tracks: [{ disc_no, track_no, title, artist, duration_ms }] }
 //                （品番と JAN はトラックのタグを重複なしの昇順に集めた一覧。D-121）

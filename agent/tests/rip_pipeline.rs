@@ -175,6 +175,7 @@ async fn rip_disc_uses_server_retry_count() {
         FakeLookup::verifying(&other_pcm()).unwrap(),
         RipSettings {
             retry_on_mismatch: 2,
+            trash_retention_days: 7,
             flac_compression: 5,
         },
         reader.clone(),
@@ -203,6 +204,7 @@ async fn core_env_clamps_compression_like_server() {
         FakeLookup::failing(),
         RipSettings {
             retry_on_mismatch: 0,
+            trash_retention_days: 7,
             flac_compression: 12,
         },
         reader.clone(),
@@ -228,6 +230,7 @@ async fn pipeline_parts_reload_settings_each_time() {
     let s = RipSettings {
         flac_compression: 3,
         retry_on_mismatch: 1,
+        trash_retention_days: 7,
     };
     settings.save(&s, 1).unwrap();
     assert_eq!(parts.env().unwrap().settings, s);

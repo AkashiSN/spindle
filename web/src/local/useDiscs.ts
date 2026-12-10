@@ -5,6 +5,7 @@
 // - progress: 取り込み中の盤の進み具合（相は progress の phase から）
 // - draft_saved / send_changed: 状態を持たないので、その盤を取り直して一覧の 1 件と（開いていれば）詳細を差し替える
 // - send: 送信の待ち行列の進み具合（SendView）をそのまま差し替える
+// - trash_changed: 削除待ちと一覧を取り直す（盤が削除待ちへ移る・戻る。開いていた盤が無くなれば選択を外す）
 // - resync / 繋がった: 一覧・開いている盤・ドライブ（/api/local/status）・送信の進み具合（/api/local/send）を取り直す
 //
 // 古い応答で新しい状態を上書きしない: 出来事と取得の始まりに通し番号（tick）を振り、盤ごと・ドライブごとに
@@ -21,7 +22,9 @@ import {
   getDiscs,
   getSend,
   getStatus,
+  getTrash,
   type SendView,
+  type TrashList,
   type DiscDetail,
   type DiscList,
   type DiscSummary,
@@ -58,6 +61,10 @@ export interface DiscsState {
   send: SendView | null
   /** 送信の進み具合を取り直す（送信の操作の直後など） */
   reloadSend: () => void
+  /** Mac から消す予定の盤（まだ取れていなければ null） */
+  trash: TrashList | null
+  /** 削除待ちを取り直す（戻す・Mac からも消すの直後など。盤の一覧も取り直す） */
+  reloadTrash: () => void
 }
 
 function message(e: unknown): string {
@@ -73,6 +80,8 @@ export function useDiscs(enabled: boolean): DiscsState {
   const [detail, setDetail] = useState<DiscDetail | null>(null)
   const [detailError, setDetailError] = useState<string | null>(null)
   const [send, setSend] = useState<SendView | null>(null)
+  const [trash, setTrash] = useState<TrashList | null>(null)
+  const trashGen = useRef(new Latest())
   const selectedRef = useRef<string | null>(null)
   const listGen = useRef(new Latest())
   /** 一度でも自動で盤を選んだか（最初の一覧で選ぶ） */
@@ -174,6 +183,9 @@ export function useDiscs(enabled: boolean): DiscsState {
         const merged: DiscList = { discs: [...kept, ...discs], broken: got.broken }
         setList(() => merged)
         setListError(null)
+        // 開いている盤が一覧から無くなった（削除待ちへ移った）: 選択を外す
+        if (selectedRef.current != null && !ids.has(selectedRef.current) && !kept.some((d) => d.id === selectedRef.current))
+          select(null)
         if (selectedRef.current == null) {
           const ripping = merged.discs.find(isRipping)
           if (ripping) select(ripping.id)
@@ -224,12 +236,30 @@ export function useDiscs(enabled: boolean): DiscsState {
       })
   }, [next, applySend])
 
-  // 最初の一覧と送信の進み具合
+  const loadTrash = useCallback(() => {
+    const gen = trashGen.current.next()
+    getTrash()
+      .then((t) => {
+        if (trashGen.current.isCurrent(gen)) setTrash(t)
+      })
+      .catch(() => {
+        // 401 は onUnauthorized が知らせる。ほかは次の出来事で追いつく（前の値を残す）
+      })
+  }, [])
+
+  /** 盤が削除待ちへ移る・戻るので、一覧と削除待ちを一緒に取り直す */
+  const reloadTrash = useCallback(() => {
+    reloadList()
+    loadTrash()
+  }, [reloadList, loadTrash])
+
+  // 最初の一覧・送信の進み具合・削除待ち
   useEffect(() => {
     if (!enabled) return
     reloadList()
     reloadSend()
-  }, [enabled, reloadList, reloadSend])
+    loadTrash()
+  }, [enabled, reloadList, reloadSend, loadTrash])
 
   useLocalEvents(enabled, {
     onDrive: (d) => {
@@ -275,8 +305,10 @@ export function useDiscs(enabled: boolean): DiscsState {
       progressAt.bump(disc)
       setProgress((cur) => ({ ...cur, [disc]: p }))
     },
+    onTrashChanged: reloadTrash,
     onResync: () => {
       reloadList()
+      loadTrash()
       void reloadDetail()
       reloadDrive()
       reloadSend()
@@ -298,5 +330,7 @@ export function useDiscs(enabled: boolean): DiscsState {
     reloadDetail,
     send,
     reloadSend,
+    trash,
+    reloadTrash,
   }
 }

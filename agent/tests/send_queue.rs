@@ -60,6 +60,7 @@ fn env(retry_delays: Vec<Duration>) -> T {
         events: events.clone(),
         busy: Arc::new(move || b.lock().unwrap().clone()),
         retry_delays,
+        cleanup: None,
     });
     T {
         _dir: dir,

@@ -14,7 +14,7 @@ use spindle_agent::rips::store::{DiscId, NewDisc, StagingStore};
 use spindle_agent::server::Server;
 use spindle_agent::sync::Paths;
 use spindle_agent::tools::{Tool, ToolInfo, ToolReport};
-use spindle_agent::ui::{new_send_queue, router, ServerFactory, UiState};
+use spindle_agent::ui::{new_cleanup, new_send_queue, router, ServerFactory, UiState};
 use spindle_agent::Error;
 use spindle_cd::coverart::CoverArtClient;
 use spindle_cd::device::DiscIds;
@@ -86,12 +86,14 @@ fn env_with(o: Opts) -> Env {
     };
     let store = Arc::new(StagingStore::new(&state_dir));
     let events = EventBus::new();
+    let (trash, cleanup) = new_cleanup(&state_dir, &store, &events, o.rips.as_ref());
     let send = new_send_queue(
         &store,
         Arc::new(no_server()),
         &events,
         o.rips.as_ref(),
         Vec::new(),
+        None,
     );
     let state = Arc::new(UiState {
         port: PORT,
@@ -113,6 +115,8 @@ fn env_with(o: Opts) -> Env {
         settings: Arc::new(RipSettingsStore::new(&state_dir)),
         progress: Arc::default(),
         send,
+        trash,
+        cleanup,
     });
     Env { _dir: dir, state }
 }
@@ -623,6 +627,8 @@ async fn cancel_without_rip_is_409_not_ripping() {
         settings: Arc::new(RipSettingsStore::new(&e.state.paths.state_dir)),
         progress: Arc::default(),
         send: Arc::clone(&e.state.send),
+        trash: Arc::clone(&e.state.trash),
+        cleanup: Arc::clone(&e.state.cleanup),
     });
     let e = Env {
         _dir: e._dir,
@@ -669,6 +675,8 @@ fn env_with_manager(reader: Arc<dyn spindle_cd::rip::DiscReader>) -> (Env, Arc<R
         settings: Arc::new(RipSettingsStore::new(&e.state.paths.state_dir)),
         progress: Arc::default(),
         send: Arc::clone(&e.state.send),
+        trash: Arc::clone(&e.state.trash),
+        cleanup: Arc::clone(&e.state.cleanup),
     });
     (
         Env {

@@ -25,7 +25,7 @@ use spindle_agent::server::fake::{FakePause, FakeServer};
 use spindle_agent::server::Server;
 use spindle_agent::sync::Paths;
 use spindle_agent::tools::{Tool, ToolInfo, ToolReport};
-use spindle_agent::ui::{new_send_queue, router, ServerFactory, UiState};
+use spindle_agent::ui::{new_cleanup, new_send_queue, router, ServerFactory, UiState};
 use spindle_cd::device::DiscIds;
 use spindle_cd::fake;
 use spindle_cd::riplog::{OffsetSource, RipOrigin, RipReport, TrackCrcs, TrackRead};
@@ -84,12 +84,14 @@ fn env_with(
         root,
     };
     let rips = make_rips(&paths, Arc::clone(&store), events.clone());
+    let (trash, cleanup) = new_cleanup(&state_dir, &store, &events, rips.as_ref());
     let send = new_send_queue(
         &store,
         Arc::new(factory(server.clone())),
         &events,
         rips.as_ref(),
         Vec::new(),
+        None,
     );
     let shutdown = CancellationToken::new();
     send.spawn(shutdown.clone());
@@ -115,6 +117,8 @@ fn env_with(
         settings: Arc::new(RipSettingsStore::new(&state_dir)),
         progress: Arc::default(),
         send,
+        trash,
+        cleanup,
     });
     Env {
         _dir: dir,

@@ -7,6 +7,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Mac の取り込みの後始末。送った盤が Library に配置され、サーバが Library の実ファイルに同じ音声があると確かめると、
+  Mac のステージングの盤を「削除待ち」に移し、保持期間（サーバの `[gc].retention_days` の写し。既定 7 日）の後に消す。
+  サーバが「同じ音声の盤がもう Library にあります」と断った盤も同じ。期間中は一覧の「Mac から消す予定」から「戻す」で
+  戻せる。サーバで破棄された盤は自動では消さず、「Mac からも消す」を選んだときだけ削除待ちに移す（D-126）
+- 盤の全トラックの音声が Library の実ファイルにあるかを確かめる `POST /api/agent/library/audio`。
+  `GET /api/agent/rip-settings` は保持期間の `trash_retention_days` も返す
+
 ## [0.10.0] - 2026-12-09
 
 ### Added

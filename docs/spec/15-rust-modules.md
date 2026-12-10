@@ -64,7 +64,8 @@ src/
 │   │                    begin.rs（マニフェストの検証と再送の状態機械。純粋）、receive.rs（begin・チャンク・触れたときの復旧）、
 │   │                    verify.rs（sha256 と全デコードの照合）、verifier.rs（照合係。要求の外で 1 つずつ）、publish.rs（タグ・
 │   │                    サイドカーを組み立てて CD/… へ 1 回の rename）、status.rs（状態の問い合わせと却下の記録）、draft.rs
-│   │                    （Mac の下書きの重ねと版つきの更新）
+│   │                    （Mac の下書きの重ねと版つきの更新）、library_audio.rs（Mac の後始末のための Library の実ファイルの
+│   │                    音声の確認。判定は純粋。D-126）
 │   └── ytmusic/         metadata.rs（メタデータプラグインのプロトコル v1 と呼び出し。D-69）、
 │                        downloader.rs（yt-dlp の dump / download、remux、タグ、Archive、Inbox への配置と
 │                        spindle-inbox.json。D-70）、sidecar.rs（spindle-inbox.json の読み書き。Inbox と共有）、
@@ -105,7 +106,7 @@ src/
 │   ├── auth.rs          argon2id / セッション Cookie / CSRF / trusted_cidrs のミドルウェア
 │   ├── devices.rs       端末 API（UI 向け。`/api/devices*`）
 │   ├── agent.rs         エージェント API（`/api/agent/*`）と Bearer のミドルウェア（auth::guard の外。D-99）
-│   ├── agent_rips.rs    Mac の取り込みの受け口 `/api/agent/rips/*`（§7.11、D-124）
+│   ├── agent_rips.rs    Mac の取り込みの受け口 `/api/agent/rips/*` と `/api/agent/library/audio`（§7.11、D-124 / D-126）
 │   ├── state.rs  error.rs   AppState、`{ "error": code }` 応答
 └── web/                 SPA を rust-embed で同梱
 
@@ -123,13 +124,16 @@ agent/                   ワークスペースのクレート `spindle-agent`（
 │   ├── manager.rs       ドライブの見張り（1 秒）と自動開始・取り込み直し・取り消し・排出・再照合の入口。空き容量・外部コマンドの判断
 │   ├── recheck.rs       ディスクなしの再照合（`OfflineDrive` + 保存 PCM を `rip_core` へ。反映は世代の切り替え）
 │   ├── offsets.rs       学習オフセットの置き場（`cd/offsets.json`。`OffsetStore` の Mac 版）
-│   ├── settings.rs      サーバから写した吸い出しの設定（`cd/rip-settings.json`）
-│   └── events.rs        ローカル画面へ流す出来事（`LocalEvent`: drive / disc / draft_saved / progress / send / send_changed。broadcast）
+│   ├── settings.rs      サーバから写した吸い出しの設定と削除待ちの保持期間（`cd/rip-settings.json`）
+│   ├── trash.rs         削除待ちの置き場（`<state_dir>/trash/<id>-<epoch>/`）。移す（rename）・一覧・戻す・保持期間を過ぎた掃除（D-126）
+│   └── events.rs        ローカル画面へ流す出来事（`LocalEvent`: drive / disc / draft_saved / progress / send / send_changed / trash_changed。broadcast）
 ├── src/send/            Mac の取り込みの送信（§7.11、D-124 / D-125）: state.rs（`disc.json` の `send` と状態の反映の規則。純粋）、
 │                        manifest.rs（送信のマニフェストと公開の要求）、queue.rs（1 枚ずつの待ち行列・盤ごとの通信の鍵）、
-│                        status.rs（状態の問い合わせと下書きの送り直し）
+│                        status.rs（状態の問い合わせと下書きの送り直し）、cleanup.rs（Library に揃った盤の確認と削除待ちへの
+│                        移し・「Mac からも消す」。D-126）
 ├── src/ui/              ローカル画面の axum（D-121）: mod.rs（ルート・入口・Cookie）、guard.rs、api.rs（ライブラリ）、
-│                        rips_api.rs（盤・下書き・照会・取り込みの操作）、send_api.rs（送信の操作）、events.rs（SSE と進捗の控え）、assets.rs
+│                        rips_api.rs（盤・下書き・照会・取り込みの操作）、send_api.rs（送信の操作）、trash_api.rs（削除待ちの一覧・戻す・
+│                        Mac からも消すと、保持期間を過ぎた削除待ちの掃除のタスク）、events.rs（SSE と進捗の控え）、assets.rs
 ├── src/tools.rs         外部コマンド（cd-paranoia / flac / cloudflared）の検出と入れ方の案内
 ├── src/sleep.rs         取り込み中のスリープ抑止（IOPMAssertion。macOS のみ）
 ├── src/recover.rs  rediscover.rs  plan.rs  exec.rs  batch.rs  playlist.rs

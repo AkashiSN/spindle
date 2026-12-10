@@ -145,6 +145,9 @@ pub struct DiscRecord {
     /// サーバへの送信の状態（計画 5。`rip_id` に結びつく。[`crate::send::state::current_send`]）
     #[serde(default)]
     pub send: Option<SendState>,
+    /// 利用者が削除待ちから戻した取り込み（この `rip_id` の間は自動で削除待ちに移さない）
+    #[serde(default)]
+    pub keep_rip_id: Option<String>,
 }
 
 /// 利用者が打った品番 / JAN（候補に無い値の手入力）
@@ -210,7 +213,7 @@ fn invalid(msg: String) -> Error {
     Error::Io(std::io::Error::new(ErrorKind::InvalidData, msg))
 }
 
-fn sync_dir(dir: &Path) -> Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
@@ -284,6 +287,21 @@ impl StagingStore {
         self.disc_dir(id).join(DRAFT_FILE)
     }
 
+    /// `disc.json` の鍵 → `draft.json` の鍵の順に取って `f` を呼ぶ（盤のディレクトリごと動かす操作用）。
+    /// 逆順（draft → disc）に入れ子にしないこと。今は `update` / `update_draft` / `save_draft` が
+    /// それぞれ 1 つしか取らず、2 つ持つのはここだけ
+    pub(crate) fn with_disc_locks<T>(
+        &self,
+        id: &DiscId,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let l1 = file_lock(&self.record_path(id));
+        let _g1 = l1.lock().unwrap_or_else(|e| e.into_inner());
+        let l2 = file_lock(&self.draft_path(id));
+        let _g2 = l2.lock().unwrap_or_else(|e| e.into_inner());
+        f()
+    }
+
     /// 新しい盤を作る（空の下書きも書く）。状態は `Reading`
     pub fn create(&self, n: NewDisc) -> Result<DiscRecord> {
         std::fs::create_dir_all(&self.root)?;
@@ -325,6 +343,7 @@ impl StagingStore {
             verdict: None,
             artifacts: 0,
             send: None,
+            keep_rip_id: None,
         };
         {
             let lock = file_lock(&self.record_path(&id));

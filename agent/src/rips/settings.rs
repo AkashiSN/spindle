@@ -85,6 +85,7 @@ mod tests {
         let s = RipSettings {
             flac_compression: 6,
             retry_on_mismatch: 0,
+            trash_retention_days: 7,
         };
         st.save(&s, 42).unwrap();
         let got = st.load().unwrap();
