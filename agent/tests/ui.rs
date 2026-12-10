@@ -41,8 +41,15 @@ fn env_with(server_factory: Factory, cloudflared: std::path::PathBuf) -> Env {
     std::fs::create_dir_all(&root).unwrap();
     let store = Arc::new(spindle_agent::rips::store::StagingStore::new(&state_dir));
     let events = spindle_agent::rips::events::EventBus::new();
-    let send =
-        spindle_agent::ui::new_send_queue(&store, Arc::new(no_server()), &events, None, Vec::new());
+    let (trash, cleanup) = spindle_agent::ui::new_cleanup(&state_dir, &store, &events, None);
+    let send = spindle_agent::ui::new_send_queue(
+        &store,
+        Arc::new(no_server()),
+        &events,
+        None,
+        Vec::new(),
+        None,
+    );
     let state = Arc::new(UiState {
         port: PORT,
         session: "ab".repeat(32),
@@ -51,6 +58,8 @@ fn env_with(server_factory: Factory, cloudflared: std::path::PathBuf) -> Env {
         rips: None,
         events,
         send,
+        trash,
+        cleanup,
         musicbrainz: None,
         coverart: None,
         tools: spindle_agent::tools::detect(),

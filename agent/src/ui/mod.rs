@@ -9,6 +9,9 @@ pub mod events;
 pub mod guard;
 pub mod rips_api;
 pub mod send_api;
+pub mod trash_api;
+
+pub use trash_api::{purge_trash, TRASH_PURGE_INTERVAL};
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -32,7 +35,9 @@ use crate::proc::{drain_shared, snapshot, wait_until};
 use crate::rips::events::{DriveView, EventBus};
 use crate::rips::manager::RipManager;
 use crate::rips::settings::RipSettingsStore;
-use crate::rips::store::{RipState, StagingStore};
+use crate::rips::store::{DiscId, RipState, StagingStore};
+use crate::rips::trash::TrashStore;
+use crate::send::cleanup::Cleanup;
 use crate::send::queue::{SendConfig, SendQueue};
 use crate::server::Server;
 use crate::state::StateFile;
@@ -81,30 +86,57 @@ pub struct UiState {
     pub progress: Arc<events::ProgressBoard>,
     /// 送信の待ち行列（`run_ui` がタスクを回す）
     pub send: Arc<SendQueue>,
+    /// 取り込んだ盤の削除待ち
+    pub trash: Arc<TrashStore>,
+    /// Library に揃った盤の確認と「Mac からも消す」
+    pub cleanup: Arc<Cleanup>,
 }
 
-/// 送信の待ち行列を作る。吸い出し中・再照合中の盤は `rips` があれば `busy_disc`、無ければ常に無し
+/// 吸い出し中・再照合中の盤を返す関数（`rips` が無ければ常に無し）
+fn busy_fn(rips: Option<&Arc<RipManager>>) -> Arc<dyn Fn() -> Option<DiscId> + Send + Sync> {
+    match rips {
+        Some(m) => {
+            let m = Arc::clone(m);
+            Arc::new(move || m.busy_disc())
+        }
+        None => Arc::new(|| None),
+    }
+}
+
+/// 削除待ちの置き場と、Library での確認・掃除の部品を作る
+pub fn new_cleanup(
+    state_dir: &Path,
+    store: &Arc<StagingStore>,
+    events: &EventBus,
+    rips: Option<&Arc<RipManager>>,
+) -> (Arc<TrashStore>, Arc<Cleanup>) {
+    let trash = Arc::new(TrashStore::new(state_dir));
+    let cleanup = Arc::new(Cleanup::new(
+        Arc::clone(store),
+        Arc::clone(&trash),
+        events.clone(),
+        busy_fn(rips),
+    ));
+    (trash, cleanup)
+}
+
+/// 送信の待ち行列を作る。吸い出し中・再照合中の盤は `rips` があれば `busy_disc`、無ければ常に無し。
+/// `cleanup` があれば、一巡の後に Library に揃った盤を確かめて削除待ちへ移す
 pub fn new_send_queue(
     store: &Arc<StagingStore>,
     server: Arc<ServerFactory>,
     events: &EventBus,
     rips: Option<&Arc<RipManager>>,
     retry_delays: Vec<Duration>,
+    cleanup: Option<Arc<Cleanup>>,
 ) -> Arc<SendQueue> {
-    let busy: Arc<dyn Fn() -> Option<crate::rips::store::DiscId> + Send + Sync> = match rips {
-        Some(m) => {
-            let m = Arc::clone(m);
-            Arc::new(move || m.busy_disc())
-        }
-        None => Arc::new(|| None),
-    };
     SendQueue::new(SendConfig {
         store: Arc::clone(store),
         server,
         events: events.clone(),
-        busy,
+        busy: busy_fn(rips),
         retry_delays,
-        cleanup: None,
+        cleanup,
     })
 }
 
@@ -142,6 +174,9 @@ pub fn router(state: Arc<UiState>) -> Router {
         .route("/api/local/send/stop", post(send_api::stop))
         .route("/api/local/send/resume", post(send_api::resume))
         .route("/api/local/send/refresh", post(send_api::refresh))
+        .route("/api/local/trash", get(trash_api::list))
+        .route("/api/local/trash/{key}/restore", post(trash_api::restore))
+        .route("/api/local/discs/{id}/trash", post(trash_api::trash_disc))
         .route("/api/local/discs/{id}/rerip", post(rips_api::rerip))
         .route("/api/local/discs/{id}/recheck", post(rips_api::recheck))
         .route("/api/local/discs/{id}/cancel", post(rips_api::cancel))
@@ -250,6 +285,8 @@ impl From<&ToolInfo> for ToolView {
 pub struct RipSettingsView {
     pub flac_compression: u8,
     pub retry_on_mismatch: u32,
+    /// 削除待ちを物理削除するまでの日数
+    pub trash_retention_days: u32,
     /// サーバから写した時刻（まだなら null。既定値で吸う）
     pub fetched_at: Option<i64>,
 }
@@ -287,6 +324,7 @@ async fn status(State(s): State<Arc<UiState>>) -> Response {
             rip_settings: RipSettingsView {
                 flac_compression: rip.settings.flac_compression,
                 retry_on_mismatch: rip.settings.retry_on_mismatch,
+                trash_retention_days: rip.settings.trash_retention_days,
                 fetched_at: rip.fetched_at,
             },
             cd_unavailable: cd_unavailable_message(&s),
@@ -417,14 +455,55 @@ pub fn run_ui(
         let _watcher = services.rips.as_ref().map(|m| m.spawn(shutdown.clone()));
         // 送信の待ち行列と画面の要求は同じ作り方のサーバを使う（呼ぶたびに作り直す）
         let shared = Arc::new(server_factory);
+        let (trash, cleanup) = new_cleanup(
+            &paths.state_dir,
+            &services.store,
+            &services.events,
+            services.rips.as_ref(),
+        );
         let send = new_send_queue(
             &services.store,
             Arc::clone(&shared),
             &services.events,
             services.rips.as_ref(),
             SEND_RETRY_DELAYS.to_vec(),
+            Some(Arc::clone(&cleanup)),
         );
         let _sender = send.spawn(shutdown.clone());
+        // 保持期間を過ぎた削除待ちの掃除（待ち受けの前に 1 回、その後は一定間隔。`shutdown` で止まる）
+        {
+            let (t, s, ev) = (
+                Arc::clone(&trash),
+                Arc::clone(&services.settings),
+                services.events.clone(),
+            );
+            let first = {
+                let (t, s, ev) = (Arc::clone(&t), Arc::clone(&s), ev.clone());
+                tokio::task::spawn_blocking(move || {
+                    purge_trash(&t, &s, &ev, spindle_cd::time::now_epoch())
+                })
+            };
+            if let Err(e) = first.await {
+                eprintln!("警告: 削除待ちの掃除のタスクが異常終了しました（{e}）");
+            }
+            let stop = shutdown.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = stop.cancelled() => return,
+                        () = tokio::time::sleep(TRASH_PURGE_INTERVAL) => {}
+                    }
+                    let (t, s, ev) = (Arc::clone(&t), Arc::clone(&s), ev.clone());
+                    let r = tokio::task::spawn_blocking(move || {
+                        purge_trash(&t, &s, &ev, spindle_cd::time::now_epoch())
+                    })
+                    .await;
+                    if let Err(e) = r {
+                        eprintln!("警告: 削除待ちの掃除のタスクが異常終了しました（{e}）");
+                    }
+                }
+            });
+        }
         let server_factory: ServerFactory = Box::new(move || shared());
         let state = Arc::new(UiState {
             port,
@@ -444,6 +523,8 @@ pub fn run_ui(
             settings: services.settings,
             progress,
             send,
+            trash,
+            cleanup,
         });
         if open {
             let u = url.clone();

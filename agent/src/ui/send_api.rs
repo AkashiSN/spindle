@@ -119,26 +119,41 @@ pub struct RefreshBody {
     quiet: bool,
 }
 
-/// `POST /api/local/send/refresh` `{ quiet }` → 200 `{ updated }`。Access のログインが要るとき、`quiet` なら
-/// 200 `{ access_login: true }`（画面を開いたときの黙った問い合わせ）、でなければ 409 access_login
+/// `POST /api/local/send/refresh` `{ quiet }` → 200 `{ updated, trashed }`。状態を反映できたら続けて、Library に揃った
+/// 盤を確かめて削除待ちへ移す（`sweep` の誤りは警告だけで 200 のまま）。Access のログインが要るとき、`quiet` なら
+/// 200 `{ access_login: true }`（画面を開いたときの黙った問い合わせ。`sweep` しない）、でなければ 409 access_login
 pub async fn refresh(State(s): State<Arc<UiState>>, body: Bytes) -> Response {
     let body: RefreshBody = match optional_json(&body) {
         Ok(b) => b,
         Err(m) => return bad_request(m),
     };
     blocking(move || {
-        let res = (s.server_factory)().and_then(|server| {
-            refresh_status(
-                &s.store,
-                server.as_ref(),
-                &s.send.locks(),
-                &s.events,
-                now_epoch(),
-            )
-        });
-        match res {
+        let server = match (s.server_factory)() {
+            Ok(v) => v,
+            Err(e) => return map_error(&e),
+        };
+        let locks = s.send.locks();
+        let outcome = refresh_status(&s.store, server.as_ref(), &locks, &s.events, now_epoch());
+        match outcome {
             Ok(RefreshOutcome::Updated(n)) => {
-                Json(serde_json::json!({ "updated": n })).into_response()
+                let trashed = match s.cleanup.sweep(
+                    server.as_ref(),
+                    &locks,
+                    &|id| s.send.holds(id),
+                    now_epoch(),
+                ) {
+                    Ok(out) => {
+                        if let Some(e) = out.stopped {
+                            eprintln!("警告: Library での確かめを打ち切りました（{e}）");
+                        }
+                        out.moved
+                    }
+                    Err(e) => {
+                        eprintln!("警告: Library での確かめに失敗しました（{e}）");
+                        0
+                    }
+                };
+                Json(serde_json::json!({ "updated": n, "trashed": trashed })).into_response()
             }
             Ok(RefreshOutcome::AccessLogin(_)) if body.quiet => {
                 Json(serde_json::json!({ "access_login": true })).into_response()
