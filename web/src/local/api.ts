@@ -38,6 +38,8 @@ export interface ToolView {
 export interface RipSettingsView {
   flac_compression: number
   retry_on_mismatch: number
+  /** 削除待ちを物理削除するまでの日数 */
+  trash_retention_days: number
   /** サーバから写した時刻。まだなら null（既定値で吸う） */
   fetched_at: number | null
 }
@@ -205,7 +207,11 @@ export interface SendSummary {
   record_gone: boolean
   /** 一度でも公開された（候補を選び直せず、破棄・記録無しと確かめるまで照合し直せない） */
   published: boolean
+  /** 最後に Library の実ファイルで確かめた答え（確かめていなければ null） */
+  library_check: LibraryAudio | null
 }
+
+export type LibraryAudio = 'verified' | 'absent' | 'unconfirmed'
 
 /** 送信の待ち行列の進み具合（`GET /api/local/send` と SSE の `send`） */
 export interface SendView {
@@ -300,6 +306,7 @@ export type LocalEvent =
   | { type: 'progress'; disc: string; progress: RipProgress }
   | ({ type: 'send' } & SendView)
   | { type: 'send_changed'; id: string }
+  | { type: 'trash_changed' }
 
 export type RecheckOutcome =
   | ({ outcome: 'unchanged' | 'updated' } & VerdictSummary)
@@ -394,4 +401,49 @@ export function refreshSend(quiet: boolean): Promise<RefreshSendResult> {
  */
 export function sendDraft(id: string): Promise<{ rev: number }> {
   return postReadingAccess<{ rev: number }>(`/api/local/discs/${encodeURIComponent(id)}/draft/send`)
+}
+
+// ------------------------------------------------------------ 削除待ち（Mac から消す予定の盤）
+
+export type TrashReason = 'placed' | 'already_placed' | 'discarded'
+
+export interface TrashItem {
+  key: string
+  id: string
+  rip_id: string
+  reason: TrashReason
+  trashed_at: number
+  purge_at: number
+  album: string
+  album_artist: string
+  track_count: number
+  bytes: number
+  verdict: VerdictSummary | null
+}
+
+export interface TrashBroken {
+  dir: string
+  reason: string
+  /** 名前の時刻から（読めなければ null） */
+  purge_at: number | null
+}
+
+export interface TrashList {
+  retention_days: number
+  items: TrashItem[]
+  broken: TrashBroken[]
+}
+
+export function getTrash(signal?: AbortSignal): Promise<TrashList> {
+  return apiFetch<TrashList>('/api/local/trash', { signal })
+}
+
+/** 削除待ちの盤を取り込んだ盤へ戻す。409 restore_conflict は同じ盤がステージングにある */
+export function restoreTrash(key: string): Promise<{ id: string }> {
+  return apiPost<{ id: string }>(`/api/local/trash/${encodeURIComponent(key)}/restore`, {})
+}
+
+/** サーバで破棄された盤を Mac の削除待ちへ移す。409 は not_discarded / busy */
+export function trashDisc(id: string): Promise<{ key: string; purge_at: number }> {
+  return apiPost<{ key: string; purge_at: number }>(`/api/local/discs/${encodeURIComponent(id)}/trash`, {})
 }

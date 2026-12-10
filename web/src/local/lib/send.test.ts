@@ -36,6 +36,7 @@ function summary(p: Partial<SendSummary> = {}): SendSummary {
     can_resend: false,
     record_gone: false,
     published: true,
+    library_check: null,
     ...p,
   }
 }

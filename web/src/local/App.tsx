@@ -21,6 +21,7 @@ import {
   eject,
   getStatus,
   refreshSend,
+  restoreTrash,
   rerip,
   resumeSend,
   sendDiscs,
@@ -271,6 +272,15 @@ export function App() {
     }),
     [reloadSend, openLogin, resumeArmed],
   )
+  const { reloadTrash } = discs
+  /** 削除待ちの盤を取り込んだ盤へ戻す（失敗は呼び出し側が文にする） */
+  const onRestoreTrash = useCallback(
+    async (key: string) => {
+      await restoreTrash(key)
+      reloadTrash()
+    },
+    [reloadTrash],
+  )
   const sendPlan = useCallback(
     async (p: SendPlan) => {
       awaitingBlock.current = true
@@ -467,6 +477,8 @@ export function App() {
               reripping={driveBusy?.startsWith('rerip:') ? driveBusy.slice('rerip:'.length) : null}
               sendView={discs.send}
               onSend={sendPlan}
+              trash={discs.trash}
+              onRestore={onRestoreTrash}
             />
           ) : (
             <div className="empty">{status == null ? '読み込んでいます…' : 'CD 取り込みは使えません'}</div>
@@ -500,6 +512,8 @@ export function App() {
               onReload={discs.reloadDetail}
               sendView={discs.send}
               sendActions={sendActions}
+              retentionDays={discs.trash?.retention_days ?? status?.rip_settings.trash_retention_days ?? 7}
+              onTrashed={discs.reloadTrash}
             />
           )}
         </main>

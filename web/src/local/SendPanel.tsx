@@ -4,7 +4,7 @@
 
 import { useState } from 'react'
 import { ApiError } from '../api/client'
-import { sendDraft, type DiscSummary, type SendView } from './api'
+import { sendDraft, trashDisc, type DiscSummary, type SendView } from './api'
 import { isAccessLogin, isToolMissing } from './lib/accessLogin'
 import {
   KEEP_NOTE,
@@ -16,6 +16,7 @@ import {
   serverOwned,
   type FailureAction,
 } from './lib/send'
+import { canTrashFromMac, trashConfirm } from './lib/trash'
 
 export interface SendActions {
   /** 送ったことの無い盤を送る */
@@ -39,11 +40,15 @@ export interface SendPanelProps {
   draftUnsaved: boolean
   /** 下書きの送り直しが断られた（サーバで編集済み等）ので盤を取り直す */
   onReload: () => void
+  /** 削除待ちが保持される日数（「Mac からも消す」の確認に出す） */
+  retentionDays: number
+  /** 「Mac からも消す」で盤が削除待ちへ移った（一覧と削除待ちを取り直す） */
+  onTrashed: () => void
 }
 
-type Busy = FailureAction | 'draft' | null
+type Busy = FailureAction | 'draft' | 'trash' | null
 
-export function SendPanel({ summary, view, actions, draftUnsaved, onReload }: SendPanelProps) {
+export function SendPanel({ summary, view, actions, draftUnsaved, onReload, retentionDays, onTrashed }: SendPanelProps) {
   const [busy, setBusy] = useState<Busy>(null)
   const [message, setMessage] = useState<{ kind: 'info' | 'error'; text: string } | null>(null)
   const s = summary.send
@@ -103,6 +108,14 @@ export function SendPanel({ summary, view, actions, draftUnsaved, onReload }: Se
     }
   }
   const doSendDraft = () => void run('draft', attemptDraft)
+  const doTrash = () => {
+    if (!window.confirm(trashConfirm(retentionDays))) return
+    void run('trash', async () => {
+      await trashDisc(id)
+      onTrashed()
+      return null
+    })
+  }
 
   const failure = sendFailureView(s)
   const line = discSendLine(summary, view)
@@ -140,6 +153,14 @@ export function SendPanel({ summary, view, actions, draftUnsaved, onReload }: Se
             {busy === '送り直す' ? '始めています…' : '送り直す'}
           </button>
           <span className="note">新しい件としてサーバの Inbox に入れ直します</span>
+        </div>
+      )}
+      {canTrashFromMac(s) && (
+        <div className="row">
+          <button type="button" disabled={busy != null} onClick={doTrash}>
+            {busy === 'trash' ? '移しています…' : 'Mac からも消す'}
+          </button>
+          <span className="note">サーバで破棄された盤を Mac の削除待ちに移します（保持期間のあいだは戻せます）</span>
         </div>
       )}
       {s.server_edited && s.server_state === 'pending_approval' && (

@@ -1,5 +1,5 @@
 // ローカル画面の SSE（GET /api/local/events）。event 名は drive / disc / draft_saved / progress / send /
-// send_changed と、遅れて落とした出来事があったときの resync（data は `{}`）。
+// send_changed / trash_changed と、遅れて落とした出来事があったときの resync（data は `{}`）。
 //
 // EventSource は 401 を見せないので、onerror で /api/local/status を 1 回呼ぶ（401 なら apiFetch が
 // onUnauthorized で知らせる）。そのうえで 3 秒後に繋ぎ直す。繋がるたびに（最初も）resync と同じ扱いで
@@ -19,6 +19,8 @@ export interface LocalEventHandlers {
   onSend: (v: SendView) => void
   /** 盤の送信の状態が変わった（状態を持たない。その盤を取り直す） */
   onSendChanged: (id: string) => void
+  /** 削除待ちが変わった（一覧と削除待ちを取り直す） */
+  onTrashChanged: () => void
   /** 出来事を落とした・繋がった。一覧・開いている盤・ドライブを取り直す */
   onResync: () => void
 }
@@ -81,6 +83,7 @@ export function useLocalEvents(enabled: boolean, handlers: LocalEventHandlers): 
         const d = parse(e)
         if (d && typeof d.id === 'string') ref.current.onSendChanged(d.id)
       })
+      src.addEventListener('trash_changed', () => ref.current.onTrashChanged())
       src.addEventListener('resync', () => ref.current.onResync())
       src.onerror = () => {
         // ブラウザ任せの再接続はせず、自分で間を置いて繋ぎ直す

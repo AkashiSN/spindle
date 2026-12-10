@@ -967,6 +967,15 @@ table.tracks td.cell .find {
 .disc .send-line.warn {
   color: var(--warn);
 }
+.disc.trash-item {
+  cursor: default;
+  align-items: center;
+  justify-content: space-between;
+}
+.disc.trash-item .body {
+  flex: 1;
+  min-width: 0;
+}
 .discs .send .message {
   margin-top: 4px;
   font-size: 11px;
