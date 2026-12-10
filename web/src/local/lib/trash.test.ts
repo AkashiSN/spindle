@@ -32,6 +32,16 @@ describe('trash', () => {
     expect(daysLeft(100, 200)).toBe(0)
   })
 
+  test('daysLeft never exceeds the retention period (clock sampled before the move)', () => {
+    // 移した 10 秒前の時刻で数えても、保持期間 7 日を超えて「8 日」とは出さない
+    const trashedAt = 1_000_000
+    const purgeAt = trashedAt + 86400 * 7
+    expect(daysLeft(purgeAt, trashedAt - 10, 7)).toBe(7)
+    expect(trashLine(purgeAt, trashedAt - 10, 7)).toBe('Mac から消す予定（残り 7 日）')
+    // 保持期間 0 は 1 日として扱う（agent の purge_at と同じ）
+    expect(daysLeft(trashedAt + 86400, trashedAt - 10, 0)).toBe(1)
+  })
+
   test('trashLine', () => {
     expect(trashLine(86400 * 3, 0)).toBe('Mac から消す予定（残り 3 日）')
     expect(trashLine(0, 0)).toBe('Mac から消す予定（まもなく消えます）')

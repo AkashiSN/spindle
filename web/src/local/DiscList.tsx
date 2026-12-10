@@ -230,7 +230,7 @@ export function DiscList({ list, error, progress, selectedId, onSelect, onRerip,
                   {t.album_artist && <span className="artist">{t.album_artist}</span>}
                   {t.bytes > 0 && <span>{formatBytes(t.bytes)}</span>}
                 </div>
-                <div className="send-line">{trashLine(t.purge_at, nowSec)}</div>
+                <div className="send-line">{trashLine(t.purge_at, nowSec, trash.retention_days)}</div>
                 <div className="send-line">{trashReasonLabel(t.reason)}</div>
               </div>
               {restoreButton(t.key)}
@@ -241,7 +241,7 @@ export function DiscList({ list, error, progress, selectedId, onSelect, onRerip,
               <div className="body">
                 <div className="name">読めない削除待ち</div>
                 <div className="send-line warn">{b.reason}</div>
-                {b.purge_at != null && <div className="send-line">{trashLine(b.purge_at, nowSec)}</div>}
+                {b.purge_at != null && <div className="send-line">{trashLine(b.purge_at, nowSec, trash.retention_days)}</div>}
               </div>
               {restoreButton(b.dir)}
             </div>
