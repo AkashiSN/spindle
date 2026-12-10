@@ -15,13 +15,17 @@ export function trashReasonLabel(r: TrashReason): string {
   }
 }
 
-/** 消えるまでの残り日数（切り上げ。過ぎていれば 0） */
-export function daysLeft(purgeAt: number, nowSec: number): number {
-  return Math.max(0, Math.ceil((purgeAt - nowSec) / DAY_SECS))
+/**
+ * 消えるまでの残り日数（切り上げ。過ぎていれば 0）。画面の時刻は 1 分ごとにしか数え直さないので、
+ * 移した直後は時刻が移した時より前のことがある。保持期間（0 は agent と同じく 1 日）を超えては出さない
+ */
+export function daysLeft(purgeAt: number, nowSec: number, retentionDays?: number): number {
+  const d = Math.max(0, Math.ceil((purgeAt - nowSec) / DAY_SECS))
+  return retentionDays == null ? d : Math.min(d, Math.max(1, retentionDays))
 }
 
-export function trashLine(purgeAt: number, nowSec: number): string {
-  const d = daysLeft(purgeAt, nowSec)
+export function trashLine(purgeAt: number, nowSec: number, retentionDays?: number): string {
+  const d = daysLeft(purgeAt, nowSec, retentionDays)
   return d === 0 ? 'Mac から消す予定（まもなく消えます）' : `Mac から消す予定（残り ${d} 日）`
 }
 

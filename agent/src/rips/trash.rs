@@ -356,6 +356,17 @@ impl TrashStore {
         store: &StagingStore,
         key: &TrashKey,
     ) -> std::result::Result<DiscId, TrashError> {
+        self.restore_hooked(store, key, || {})
+    }
+
+    /// [`Self::restore`] に、掃除と共通の鍵を取る直前に呼ぶ `before_lock` を足したもの
+    /// （競合の試験用。本番は `restore` を使う）
+    pub fn restore_hooked(
+        &self,
+        store: &StagingStore,
+        key: &TrashKey,
+        before_lock: impl FnOnce(),
+    ) -> std::result::Result<DiscId, TrashError> {
         let id = key.disc_id();
         let src = self.key_dir(key);
         let dst = store.disc_dir(&id);
@@ -370,6 +381,7 @@ impl TrashStore {
             // 鍵の順は rips/<id> の 2 つ → この鍵。掃除はこの鍵だけ
             let rec_path = src.join(DISC_FILE);
             let lock = file_lock(&rec_path);
+            before_lock();
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !is_real_dir(&src) {
                 return Ok(Err(TrashError::NotFound));
