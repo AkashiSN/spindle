@@ -283,6 +283,14 @@ fn auto_trash_reason_rules() {
         })),
         Some(TrashReason::AlreadyPlaced)
     );
+    // 下見・送り始めの検査が承認済みに付けた AlreadyPlaced は begin の already_placed ではない（移さない）
+    assert_eq!(
+        auto_trash_reason(&with(&|r| {
+            set_state(ServerRipState::Approved)(r);
+            ap(r);
+        })),
+        None
+    );
     // 承認済み・承認待ち・破棄・確かめられない・記録無しは移さない
     for s in [
         ServerRipState::Approved,
@@ -547,14 +555,8 @@ fn restored_disc_is_not_auto_trashed_again() {
     assert!(t.store.load(&id).is_ok());
 }
 
-#[tokio::test]
-async fn already_placed_after_begin_is_trashed_after_batch() {
-    let t = env();
-    let id = done_disc(&t.store);
-    let rip_id = t.store.load(&id).unwrap().rip_id;
-    t.server.set_library_has(&rip_id);
-    t.server
-        .set_library_audio(&t.md5s(&id), LibraryAudio::Verified);
+/// Library で確かめる部品つきの待ち行列で `id` を送り、一巡（と確認）が終わるまで待つ
+async fn run_queue(t: &T, id: &DiscId) -> Arc<SendQueue> {
     let s = t.server.clone();
     let factory: ServerFactory = Box::new(move || Ok(Box::new(s.clone()) as Box<dyn Server>));
     let b = Arc::clone(&t.busy);
@@ -568,11 +570,47 @@ async fn already_placed_after_begin_is_trashed_after_batch() {
     });
     let shutdown = CancellationToken::new();
     queue.spawn(shutdown.clone());
-    queue.enqueue(std::slice::from_ref(&id), false).unwrap();
+    queue.enqueue(std::slice::from_ref(id), false).unwrap();
     tokio::time::timeout(Duration::from_secs(60), queue.wait_idle())
         .await
         .expect("待ち行列が止まらない");
     shutdown.cancel();
+    queue
+}
+
+#[tokio::test]
+async fn approved_refused_by_preflight_is_not_trashed() {
+    let t = env();
+    let id = done_disc(&t.store);
+    let rip_id = t.store.load(&id).unwrap().rip_id;
+    // ローカルでは未承認のまま。下見でサーバが承認済みと答える。Library には同じ音声がある
+    t.server.set_rip_state(&rip_id, ServerRipState::Approved);
+    t.server
+        .set_library_audio(&t.md5s(&id), LibraryAudio::Verified);
+    run_queue(&t, &id).await;
+    let r = t.store.load(&id).expect("承認済みの盤が rips/ から消えた");
+    let st = current_send(&r).unwrap();
+    assert_eq!(
+        st.failure.as_ref().unwrap().kind,
+        FailureKind::AlreadyPlaced
+    );
+    assert_eq!(
+        st.last_status.as_ref().unwrap().state,
+        ServerRipState::Approved
+    );
+    assert!(t.trashed().is_empty());
+    assert!(t.server.library_audio_calls().is_empty());
+}
+
+#[tokio::test]
+async fn already_placed_after_begin_is_trashed_after_batch() {
+    let t = env();
+    let id = done_disc(&t.store);
+    let rip_id = t.store.load(&id).unwrap().rip_id;
+    t.server.set_library_has(&rip_id);
+    t.server
+        .set_library_audio(&t.md5s(&id), LibraryAudio::Verified);
+    let queue = run_queue(&t, &id).await;
     assert!(t.store.load(&id).is_err(), "盤が rips/ に残っている");
     assert_eq!(t.trashed(), vec![(id, TrashReason::AlreadyPlaced)]);
     assert!(!queue.holds(&t.trashed()[0].0));

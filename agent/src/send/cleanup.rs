@@ -29,7 +29,8 @@ fn in_flight(p: SendPhase) -> bool {
     )
 }
 
-/// 自動で削除待ちに移してよい盤なら、その理由。承認済み・承認待ち・破棄・確かめられない・記録無し・
+/// 自動で削除待ちに移してよい盤なら、その理由（配置済み、または begin が already_placed で断った
+/// 受信記録の無い盤）。承認済み・承認待ち・破棄・確かめられない・記録無し・
 /// 送信中・取り込みが終わっていない・戻した取り込み（`keep_rip_id == rip_id`）は `None`
 pub fn auto_trash_reason(r: &DiscRecord) -> Option<TrashReason> {
     if r.state != RipState::Done || r.artifacts == 0 {
@@ -49,10 +50,18 @@ pub fn auto_trash_reason(r: &DiscRecord) -> Option<TrashReason> {
     {
         return Some(TrashReason::Placed);
     }
-    if st
-        .failure
+    // AlreadyPlaced は、下見・送り始めの検査が承認済み・配置済みの盤にも付ける。begin の 409
+    // already_placed（受信記録が無い盤。D-124）と分けるため、最後に確かめた状態が無いか Unknown の
+    // ときだけ数える（承認済みの盤を移さない）
+    let no_record = st
+        .last_status
         .as_ref()
-        .is_some_and(|f| f.kind == FailureKind::AlreadyPlaced)
+        .is_none_or(|s| s.state == ServerRipState::Unknown);
+    if no_record
+        && st
+            .failure
+            .as_ref()
+            .is_some_and(|f| f.kind == FailureKind::AlreadyPlaced)
     {
         return Some(TrashReason::AlreadyPlaced);
     }
