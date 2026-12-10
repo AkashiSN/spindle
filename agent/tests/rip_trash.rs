@@ -362,10 +362,17 @@ fn restore_racing_purge_never_yields_partial_disc() {
         let mut handle = None;
         r.trash
             .purge_expired_hooked(100 * DAY, 7, |k| {
-                // 掃除が削除を決めた直後に復元を割り込ませる
+                // 掃除が削除を決めた直後（鍵を持ったまま）に復元を割り込ませ、復元が存在の検査を通って
+                // 鍵を取る直前まで来たのを待ってから削除へ進む。掃除が鍵を持っているので、復元はこの後
+                // 必ず削除が終わるまで待つ（時間に依らない）
                 let (store, trash, k) = (&r.store, &r.trash, k.clone());
-                handle = Some(s.spawn(move || trash.restore(store, &k)));
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                let (tx, rx) = std::sync::mpsc::channel();
+                handle = Some(s.spawn(move || {
+                    trash.restore_hooked(store, &k, move || {
+                        let _ = tx.send(());
+                    })
+                }));
+                rx.recv().expect("復元が鍵の手前まで来る");
             })
             .unwrap();
         handle.unwrap().join().unwrap()
