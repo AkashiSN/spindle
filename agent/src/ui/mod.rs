@@ -104,6 +104,7 @@ pub fn new_send_queue(
         events: events.clone(),
         busy,
         retry_delays,
+        cleanup: None,
     })
 }
 

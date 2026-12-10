@@ -11,7 +11,8 @@ use agent_proto::*;
 use sha2::{Digest, Sha256};
 use spindle_cd::sendproto::{
     BeginRequest, ChunkResponse, DraftState, DraftUpdate, DraftUpdated, FileProgress, FileVerify,
-    PublishRequest, RipManifest, RipStatus, ServerRipState, SERVER_CHUNK_MAX,
+    LibraryAudio, LibraryAudioRequest, PublishRequest, RipManifest, RipStatus, ServerRipState,
+    SERVER_CHUNK_MAX,
 };
 
 use crate::progress::ProgressSent;
@@ -111,6 +112,12 @@ struct RipWorld {
     draft_conflicts: u32,
     /// Library に音声が揃っている盤の rip_id（受信記録が無い begin を 409 already_placed で断る。本物の D-124）
     library_has: Vec<String>,
+    /// Library の実ファイルでの確かめの答え（PCM MD5 → Verified / Unconfirmed。無ければ Absent）
+    library_audio: BTreeMap<String, LibraryAudio>,
+    /// `library_audio` をこの回数だけ回線の失敗にする
+    library_audio_fail: u32,
+    /// `library_audio` に届いた要求（失敗させたものも含む）
+    library_audio_calls: Vec<LibraryAudioRequest>,
 }
 
 /// 応答を遅らせる関門（試験用）。サーバ側の処理は済ませ、世界の鍵を離してから止まる
@@ -852,6 +859,31 @@ impl FakeServer {
     pub fn rip_status_batches(&self) -> Vec<usize> {
         self.w().rips.status_batches.clone()
     }
+
+    /// Library の実ファイルでの確かめの答えを MD5 ごとに登録する（`Absent` は登録を消す）
+    pub fn set_library_audio(&self, md5s: &[String], v: LibraryAudio) {
+        let mut w = self.w();
+        for m in md5s {
+            match v {
+                LibraryAudio::Absent => {
+                    w.rips.library_audio.remove(m);
+                }
+                _ => {
+                    w.rips.library_audio.insert(m.clone(), v);
+                }
+            }
+        }
+    }
+
+    /// `library_audio` をこの回数だけ回線の失敗にする
+    pub fn fail_library_audio(&self, times: u32) {
+        self.w().rips.library_audio_fail = times;
+    }
+
+    /// `library_audio` に届いた要求（失敗させたものも含む）
+    pub fn library_audio_calls(&self) -> Vec<LibraryAudioRequest> {
+        self.w().rips.library_audio_calls.clone()
+    }
 }
 
 impl Server for FakeServer {
@@ -1323,6 +1355,34 @@ impl Server for FakeServer {
             p.arrive_and_wait();
         }
         Ok(out)
+    }
+
+    /// 本物（`library_audio::decide`）と同じ順の規則: 重複 → Unconfirmed、登録の無い MD5 → Absent、
+    /// Unconfirmed の MD5 がある → Unconfirmed、それ以外 → Verified
+    fn library_audio(&self, req: &LibraryAudioRequest) -> Result<LibraryAudio> {
+        let mut w = self.w();
+        w.rips.library_audio_calls.push(req.clone());
+        if w.rips.library_audio_fail > 0 {
+            w.rips.library_audio_fail -= 1;
+            return Err(Error::Network("Library の確かめが切れた（偽）".to_owned()));
+        }
+        w.rips.access()?;
+        let mut seen = std::collections::BTreeSet::new();
+        if !req.pcm_md5s.iter().all(|m| seen.insert(m)) {
+            return Ok(LibraryAudio::Unconfirmed);
+        }
+        let got: Vec<Option<LibraryAudio>> = req
+            .pcm_md5s
+            .iter()
+            .map(|m| w.rips.library_audio.get(m).copied())
+            .collect();
+        if got.iter().any(Option::is_none) {
+            return Ok(LibraryAudio::Absent);
+        }
+        if got.contains(&Some(LibraryAudio::Unconfirmed)) {
+            return Ok(LibraryAudio::Unconfirmed);
+        }
+        Ok(LibraryAudio::Verified)
     }
 
     fn rip_draft(&self, rip_id: &str, u: &DraftUpdate) -> Result<DraftUpdated> {

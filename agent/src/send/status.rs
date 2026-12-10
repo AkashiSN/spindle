@@ -62,7 +62,7 @@ fn sending(store: &StagingStore, id: &DiscId) -> bool {
 
 /// 盤の鍵を取る。送信中で取れなければ None。送信中でなければ空くまで待つ（ほかの問い合わせ・下書きの
 /// 送り直しと直列にする）
-fn lock_unless_sending<'a>(
+pub(crate) fn lock_unless_sending<'a>(
     store: &StagingStore,
     id: &DiscId,
     m: &'a Mutex<()>,

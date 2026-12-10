@@ -336,6 +336,12 @@ impl Server for CountingServer {
     ) -> spindle_agent::Result<spindle_cd::sendproto::DraftUpdated> {
         self.inner.rip_draft(rip_id, u)
     }
+    fn library_audio(
+        &self,
+        req: &spindle_cd::sendproto::LibraryAudioRequest,
+    ) -> spindle_agent::Result<spindle_cd::sendproto::LibraryAudio> {
+        self.inner.library_audio(req)
+    }
 }
 
 /// 確認に y と答え、見せられた曲の操作の種類を覚える UI

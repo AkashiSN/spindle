@@ -3,7 +3,7 @@
 //! [`apply_status`] / [`apply_draft`] だけを通す
 
 use serde::{Deserialize, Serialize};
-use spindle_cd::sendproto::{RipStatus, ServerRipState};
+use spindle_cd::sendproto::{LibraryAudio, RipStatus, ServerRipState};
 
 use crate::rips::store::DiscRecord;
 
@@ -54,6 +54,14 @@ pub struct FileHash {
     pub sha256: String,
 }
 
+/// Library の実ファイルで確かめられなかった答え（計画 6。`absent` / `unconfirmed` のときだけ書く。
+/// 画面に「Mac に残しています」の理由を出す）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryCheck {
+    pub audio: LibraryAudio,
+    pub checked_at: i64,
+}
+
 /// **サーバが持っていると答えた**下書きの版とハッシュ（サーバの世代に結びつく）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfirmedDraft {
@@ -84,6 +92,9 @@ pub struct SendState {
     /// 最後に反映した状態の [`status_order`]
     #[serde(default)]
     pub last_order: Option<(u32, u64, u8)>,
+    /// 最後に Library の実ファイルで確かめて、確かめられなかった答え（[`LibraryCheck`]）
+    #[serde(default)]
+    pub library_check: Option<LibraryCheck>,
 }
 
 impl SendState {
@@ -102,6 +113,7 @@ impl SendState {
             confirmed_draft: None,
             hashes: Vec::new(),
             last_order: None,
+            library_check: None,
         }
     }
 

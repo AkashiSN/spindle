@@ -27,6 +27,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::cleanup::Cleanup;
 use super::manifest::{build_manifest, build_publish};
 use super::state::{
     apply_begin, apply_draft, apply_status, current_send, FailureKind, SendFailure, SendPhase,
@@ -64,6 +65,8 @@ pub struct SendConfig {
     pub busy: Arc<dyn Fn() -> Option<DiscId> + Send + Sync>,
     /// 回線の失敗のやり直しの間隔（本番は 2・5・10 秒、試験は空）
     pub retry_delays: Vec<Duration>,
+    /// 一巡の後に Library で確かめて削除待ちへ移す（計画 6。None なら確かめない）
+    pub cleanup: Option<Arc<Cleanup>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -303,6 +306,11 @@ impl SendQueue {
         self.lock().view()
     }
 
+    /// 盤が待ち行列にある・送っている
+    pub fn holds(&self, id: &DiscId) -> bool {
+        self.lock().contains(id)
+    }
+
     /// 待ち行列が空になる（または止まって動けなくなる）まで待つ
     pub async fn wait_idle(&self) {
         loop {
@@ -511,12 +519,36 @@ impl SendQueue {
             }
             self.lock().working = true;
             self.run_batch(&shutdown).await;
+            self.sweep_after_batch().await;
             self.lock().working = false;
             self.emit_view(true);
             self.changed();
             if shutdown.is_cancelled() {
                 return;
             }
+        }
+    }
+
+    /// 一巡の後に、配置済み・`already_placed` の盤を Library の実ファイルで確かめて削除待ちへ移す
+    /// （送れた盤・断られた盤のどちらも同じ判定にかかる。`working` の間に行うので `wait_idle` はこれを待つ）
+    async fn sweep_after_batch(self: &Arc<Self>) {
+        let Some(cleanup) = self.cfg.cleanup.clone() else {
+            return;
+        };
+        let me = Arc::clone(self);
+        let res = tokio::task::spawn_blocking(move || {
+            let server = (me.cfg.server)()?;
+            cleanup.sweep(&*server, &me.locks, &|id| me.holds(id), now_epoch())
+        })
+        .await;
+        match res {
+            Ok(Ok(out)) => {
+                if let Some(e) = out.stopped {
+                    eprintln!("警告: Library での確かめを打ち切りました（{e}）");
+                }
+            }
+            Ok(Err(e)) => eprintln!("警告: Library での確かめに失敗しました（{e}）"),
+            Err(e) => eprintln!("警告: Library での確かめのタスクが異常終了しました（{e}）"),
         }
     }
 
