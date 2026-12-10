@@ -389,7 +389,7 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
   取り込みとして Inbox に入れる（下の「送信」「サーバの受け口」）。品質の中核は §7.2 と同じ
   `rip_core` と共有のエンコード（`flac -<flac_compression> --verify`、STREAMINFO の MD5 照合）で、既定値も同じ（`retry_on_mismatch = 2`、CTDB 優先）。
   `flac_compression` と `retry_on_mismatch` はサーバの設定の写しを state の `cd/rip-settings.json` に持ち（`GET /api/agent/rip-settings`。
-  「ライブラリを更新」のときだけ取る）、まだ取っていなければ 8 と 2 で吸う
+  「ライブラリを更新」のときだけ取る）、まだ取っていなければ 8 と 2 で吸う（削除待ちの保持期間 `trash_retention_days` も同じ写し。下の「Mac 側の後始末」）
   - **ステージング**（ファイルが正。メモリの状態は起動時にここから作り直す）:
     ```
     <state_dir>/rips/<disc id 16 桁の 16 進>/
@@ -398,6 +398,8 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
       draft.json  下書き（メタデータ・候補を写した直後の値 base・利用者が打った品番 / JAN・rev）。disc.json と別
       a<N>/       成果物の世代 N。NN.flac・rip.log・disc.cue・disc.toc・spindle-inbox.json。一式で 1 単位で、書いた後に中身を変えない
       tmp/        作業用（PCM・エンコード途中）。成果物は置かない
+    <state_dir>/trash/<disc id>-<移した時刻>[-<n>]/
+                  削除待ちの盤（rips/<id>/ を丸ごと rename したもの + trash.json。下の「Mac 側の後始末」）
     <state_dir>/cd/offsets.json   学習した読み取りオフセット（型番 → offset・method・confidence・learned_at）
     ```
     成果物は新しい世代 `a<N+1>/` に一式を書いて fsync し、`disc.json` の `artifacts` などを書き換える**1 回の耐久書き込みだけが確定点**。
@@ -407,7 +409,7 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
     `interrupted` にして `tmp/` を消す（下書きと成果物は残す）。ステージングの同梱ファイルの名前は `rip.log` / `disc.cue` / `disc.toc` で固定
     （公開の名前は送信のときに描き直す）。FLAC にタグは書かない（サーバが公開のときに下書きから書く。Mac のステージングの FLAC は曲名が出ない）
   - **自動開始**: 1 秒ごとにドライブを見て、音楽 CD の TOC が前の周回と違うときだけ判断する。吸い出し中なら何もしない。外部コマンドが
-    無ければ止まって入れ方を案内する。同じ TOC の `done` の盤があれば吸わず「取り込み済み」と出す（`failed` / `interrupted` / `cancelled` の盤は
+    無ければ止まって入れ方を案内する。同じ TOC の `done` の盤があれば吸わず「取り込み済み」と出す（`failed` / `interrupted` / `cancelled` の盤と削除待ちの盤は
     数えないので、入れ直せば自動で新しい盤として吸う）。Mac の空きが 4 GiB 未満なら始めない。それ以外は新しい盤を作って吸い始める。
     盤を作れなかったときは、盤を入れ直すか利用者がやり直すまで同じ盤で毎秒やり直さない。取り込み済みの盤の「もう一度取り込む」と、
     終わった盤の「取り込み直す」は、いまドライブにある盤が同じ TOC のときだけ受け、いつも**新しい盤**を作る（前の取り込みは残す）。
@@ -449,7 +451,10 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
     | `POST /api/local/send/stop` | 送信を止める（202。今のチャンクが返ったところで止まり、次は続きから） |
     | `POST /api/local/send/resume` | `{ ids? }` を続きから送る（202）。`ids` が無ければ止めた待ち行列と Paused の盤だけ（Failed は選んで渡す）。409 `already_placed` |
     | `GET /api/local/send` | 待ち行列の進み具合（`SendView`: 送信中の盤・待ち・この回の枚数・バイト数・速度・残り時間・`blocked`） |
-    | `POST /api/local/send/refresh` | `{ quiet }` 送った盤のサーバでの状態をまとめて問い合わせる → 200 `{ updated }`。Access のログインが要れば、`quiet` なら 200 `{ access_login: true }`、でなければ 409 `access_login` |
+    | `POST /api/local/send/refresh` | `{ quiet }` 送った盤のサーバでの状態をまとめて問い合わせる → 200 `{ updated, trashed }`（状態を反映できたら続けて Library に揃った盤を確かめ、削除待ちに移した数が `trashed`。確かめられなくても 200）。Access のログインが要れば、`quiet` なら 200 `{ access_login: true }`、でなければ 409 `access_login` |
+    | `GET /api/local/trash` | 削除待ちの一覧: `retention_days`・`items`（`key`・`id`・`rip_id`・`reason`（`placed` / `already_placed` / `discarded`）・`trashed_at`・`purge_at`・アルバム・トラック数・容量・結論）・`broken`（読めない項目。`dir`・理由・名前の時刻から求めた `purge_at`） |
+    | `POST /api/local/trash/{key}/restore` | 削除待ちから戻す → 200 `{ id }`。404 `not_found`（名前が削除待ちの形でないものも）、409 `restore_conflict`（同じ id の盤が取り込み一覧にある） |
+    | `POST /api/local/discs/{id}/trash` | 「Mac からも消す」（最後に確かめた状態がサーバで破棄の盤だけ）→ 200 `{ key, purge_at }`。404、409 `not_discarded` / `busy`（送信の処理中・待ち行列にある・吸い出し中や再照合中） |
     | `POST /api/local/discs/{id}/cancel` | 吸い出し中の盤の取り消し（202）。409 `not_ripping` |
     | `POST /api/local/drive/eject` | トレイを開ける。吸い出し中は 409 `busy` |
     | `POST /api/local/cd/lookup` | MusicBrainz の照会。サーバの `/api/cd/lookup` と同じ入出力・検証 |
@@ -460,7 +465,8 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
     （一覧・詳細・下書き・照会・ジャケット・SSE は使える）。SSE の event 名は `drive`（帯。ドライブの状態・型番・オフセット・
     取り込み済みの盤・取り込み中の盤・止めている理由）・`disc`（一覧の 1 件）・`draft_saved`（`{ id, rev }`。状態を持たない。下書きの保存では
     `disc` を流さない）・`progress`（吸い出しの進捗）・`send`（待ち行列の進み具合 `SendView`。待ち行列のタスクだけが 1 秒に 1 回まで、相の変わり目は
-    必ず流す）・`send_changed`（`{ id }`。状態を持たない。送信の経路は `disc` を流さず、受け手がその盤を取り直す）。15 秒ごとに keep-alive。受け手が遅れて出来事を落としたら `resync` を流し、画面は一覧と
+    必ず流す）・`send_changed`（`{ id }`。状態を持たない。送信の経路は `disc` を流さず、受け手がその盤を取り直す）・`trash_changed`（状態を持たない。
+    削除待ちに移した・戻した・掃除した。受け手は一覧と削除待ちを取り直す）。15 秒ごとに keep-alive。受け手が遅れて出来事を落としたら `resync` を流し、画面は一覧と
     開いている盤を取り直す。盤ごとの最後の進捗は詳細の `progress` で返す（開いた直後に空に見せない）
   - **画面**: 左は「取り込んだ盤」（印は「照合 OK」「未照合」「DB に無い」など）。真ん中は盤の詳細（結論・トラック・メタデータの下書き）。
     下書きは欄の入力を確定して（Enter・欄を離れる）1 秒で自動で保存する（保存ボタンは無い。入力中の文字は確定するまで保存しない。
@@ -485,8 +491,8 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
       覚えて判断しない（サーバの GC の後に同じ番号が使われうる）
     - **サーバでの状態の表示**: 「サーバで受信中」「サーバの Inbox で承認待ち」「サーバで承認済み（配置待ち）」「Library に配置済み」「サーバで破棄」
       「サーバで確かめられません（配置済みか破棄かが分かりません）」「サーバに記録がありません」。画面を開いたときに黙って問い合わせ（`quiet`。Access の
-      ログインが要っても小窓を出さず「状態を確かめるにはログインが必要です」とだけ出す）、「状態を更新」でも問い合わせる。「Library に配置済み」は表示の
-      ためだけで、Mac のファイルは何も消さない（消すのは計画 6）
+      ログインが要っても小窓を出さず「状態を確かめるにはログインが必要です」とだけ出す）、「状態を更新」でも問い合わせる。「Library に配置済み」の盤を
+      Mac から消すかは、Library の実ファイルで確かめてから決める（下の「Mac 側の後始末」）
       盤の詳細の見出しの札も送信の状態から作る: 送ったことが無ければ「取り込み済み（未送信）」、送っている途中は「送信を待っています」「送信中」
       「サーバで照合中」「サーバの Inbox に入れています」、止めた・失敗した盤は「送信を止めました」「送信に失敗しました」、送った後は上のサーバでの状態
       （一覧の「送信済み」の行と同じ文言）
@@ -501,6 +507,38 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
       MusicBrainz の候補を選び直せず（文字の修正だけ）、破棄・記録無しと確かめるまで照合し直せない。積んだだけ・公開の前に止まった盤はどちらもできる。
       公開の後の下書きの送り直しが変えるのはサイドカーの `mac` だけで、同梱の CUE / LOG / TOC の本文は公開時のまま
     - **承認済み・配置済みの盤**: 最後に確かめた状態が承認済み・配置済みの盤は、失敗・停止のままでも送信に選べず「続きから送る」も出さない
+  - **Mac 側の後始末**（[D-126](../../decisions/D-126.md)。`agent/src/rips/trash.rs`・`agent/src/send/cleanup.rs`）: Library に同じ音声が実ファイルで揃ったと
+    サーバで確かめた盤と、人が「Mac からも消す」を選んだサーバで破棄済みの盤だけを、`<state_dir>/rips/<id>/` から削除待ち
+    `<state_dir>/trash/<id>-<移した時刻>[-<n>]/` へ盤一式（成果物の全世代・`abandoned-*`・下書き）ごと rename し、保持期間の後に消す。
+    返却済みのレンタル盤では Mac の取り込みが唯一の写しになり得るので、分からない・届かない・DB を失った場合はどれも消さない
+    - **自動で移す盤**: 取り込みが `done` で成果物があり、送信の処理中でなく、最後に確かめた状態が「Library に配置済み」の盤（理由 `placed`）と、begin が
+      409 `already_placed` で断った盤（失敗の種類 `already_placed` で、最後に確かめた状態が無いか `unknown`。理由 `already_placed`。送っていない盤も
+      含む。下見・送り始めの検査が承認済みの盤に付けた `already_placed` は含めない）。確かめる時機は、状態の問い合わせで状態を反映できた後
+      （画面を開いたときの黙った問い合わせを含む）と、送信の待ち行列の一巡の後だけ（起動時には通信しない）
+    - **確かめ方**: 盤ごとに 1 回、全トラックの PCM の MD5（トラック順。重複を畳まない）を `POST /api/agent/library/audio` へ送る。`verified` なら
+      盤の鍵の中で記録を読み直し、`rip_id` と理由が変わっていないことを確かめてから移す（移したら `trash_changed`）。`absent` / `unconfirmed` なら
+      移さず、`disc.json` の `send.library_check` に答えと時刻を書く（盤の詳細に「Library に同じ音声が見つからないため、Mac に残しています」
+      「Library の実ファイルで確かめられないため、Mac に残しています」）。回線の失敗・Access のログイン待ちはその回の確認を打ち切る（何も書かない）。
+      送信の鍵を取れない盤・待ち行列にある盤・吸い出し中や再照合中の盤・トラックが 0 本か 99 本を超える盤は飛ばす
+    - **Mac からも消す**: 最後に確かめた状態が「サーバで破棄」で、送信の処理中でない盤の送信の欄にだけ出す（「サーバに記録がありません」
+      「確かめられません」・取り込みに失敗した盤には出さない）。確認の小窓で保持日数を出してから削除待ちへ移す。サーバへは問い合わせない。
+      サーバで破棄された盤は自動では移さない
+    - **削除待ち**: 移すときは盤のディレクトリに `trash.json`（理由・移した時刻・アルバム・アルバムアーティスト・トラック数・容量・結論の要約）を書いてから
+      rename 1 回で確定する。一覧の「送信済み」の下の節「Mac から消す予定」に、アルバム・「Mac から消す予定（残り n 日）」・理由
+      （「Library に配置済み」「同じ音声の盤が Library にあります」「サーバで破棄（Mac からも消す）」）・「戻す」を出す。削除待ちの盤は取り込み済みの盤に
+      数えない（同じ盤を入れ直すと新しく吸う）
+    - **戻す**: 削除待ち側の `disc.json` に `keep_rip_id`（そのときの `rip_id`）を書いてから `rips/<id>/` へ rename し、`trash.json` を消し、
+      `send.library_check` を消す。同じ id の盤が既に取り込み一覧にあれば 409 `restore_conflict`（どちらも触らない）。`keep_rip_id` が今の `rip_id` の
+      間は自動では移さない（戻した直後の黙った問い合わせでまた移らないように）。照合し直しの修復で `rip_id` が変われば外れる。「Mac からも消す」は妨げない
+    - **保持期間と掃除**: 保持期間はサーバの `[gc].retention_days` の写し（`GET /api/agent/rip-settings` の `trash_retention_days` を `cd/rip-settings.json`
+      に持つ。無ければ 7。1 未満は 1）。期間は掃除の時点の値で `trashed_at`（`trash.json` が読めなければ名前の時刻）から数える。掃除は `ui` の起動時と
+      その後 1 時間ごとに走り、削除待ち側の `disc.json` の鍵の中で実在と期限を確かめ直してから消す（戻すと直列）。物理削除はこの掃除だけが行う。
+      symlink の項目は辿らず消さない。名前が削除待ちの形でない項目は一覧に読めない項目として出し、掃除しない
+    - **サーバの確認**（`POST /api/agent/library/audio`。`import/macrip/library_audio.rs`）: 受信記録に依らない（送っていない盤にも使える）。要求の MD5 に
+      重複があれば `unconfirmed`（DB も引かない）、active な行が無い MD5 があれば `absent`、MD5 ごとに active な行の実ファイルを `rel_path_key` の順に
+      root の dirfd から開き、走査と同じ関数（`lossless_md5`。FLAC は STREAMINFO の MD5、WAV / AIFF / ALAC はデコードした PCM の MD5。非可逆は
+      確かめられない扱い）でファイルから音声ハッシュを読み直して、
+      一致する行が 1 つも無ければ `unconfirmed`、全部確かめられれば `verified`。SMB でリネームされて走査がまだのファイルは開けないので `unconfirmed`
   - **サーバの受け口**（[D-124](../../decisions/D-124.md)。`/api/agent/rips/*`、[§9](../09-http-api.md)。`import/macrip/`）: 状態の正は Inbox 直下の受信記録
     `.spindle-macrip-<rip_id>/rip.json` と世代ごとの `g<N>/`（`NN.flac.part` の実際の大きさが受け取った量）。DB に表を作らない。受信記録は送った端末の
     uuid に結び、どの経路でも別の端末なら 403 `rip_owner`。begin は再送の状態機械（D-124 の 4）で続き・既存・新しい世代を決める。揃ったファイルは
@@ -509,9 +547,10 @@ SAVEPOINT で行う（[D-95](../../decisions/D-095.md) の P5-1・P5-2 追記）
     `Inbox/CD/<アルバムアーティスト> - <アルバム> [<Disc ID>]` へ 1 回の rename で公開し（ディレクトリがある・その名前の Inbox の行が残っている（配置済みの
     行を含む）なら ` (2)`〜` (9)`）、`inbox` ジョブを投入する。受信記録が無い盤の begin は、音声が全部 Library にあれば 409 `already_placed`（Mac から一度も送っていない盤でも出るので、文は「同じ音声の盤がもう Library にあります（サーバで取り込み済みなど）」）。状態の
     問い合わせは受信記録・Inbox の行・Library の `audio_md5` から答える（D-124 の 11。却下の記録は受信記録の `rejected_at`）。受信記録は GC の区分 H で
-    片付ける（[§6](../06-data-model.md)「論理削除」）
+    片付ける（[§6](../06-data-model.md)「論理削除」）。Mac の後始末のための Library の音声の確認（`POST /api/agent/library/audio`）は上の「Mac 側の後始末」
   - **まだ確かめていないこと**: 新しい画面の実ブラウザでの操作と、実機のドライブでの `spindle-agent ui` からの取り込みの通し
-    （D-123 の「確かめていないこと」）、実際の Cloudflare Access の向こうでの送信（D-124 の「確かめていないこと」）
+    （D-123 の「確かめていないこと」）、実際の Cloudflare Access の向こうでの送信（D-124 の「確かめていないこと」）、実際の Library での
+    後始末の確認の通し（D-126 の「確かめていないこと」）
 - **配布**: macOS（arm64）のバイナリは CI で作り、**署名・公証せず** tar.gz を GitHub
   Release に置く（README に `xattr -d com.apple.quarantine` と Automation の許可を書く。[D-101](../../decisions/D-101.md)）。
   ローカル画面は CI の web ジョブが作った `web/dist-local` を受け取ってから release ビルドに同梱する（空の画面を出さない）
@@ -531,5 +570,8 @@ CLAUDE.md の不変条件と禁止事項は Library（ユーザデータ）を�
   `pending_*`（Mac）、計画の再開の規則で保つ（不変条件 6）
 - **「ファイルが正」は端末にも当てはめる**: 端末側の正本と実ファイルが正で、`device_items` などは
   キャッシュ。食い違えば端末側を採る（回復・再発見・内容の検証の結果で全置換する）
+- **Mac のステージングの盤は、Library に同じ音声があるとサーバが実ファイルで確かめた複製と、人が「Mac からも消す」を選んだ
+  サーバで破棄済みの盤に限り、保持期間の後に物理削除してよい**（[D-126](../../decisions/D-126.md)）。どちらも削除待ちへの rename を経て、
+  保持期間（`[gc].retention_days` の写し）を過ぎた掃除だけが消す。期間中は戻せる。上の「Mac 側の後始末」
 - **生 SQL の禁止は変わらない**。DSL の `on_device` / `device_pending` は端末名を値としてバインドし、
   未反映の集合は JSON 配列をバインドして `json_each` で展開する（[D-95](../../decisions/D-095.md) の P5-2 追記）
